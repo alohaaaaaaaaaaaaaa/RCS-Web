@@ -1,0 +1,11 @@
+[Unit]
+Description=RCS-Web demo reset
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/rcs-web/deploy/docker
+Environment=DEMO_SNAPSHOT_DIR=/var/lib/rcs-demo/baseline
+ExecStart=/opt/rcs-web/deploy/docker/demo-reset.sh
+Nice=10

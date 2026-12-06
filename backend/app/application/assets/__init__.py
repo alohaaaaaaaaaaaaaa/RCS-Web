@@ -1,0 +1,1 @@
+"""Map asset application layer."""

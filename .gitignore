@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Env & secrets
+.env
+*.local
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Docker volumes / build
+deploy/kernel/build/
+deploy/docker/build/
+
+# æœ¬åœ°å¼€å‘æ•°æ®
+backend/dev.db
+web/test-results/
+web/playwright-report/
+*.tsbuildinfo
+# ²âÊÔÖ¤ÊéË½Ô¿£¨ÏÖ³¡ÓÃ gen_test_certs.sh ×Ô¼ºÉú³É£©
+deploy/native/certs/
+
+# ¿ª·¢µ÷ÊÔÑéÖ¤½Å±¾£¨»·¾³Ïà¹Ø£¬Ôİ²»ÉÏ´«£©
+spike/
+
+# ÑİÊ¾½ØÍ¼
+screenshots/
+# ÎÄµµÔİ²»ÉÏ´«£¨ºóĞø°´Ğè git add -f Ö¸¶¨ÎÄ¼ş£©
+docs/
+# ÈÕÖ¾/±¸·İ/Ò»´ÎĞÔµ÷ÊÔ½Å±¾
+*.log
+*.bak
+backend/data/
+# ±¾µØ¿ª·¢¹¤¾ß£¨impeccable skill ÓëÔËĞĞÊ±£©
+.dsh/
+.impeccable/
+.vendor-impeccable/
+
+deploy/docker/mqtt-secure/certs/
+deploy/docker/mqtt-secure/passwd
+
+# local backup artifacts
+deploy/docker/backups/
+
+# generated MinIO TLS material
+deploy/docker/minio-tls/certs/
+
+# demo baseline snapshots
+deploy/docker/demo-snapshots/

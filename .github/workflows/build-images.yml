@@ -1,0 +1,74 @@
+# 路线 B：云端镜像 CI —— 打 tag 时构建 3 个镜像并推到 GHCR
+# 之后：Render blueprint（render.yaml 已指向 GHCR）或 Railway（compose 设 IMAGE_PREFIX）直接拉镜像部署
+name: build-images
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/rcs-web
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 组装 kernel 发行目录（官方 openTCS 7.5.0 发行包）
+        run: |
+          sh deploy/docker/prepare_kernel_dist.sh
+        env:
+          OPENTCS_RELEASE_URL: ${{ vars.OPENTCS_RELEASE_URL }}
+
+      - name: 构建并推送 backend
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.backend
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/backend:latest
+            ${{ env.IMAGE_PREFIX }}/backend:${{ github.ref_name }}
+
+      - name: 构建并推送 kernel
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/docker
+          file: deploy/docker/Dockerfile.kernel
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/kernel:latest
+            ${{ env.IMAGE_PREFIX }}/kernel:${{ github.ref_name }}
+
+      - name: 构建并推送 web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.web
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/web:latest
+            ${{ env.IMAGE_PREFIX }}/web:${{ github.ref_name }}
+
+      - name: 构建并推送 vda-sim
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/docker/vda-sim
+          file: deploy/docker/vda-sim/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/vda-sim:latest
+            ${{ env.IMAGE_PREFIX }}/vda-sim:${{ github.ref_name }}

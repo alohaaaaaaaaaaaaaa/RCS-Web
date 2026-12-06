@@ -1,0 +1,88 @@
+#!/bin/sh
+# openTCS kernel 启动器（产品化：不覆盖已有模型，可重复启动）
+#
+# 环境变量：
+#   OPENTCS_DIST  kernel 发行版目录（installDist 产物，含 startKernel.sh/lib/config）
+#   KERNEL_HOME   运行目录（默认 $HOME/rcs-web/kernel；首次自动初始化）
+#   KERNEL_PORT   Web API 端口（默认 18080）
+#   SEED_MODEL    首次初始化用的地图 xml（默认 deploy/kernel/seed/Demo-01.xml）
+#   BRIDGE_JAR    可选：桥接适配器 jar 路径（放到 lib/openTCS-extensions/）
+set -e
+
+REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+DIST=${OPENTCS_DIST:-/root/opentcs-src/opentcs-kernel/build/install/opentcs-kernel}
+HOME_DIR=${KERNEL_HOME:-$HOME/rcs-web/kernel}
+PORT=${KERNEL_PORT:-18080}
+SEED=${SEED_MODEL:-$REPO_ROOT/deploy/kernel/seed/Demo-01.xml}
+JAR=${BRIDGE_JAR:-/root/bridge-java/build/libs/opentcs-commadapter-bridge-0.1.0.jar}
+
+if [ ! -d "$DIST/lib" ]; then
+  echo "ERROR: OPENTCS_DIST 无效: $DIST（需先构建 kernel 发行版）" >&2
+  exit 1
+fi
+command -v java >/dev/null 2>&1 || { echo "ERROR: 需要 Java 21（java 不在 PATH）" >&2; exit 1; }
+
+# 已有实例：先停（仅停本目录 pid，避免误杀其它 kernel）
+if [ -f "$HOME_DIR/kernel.pid" ]; then
+  OLD=$(cat "$HOME_DIR/kernel.pid" 2>/dev/null || true)
+  if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then
+    echo "[kernel] stopping old instance (pid=$OLD)"
+    kill "$OLD" 2>/dev/null || true
+    for _ in $(seq 1 30); do kill -0 "$OLD" 2>/dev/null || break; sleep 1; done
+    kill -9 "$OLD" 2>/dev/null || true
+  fi
+fi
+
+# 首次初始化运行目录（之后复用，保留 data/model.xml）
+if [ ! -d "$HOME_DIR/lib" ]; then
+  echo "[kernel] initializing $HOME_DIR from $DIST"
+  mkdir -p "$HOME_DIR"
+  cp -a "$DIST"/. "$HOME_DIR"/
+fi
+mkdir -p "$HOME_DIR/data" "$HOME_DIR/lib/openTCS-extensions"
+
+# 配置模板（每次同步，保证配置随版本更新）
+cp "$REPO_ROOT/deploy/kernel/config/opentcs-kernel.properties" "$HOME_DIR/config/"
+cp "$REPO_ROOT/deploy/kernel/config/logging.config" "$HOME_DIR/config/"
+# 端口/版本覆盖（幂等：先删旧行再追加）
+grep -v -E '^servicewebapi\.(bindPort|v8\.enable)=' "$HOME_DIR/config/opentcs-kernel.properties" \
+  > "$HOME_DIR/config/opentcs-kernel.properties.tmp"
+mv "$HOME_DIR/config/opentcs-kernel.properties.tmp" "$HOME_DIR/config/opentcs-kernel.properties"
+{
+  echo "servicewebapi.bindPort=$PORT"
+  echo "servicewebapi.v8.enable=false"
+} >> "$HOME_DIR/config/opentcs-kernel.properties"
+
+# 桥接适配器（可选）
+if [ -f "$JAR" ]; then cp "$JAR" "$HOME_DIR/lib/openTCS-extensions/"; fi
+
+# 首次种子模型（不覆盖已有）
+if [ ! -f "$HOME_DIR/data/model.xml" ] && [ -f "$SEED" ]; then
+  echo "[kernel] seeding model from $SEED"
+  cp "$SEED" "$HOME_DIR/data/model.xml"
+fi
+
+cd "$HOME_DIR"
+nohup java -enableassertions \
+  -Dopentcs.base=. -Dopentcs.home=. \
+  -Dopentcs.configuration.provider=gestalt \
+  -Dopentcs.configuration.reload.interval=10000 \
+  -Djava.util.logging.config.file=./config/logging.config \
+  -XX:-OmitStackTraceInFastThrow \
+  -classpath "./lib/*:./lib/openTCS-extensions/*" \
+  org.opentcs.kernel.RunKernel > "$HOME_DIR/kernel.log" 2>&1 &
+echo $! > "$HOME_DIR/kernel.pid"
+
+# 等待端口就绪（curl 优先；/dev/tcp 在部分容器/WSL 下不可靠）
+i=0
+while [ $i -lt 120 ]; do
+  if command -v curl >/dev/null 2>&1; then
+    curl -s -m 2 "http://127.0.0.1:$PORT/v1/kernel/version" >/dev/null 2>&1 && break
+  elif (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+    exec 3>&- 3<&-
+    break
+  fi
+  i=$((i + 1)); sleep 1
+done
+if [ $i -ge 120 ]; then echo "ERROR: kernel 未在 120s 内就绪，见 $HOME_DIR/kernel.log" >&2; exit 1; fi
+echo "[kernel] up on :$PORT (pid=$(cat "$HOME_DIR/kernel.pid"), home=$HOME_DIR)"
