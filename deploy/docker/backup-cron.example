@@ -1,0 +1,5 @@
+# /etc/cron.d/rcs-backup
+# Install after reviewing paths; the script locks itself against overlap.
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 2 * * * root set -a; . /etc/default/rcs-backup; set +a; cd /opt/rcs-web/deploy/docker && ./backup.sh >> /var/log/rcs-backup.log 2>&1

@@ -1,0 +1,24 @@
+# Docker build context（backend/web 的 context 是仓库根目录）
+.git
+.github
+.gitignore
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+backend/.venv
+backend/data
+backend/dev.db
+web/node_modules
+web/dist
+web/test-results
+web/playwright-report
+web/.vite
+deploy/docker/build
+deploy/docker/dist
+docs
+screenshots
+dist
+*.log
+.DS_Store
