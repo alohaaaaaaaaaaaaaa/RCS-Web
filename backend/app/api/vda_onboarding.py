@@ -1,0 +1,452 @@
+"""VDA5050 接入诊断（站点侧）。
+
+只读能力：
+1. 查看当前 VDA5050 车辆和 MQTT 可达性
+2. 当前点/精确位置对齐检测
+3. 点位名称校验
+
+车辆接入：
+4. 列出在 Broker 上说话、但内核里还没登记的车（待接入）
+5. 把一辆待接入的车登记进内核（只改车辆，不动地图）
+6. 试走一步：让车开到相邻点，确认真能跑；移除车辆
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import math
+import time
+from datetime import UTC, datetime
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.adapters.persistence.models import User
+from app.application.audit.service import AuditService
+from app.application.fleet.discovery import get_discovery
+from app.application.fleet.service import FleetError, FleetService
+from app.core.config import get_settings
+from app.core.db import get_session
+from app.core.deps import GatewayDep
+from app.core.rbac import require_permission
+from app.core.security import CurrentUser
+from app.core.site_context import SiteResolutionError, resolve_site
+
+router = APIRouter(prefix="/integration/vda5050", tags=["vda-onboarding"])
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+class PointCheckBody(BaseModel):
+    names: list[str] = Field(min_length=1, max_length=500)
+
+
+class VdaVehicleInfo(BaseModel):
+    name: str
+    manufacturer: str
+    serial_number: str
+    version: str
+    interface_name: str
+    map_id: str
+    topic_prefix: str
+    state: str
+    proc_state: str
+    integration_level: str
+    current_position: str | None
+    precise_position: dict | None
+    orientation_angle: float | str | None
+    energy_level: int | float | None
+    transport_order: str | None
+    paused: bool
+    errors: dict[str, str]
+
+
+def _props(vehicle: dict[str, Any]) -> dict[str, str]:
+    raw = vehicle.get("properties") or {}
+    if isinstance(raw, dict):
+        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
+    result: dict[str, str] = {}
+    for prop in raw:
+        if isinstance(prop, dict):
+            name = prop.get("name")
+            value = prop.get("value")
+            if name:
+                result[str(name)] = "" if value is None else str(value)
+    return result
+
+
+def _topic_prefix(interface_name: str, version: str, manufacturer: str, serial: str) -> str:
+    major = "v2" if str(version).startswith("2") else "v1"
+    return f"{interface_name}/{major}/{manufacturer}/{serial}"
+
+
+def _vda_info(vehicle: dict[str, Any]) -> VdaVehicleInfo | None:
+    props = _props(vehicle)
+    manufacturer = props.get("vda5050:manufacturer")
+    serial = props.get("vda5050:serialNumber")
+    if not manufacturer or not serial:
+        return None
+    version = props.get("vda5050:version", "2.0")
+    interface = props.get("vda5050:interfaceName", "uagv")
+    map_id = props.get("vda5050:mapId", "map")
+    return VdaVehicleInfo(
+        name=vehicle.get("name", ""),
+        manufacturer=manufacturer,
+        serial_number=serial,
+        version=version,
+        interface_name=interface,
+        map_id=map_id,
+        topic_prefix=_topic_prefix(interface, version, manufacturer, serial),
+        state=str(vehicle.get("state", "UNKNOWN")),
+        proc_state=str(vehicle.get("procState", "IDLE")),
+        integration_level=str(vehicle.get("integrationLevel", "")),
+        current_position=vehicle.get("currentPosition"),
+        precise_position=vehicle.get("precisePosition"),
+        orientation_angle=(
+            vehicle.get("orientationAngle")
+            if isinstance(vehicle.get("orientationAngle"), (int, float))
+            and math.isfinite(vehicle.get("orientationAngle"))
+            else None
+        ),
+        energy_level=vehicle.get("energyLevel"),
+        transport_order=vehicle.get("transportOrder"),
+        paused=bool(vehicle.get("paused", False)),
+        errors={
+            k: v for k, v in props.items() if k.startswith("vda5050:errors.")
+        },
+    )
+
+
+async def _broker_reachable(host: str, port: int) -> bool:
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=1.5
+        )
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@router.get("/vehicles")
+async def list_vda_vehicles(
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:read"))],
+    gateway: GatewayDep,
+) -> dict[str, Any]:
+    settings = get_settings()
+    vehicles = await gateway.list_vehicles()
+    infos = [info for v in vehicles if (info := _vda_info(v)) is not None]
+    reachable = await _broker_reachable(settings.vda_mqtt_host, settings.vda_mqtt_port)
+    return {
+        "broker": {
+            "host": settings.vda_mqtt_host,
+            "port": settings.vda_mqtt_port,
+            "secure": settings.vda_mqtt_secure,
+            "reachable": reachable,
+        },
+        "vehicles": [i.model_dump() for i in infos],
+        "checked_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _position(vehicle: dict[str, Any]) -> dict[str, Any] | None:
+    pos = vehicle.get("precisePosition")
+    if isinstance(pos, dict) and isinstance(pos.get("x"), (int, float)):
+        return {"x": pos["x"], "y": pos.get("y", 0), "z": pos.get("z", 0)}
+    return None
+
+
+@router.get("/alignment/{vehicle_name}")
+async def alignment(
+    vehicle_name: str,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:read"))],
+    gateway: GatewayDep,
+    tolerance_mm: int = 500,
+) -> dict[str, Any]:
+    vehicles = await gateway.list_vehicles()
+    vehicle = next((v for v in vehicles if v.get("name") == vehicle_name), None)
+    if vehicle is None:
+        raise HTTPException(status_code=404, detail=f"车辆 {vehicle_name} 不存在")
+    info = _vda_info(vehicle)
+    if info is None:
+        raise HTTPException(status_code=422, detail="该车辆不是 VDA5050 车辆")
+
+    model = await gateway.get_plant_model()
+    points = {
+        str(p.get("name")): p.get("position") or {}
+        for p in model.get("points") or []
+        if p.get("name")
+    }
+    point_count = len(points)
+    current_name = vehicle.get("currentPosition")
+    current_pos = points.get(current_name) if current_name else None
+    precise = _position(vehicle)
+    delta_mm: float | None = None
+    nearest_name: str | None = None
+    nearest_distance: float | None = None
+    if precise:
+        nearest = None
+        for name, pos in points.items():
+            if not isinstance(pos, dict):
+                continue
+            d = math.hypot(
+                float(pos.get("x", 0)) - float(precise["x"]),
+                float(pos.get("y", 0)) - float(precise["y"]),
+            )
+            if nearest_distance is None or d < nearest_distance:
+                nearest_distance = d
+                nearest = name
+        nearest_name = nearest
+        if current_pos:
+            delta_mm = math.hypot(
+                float(current_pos.get("x", 0)) - float(precise["x"]),
+                float(current_pos.get("y", 0)) - float(precise["y"]),
+            )
+    moving = str(vehicle.get("state", "")).upper() in ("EXECUTING", "CHARGING")
+    return {
+        "vehicle": vehicle_name,
+        "manufacturer": info.manufacturer,
+        "serial_number": info.serial_number,
+        "version": info.version,
+        "map_id": info.map_id,
+        "topic_prefix": info.topic_prefix,
+        "point_count": point_count,
+        "current_position": current_name,
+        "current_point_position": current_pos,
+        "precise_position": precise,
+        "delta_mm": round(delta_mm, 1) if delta_mm is not None else None,
+        "nearest_point": nearest_name,
+        "nearest_distance_mm": round(nearest_distance, 1) if nearest_distance is not None else None,
+        "tolerance_mm": tolerance_mm,
+        "aligned": (
+            delta_mm is not None and delta_mm <= tolerance_mm
+        ),
+        "moving": moving,
+        "note": (
+            "车辆正在执行/移动，当前点与精确位置存在正常偏差；停止后再看对齐结果。"
+            if moving
+            else "建议车辆静止在已知点位时检查偏差；超过容差说明地图/坐标/单位可能不一致。"
+        ),
+    }
+
+
+@router.post("/check-points")
+async def check_points(
+    body: PointCheckBody,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:read"))],
+    gateway: GatewayDep,
+) -> dict[str, Any]:
+    model = await gateway.get_plant_model()
+    known = {str(p.get("name")) for p in model.get("points") or [] if p.get("name")}
+    requested = [name.strip() for name in body.names if name.strip()]
+    missing = [name for name in requested if name not in known]
+    return {
+        "total": len(requested),
+        "existing": [name for name in requested if name in known],
+        "missing": missing,
+        "note": "缺失的 lastNodeId 需要与 openTCS 点位名称一致，或在车辆地图里改成同名。",
+    }
+
+
+class OnboardBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    manufacturer: str = Field(min_length=1, max_length=128)
+    serial_number: str = Field(min_length=1, max_length=128)
+    version: str = Field(default="2.0", max_length=16)
+    interface_name: str = Field(default="uagv", max_length=64)
+    map_id: str | None = Field(default=None, max_length=128)
+    # 接入后直接参与调度；否则只占位、不接单
+    utilize: bool = True
+
+
+@router.get("/discovered")
+async def discovered(
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:read"))],
+    gateway: GatewayDep,
+) -> dict[str, Any]:
+    """在 Broker 上听到的车，标出哪些已登记、哪些待接入"""
+    d = get_discovery()
+    model = await gateway.get_plant_model()
+    registered: dict[tuple[str, str], str] = {}
+    for v in model.get("vehicles") or []:
+        props = _props(v)
+        m, s = props.get("vda5050:manufacturer"), props.get("vda5050:serialNumber")
+        if m and s:
+            registered[(m, s)] = str(v.get("name"))
+    points = {str(p.get("name")) for p in model.get("points") or []}
+    now = datetime.now(UTC).timestamp()
+    rows = []
+    for seen in d.vehicles() if d else []:
+        node = seen.get("last_node_id")
+        rows.append(
+            {
+                **seen,
+                "registered_as": registered.get((seen["manufacturer"], seen["serial_number"])),
+                "node_known": bool(node) and node in points,
+                "silent_s": round(now - seen["last_seen"], 1),
+            }
+        )
+    rows.sort(key=lambda r: (r["registered_as"] is not None, r["manufacturer"], r["serial_number"]))
+    return {
+        "listening": bool(d and d.connected),
+        "error": d.last_error if d else "车辆发现未启用",
+        "vehicles": rows,
+        "checked_at": datetime.now(UTC).isoformat(),
+    }
+
+
+@router.post("/onboard")
+async def onboard(
+    body: OnboardBody,
+    session: SessionDep,
+    user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
+    gateway: GatewayDep,
+) -> dict[str, Any]:
+    """把一辆 VDA5050 车登记进内核。地图不变，只在内核模型的车辆列表里加一辆。"""
+    try:
+        site = await resolve_site(session)
+    except SiteResolutionError:
+        site = None
+    seen = next(
+        (
+            v
+            for v in (get_discovery().vehicles() if get_discovery() else [])
+            if v["manufacturer"] == body.manufacturer and v["serial_number"] == body.serial_number
+        ),
+        None,
+    )
+    map_id = body.map_id or (seen or {}).get("map_id") or "map"
+    version = body.version or (seen or {}).get("version") or "2.0"
+    audit_row = None
+    if site is not None:
+        audit_row = await AuditService(session).record(
+            site.id,
+            "vehicle.onboard",
+            "vehicle",
+            body.name,
+            actor=user.id,
+            after={
+                "manufacturer": body.manufacturer,
+                "serial_number": body.serial_number,
+                "version": version,
+                "interface_name": body.interface_name,
+                "map_id": map_id,
+            },
+        )
+    try:
+        vehicle = await FleetService(gateway).onboard(
+            body.name,
+            manufacturer=body.manufacturer,
+            serial=body.serial_number,
+            version=version,
+            interface_name=body.interface_name,
+            map_id=map_id,
+        )
+        if body.utilize:
+            with contextlib.suppress(Exception):
+                await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
+    except FleetError as e:
+        if audit_row is not None:
+            audit_row.ok = False
+            audit_row.reason = str(e)[:500]
+            await session.commit()
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if audit_row is not None:
+        await session.commit()
+    return {"ok": True, "vehicle": vehicle}
+
+
+async def _audit(
+    session: AsyncSession, action: str, name: str, user: User, after: dict | None = None
+):
+    try:
+        site = await resolve_site(session)
+    except SiteResolutionError:
+        return None
+    return await AuditService(session).record(
+        site.id, action, "vehicle", name, actor=user.id, after=after or {}
+    )
+
+
+@router.delete("/vehicles/{name}")
+async def remove_vehicle(
+    name: str,
+    session: SessionDep,
+    user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
+    gateway: GatewayDep,
+) -> dict[str, Any]:
+    """从内核注销一辆 VDA5050 车。车还在 Broker 上说话的话，会重新出现在待接入里。"""
+    audit_row = await _audit(session, "vehicle.remove", name, user)
+    try:
+        await FleetService(gateway).remove(name)
+    except FleetError as e:
+        if audit_row is not None:
+            audit_row.ok = False
+            audit_row.reason = str(e)[:500]
+            await session.commit()
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if audit_row is not None:
+        await session.commit()
+    return {"ok": True}
+
+
+@router.post("/vehicles/{name}/test-drive")
+async def test_drive(
+    name: str,
+    session: SessionDep,
+    user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
+    gateway: GatewayDep,
+) -> dict[str, Any]:
+    """让车开到相邻的一个点，验证"派得出去、车收得到、走得过去、报得回来"整条链路。"""
+    state = next((v for v in await gateway.list_vehicles() if v.get("name") == name), None)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"车辆 {name} 不存在")
+    if state.get("transportOrder"):
+        raise HTTPException(status_code=409, detail=f"{name} 正在执行任务，结束后再试走")
+    if state.get("integrationLevel") != "TO_BE_UTILIZED":
+        raise HTTPException(status_code=409, detail=f"{name} 没有参与调度，先开启调度再试走")
+    here = state.get("currentPosition")
+    if not here:
+        raise HTTPException(status_code=409, detail=f"调度系统还不知道 {name} 在哪个点")
+    model = await gateway.get_plant_model()
+    occupied = {v.get("currentPosition") for v in await gateway.list_vehicles()}
+    targets = [
+        p.get("destPointName")
+        for p in model.get("paths") or []
+        if p.get("srcPointName") == here and not p.get("locked")
+    ]
+    target = next((t for t in targets if t not in occupied), None)
+    if target is None:
+        raise HTTPException(status_code=409, detail=f"{here} 周围没有空着的点可以试走")
+    order = f"TestDrive-{name}-{int(time.time())}"
+    audit_row = await _audit(
+        session, "vehicle.test_drive", name, user, {"from": here, "to": target}
+    )
+    try:
+        await gateway.create_transport_order(
+            order,
+            {
+                "intendedVehicle": name,
+                "destinations": [{"locationName": target, "operation": "MOVE"}],
+            },
+        )
+        await gateway.trigger_dispatcher()
+    except Exception as e:  # noqa: BLE001
+        if audit_row is not None:
+            audit_row.ok = False
+            audit_row.reason = str(e)[:500]
+            await session.commit()
+        raise HTTPException(status_code=502, detail=f"派发试走任务失败：{str(e)[:200]}") from e
+    if audit_row is not None:
+        await session.commit()
+    return {"order": order, "from": here, "to": target}

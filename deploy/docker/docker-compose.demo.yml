@@ -1,0 +1,24 @@
+# Public demo overlay: Caddy terminates HTTPS; only 80/443 are public.
+# Start with:
+#   docker compose --profile vda \
+#     -f docker-compose.yml -f docker-compose.demo.yml up -d
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DEMO_DOMAIN: ${DEMO_DOMAIN:-localhost}
+    volumes:
+      - ./demo/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on:
+      - web
+
+volumes:
+  caddydata:
+  caddyconfig:

@@ -1,0 +1,72 @@
+"""审批流服务测试：请求、批准、驳回、自审批拦截、过期。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.adapters.persistence.models import ApprovalRequest, Site, User
+from app.application.approvals.service import ApprovalError, ApprovalService
+
+
+async def setup(session: AsyncSession) -> tuple[Site, User, User]:
+    site = Site(id=uuid.uuid4(), code=f"S-{uuid.uuid4().hex[:6]}", name="S")
+    u1 = User(id=uuid.uuid4(), username=f"u1-{uuid.uuid4().hex[:6]}", password_hash="x")
+    u2 = User(id=uuid.uuid4(), username=f"u2-{uuid.uuid4().hex[:6]}", password_hash="x")
+    session.add_all([site, u1, u2])
+    await session.commit()
+    return site, u1, u2
+
+
+async def test_request_and_approve(session: AsyncSession) -> None:
+    site, u1, u2 = await setup(session)
+    svc = ApprovalService(session)
+    req = await svc.request(site.id, "map.publish", "map_version", uuid.uuid4(), u1.id)
+    assert req.status == "pending"
+
+    approved = await svc.approve(req.id, u2.id, "ok")
+    assert approved.status == "approved"
+    assert approved.decided_by == u2.id
+
+
+async def test_self_approval_rejected(session: AsyncSession) -> None:
+    site, u1, _ = await setup(session)
+    svc = ApprovalService(session)
+    req = await svc.request(site.id, "map.publish", "map_version", uuid.uuid4(), u1.id)
+    with pytest.raises(ApprovalError, match="双人审批"):
+        await svc.approve(req.id, u1.id)
+
+
+async def test_reject_and_double_decide(session: AsyncSession) -> None:
+    site, u1, u2 = await setup(session)
+    svc = ApprovalService(session)
+    req = await svc.request(site.id, "map.publish", "map_version", uuid.uuid4(), u1.id)
+    rejected = await svc.reject(req.id, u2.id, "no")
+    assert rejected.status == "rejected"
+    with pytest.raises(ApprovalError, match="不可操作"):
+        await svc.approve(req.id, u2.id)
+
+
+async def test_expired(session: AsyncSession) -> None:
+    site, u1, u2 = await setup(session)
+    svc = ApprovalService(session, expiry_minutes=30)
+    req = await svc.request(site.id, "map.publish", "map_version", uuid.uuid4(), u1.id)
+    # 手动改过期
+    row = await session.get(ApprovalRequest, req.id)
+    row.expires_at = datetime.now(UTC) - timedelta(minutes=1)
+    await session.commit()
+    with pytest.raises(ApprovalError, match="过期"):
+        await svc.approve(req.id, u2.id)
+
+
+async def test_list_pending(session: AsyncSession) -> None:
+    site, u1, u2 = await setup(session)
+    svc = ApprovalService(session)
+    r1 = await svc.request(site.id, "map.publish", "map_version", uuid.uuid4(), u1.id)
+    await svc.request(site.id, "map.publish", "map_version", uuid.uuid4(), u1.id)
+    await svc.approve(r1.id, u2.id)
+    pending = await svc.list_pending(site.id)
+    assert len(pending) == 1

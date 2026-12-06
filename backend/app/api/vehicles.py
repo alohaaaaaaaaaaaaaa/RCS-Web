@@ -1,0 +1,118 @@
+"""车辆控制 API（BFF）。
+
+浏览器/前端不直连内核；集成等级等写操作统一走这里，便于 RBAC 与审计。
+"""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.adapters.persistence.models import User
+from app.application.audit.service import AuditService
+from app.core.db import get_session
+from app.core.deps import GatewayDep
+from app.core.rbac import require_permission
+from app.core.security import CurrentUser
+from app.core.site_context import SiteResolutionError, resolve_site
+
+router = APIRouter(tags=["vehicles"])
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+class IntegrationLevelBody(BaseModel):
+    # openTCS IntegrationLevel 枚举值（大写 + 下划线）；同时防止拼进 kernel URL
+    level: str = Field(min_length=1, max_length=40, pattern=r"^[A-Z][A-Z_]*$")
+
+
+@router.post("/vehicles/{name}/integrationLevel")
+async def set_integration_level(
+    name: str,
+    body: IntegrationLevelBody,
+    session: SessionDep,
+    user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
+    gateway: GatewayDep,
+) -> dict:
+    """设置车辆集成等级（例如 loopback 演示车上线）。"""
+    try:
+        site = await resolve_site(session)
+    except SiteResolutionError:
+        site = None
+
+    # 审计与业务同事务（ADR-005）：先 flush，成功/失败都在同一行上落结果
+    audit_row = None
+    if site is not None:
+        audit_row = await AuditService(session).record(
+            site.id,
+            "vehicle.integration_level",
+            "vehicle",
+            name,
+            actor=user.id,
+            after={"level": body.level},
+        )
+
+    try:
+        await gateway.set_integration_level(name, body.level)
+    except Exception as e:  # noqa: BLE001
+        if audit_row is not None:
+            audit_row.ok = False
+            audit_row.reason = str(e)[:500]
+            await session.commit()
+        raise HTTPException(
+            status_code=502, detail=f"kernel 设置集成等级失败: {str(e)[:200]}"
+        ) from e
+
+    if audit_row is not None:
+        await session.commit()
+    return {"ok": True, "vehicle": name, "level": body.level}
+
+
+class RouteQueryBody(BaseModel):
+    # 库位名或点名都可以；库位会换成它的停靠点
+    destinations: list[str] = Field(min_length=1, max_length=1000)
+    source: str | None = None
+
+
+@router.post("/vehicles/{name}/routes")
+async def compute_routes(
+    name: str,
+    body: RouteQueryBody,
+    _user: CurrentUser,
+    gateway: GatewayDep,
+) -> dict:
+    """让调度内核算出车辆到各目的地的路线（和真正派单时用同一个路由器），只算不派。"""
+    model = await gateway.get_plant_model()
+    links = {
+        str(loc.get("name")): [lk.get("pointName") for lk in loc.get("links") or []]
+        for loc in model.get("locations") or []
+    }
+    points: list[str] = []
+    owner: dict[str, str] = {}
+    for d in body.destinations:
+        for pt in links.get(d) or [d]:
+            if pt and pt not in owner:
+                owner[pt] = d
+                points.append(pt)
+    try:
+        routes = await gateway.compute_routes(name, points, body.source)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"调度内核算路线失败: {str(e)[:200]}") from e
+    best: dict[str, dict] = {}
+    for r in routes:
+        steps = r.get("steps") or []
+        dest = owner.get(str(r.get("destinationPoint")), str(r.get("destinationPoint")))
+        # 内核对不可达的目的地给空路线或极大成本
+        if not steps or r.get("costs") is None or r.get("costs", 0) >= 2**62:
+            continue
+        pts = [s.get("sourcePoint") for s in steps if s.get("sourcePoint")]
+        if steps[-1].get("destinationPoint"):
+            pts.append(steps[-1]["destinationPoint"])
+        item = {"destination": dest, "point": r.get("destinationPoint"), "points": pts,
+                "costs": r.get("costs")}
+        if dest not in best or item["costs"] < best[dest]["costs"]:
+            best[dest] = item
+    return {"routes": [best[d] for d in body.destinations if d in best]}

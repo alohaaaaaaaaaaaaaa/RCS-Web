@@ -1,0 +1,68 @@
+# Render 一键部署蓝图（路线 B）：镜像由 GitHub Actions 构建推送到 GHCR（见
+# .github/workflows/build-images.yml），本文件直接引用 GHCR 镜像，连仓库即部署。
+#
+# 使用前：
+#   1) GitHub 打 tag v1.0.0 → Actions 自动构建 rcs-web-{kernel,backend,web} 推到 GHCR
+#   2) 把下面 image 的 ghcr.io/<你的用户名>/ 替换成你自己的
+#   3) Render → New → Blueprint → 选本仓库 → 自动创建 4 个服务
+#
+# 说明：现场 AGV 走内网 MQTT，云端适合放中心/演示栈；生产现场用 deploy/docker 的 compose。
+
+services:
+  - type: web
+    name: rcs-web-frontend
+    runtime: image
+    image:
+      url: ghcr.io/YOUR_USERNAME/rcs-web-web:latest
+    envVars:
+      - key: BACKEND_URL
+        fromService:
+          name: rcs-web-backend
+          type: web
+          property: hostport
+
+  - type: web
+    name: rcs-web-backend
+    runtime: image
+    image:
+      url: ghcr.io/YOUR_USERNAME/rcs-web-backend:latest
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: opentcs-db
+          property: connectionString
+      - key: KERNEL_BASE_URL
+        fromService:
+          name: rcs-web-kernel
+          type: pserv
+          property: hostport
+      - key: MODE
+        value: site
+      - key: SECRET_KEY
+        generateValue: true
+      - key: AGENT_TOKEN
+        generateValue: true
+      - key: SITE_ID
+        value: site-001
+      - key: CENTER_URL
+        value: ""
+    healthCheckPath: /healthz
+
+  - type: pserv
+    name: rcs-web-kernel
+    runtime: image
+    image:
+      url: ghcr.io/YOUR_USERNAME/rcs-web-kernel:latest
+    disk:
+      name: kernel-data
+      mountPath: /opt/opentcs-kernel/data
+      sizeGB: 5
+    envVars:
+      - key: OPENTCS_KERNEL_BIND_PORT
+        value: "55200"
+
+databases:
+  - name: opentcs-db
+    databaseName: opentcs
+    user: opentcs
+    plan: basic-256mb
