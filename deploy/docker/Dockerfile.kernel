@@ -1,0 +1,16 @@
+# openTCS 内核镜像：JRE21 + 官方内核发行版（未改源码）
+FROM eclipse-temurin:21-jre
+
+ARG KERNEL_DIST=build/kernel-dist
+
+# 基础镜像已占用 UID 1000（ubuntu），不要写死 -u 1000，否则构建失败
+RUN useradd -m -s /bin/sh opentcs
+WORKDIR /opt/opentcs-kernel
+COPY --chown=opentcs:opentcs ${KERNEL_DIST}/ ./
+COPY --chown=opentcs:opentcs entrypoints/kernel.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENV OPENTCS_KERNEL_BIND_PORT=55200
+EXPOSE 55200
+USER opentcs
+ENTRYPOINT ["/entrypoint.sh"]

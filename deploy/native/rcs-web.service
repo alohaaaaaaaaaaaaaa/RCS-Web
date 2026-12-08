@@ -1,0 +1,27 @@
+[Unit]
+Description=RCS-Web (kernel + BFF + web)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opentcs
+Group=opentcs
+WorkingDirectory=/opt/rcs-web
+EnvironmentFile=-/opt/rcs-web/.env
+ExecStart=/bin/sh -c 'exec sh deploy/native/start.sh'
+Restart=always
+RestartSec=5
+# 优雅停止：先 SIGTERM，30s 后强杀
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# 资源与安全
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/opt/rcs-web/backend/data /opt/rcs-web/kernel /var/log/rcs-web
+
+[Install]
+WantedBy=multi-user.target

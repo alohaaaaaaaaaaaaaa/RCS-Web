@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<model version="7.0.0" name="Minimal">
+    <point name="P-A" positionX="0" positionY="0" positionZ="0" vehicleOrientationAngle="NaN" type="HALT_POSITION">
+        <maxVehicleBoundingBox length="1000" width="1000" height="1000" referenceOffsetX="0" referenceOffsetY="0"/>
+        <outgoingPath name="P-A --- P-B"/>
+        <pointLayout labelOffsetX="-10" labelOffsetY="-20" layerId="0"/>
+    </point>
+    <point name="P-B" positionX="2000" positionY="0" positionZ="0" vehicleOrientationAngle="NaN" type="HALT_POSITION">
+        <maxVehicleBoundingBox length="1000" width="1000" height="1000" referenceOffsetX="0" referenceOffsetY="0"/>
+        <pointLayout labelOffsetX="-10" labelOffsetY="-20" layerId="0"/>
+    </point>
+    <path name="P-A --- P-B" sourcePoint="P-A" destinationPoint="P-B" length="2000" maxVelocity="1000" maxReverseVelocity="1000" locked="false">
+        <pathLayout connectionType="DIRECT" layerId="0"/>
+    </path>
+</model>

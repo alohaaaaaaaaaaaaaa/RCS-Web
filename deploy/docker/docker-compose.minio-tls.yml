@@ -1,0 +1,24 @@
+# Optional production MinIO TLS: TLS API on 9000, TLS console on 9001.
+# Usage:
+#   ./minio-tls/setup.sh
+#   docker compose -f docker-compose.yml -f docker-compose.mqtt-secure.yml \
+#     -f docker-compose.minio-tls.yml up -d
+services:
+  minio:
+    command: server /data --console-address ":9001" --certs-dir /certs
+    volumes:
+      - ./minio-tls/certs:/certs:ro
+
+  minio-init:
+    environment:
+      MINIO_SECURE: "true"
+      MINIO_CA_CERT: /certs/ca.crt
+    volumes:
+      - ./minio-tls/certs:/certs:ro
+
+  backend:
+    environment:
+      MINIO_SECURE: "true"
+      MINIO_CA_CERT: /minio-certs/ca.crt
+    volumes:
+      - ./minio-tls/certs:/minio-certs:ro

@@ -1,0 +1,36 @@
+# 前端静态产物（center 直接由 BFF 托管；site 走 web/nginx 也行）
+FROM node:22-alpine AS web-build
+WORKDIR /app
+COPY web/package.json web/pnpm-lock.yaml ./
+RUN corepack enable && corepack prepare pnpm@9.15.0 --activate && pnpm install --frozen-lockfile
+COPY web/ ./
+RUN pnpm build
+
+# BFF 镜像：python:3.12-slim + uv 安装依赖（构建机需外网）
+FROM python:3.12-slim
+
+WORKDIR /app
+
+ARG PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
+ENV PIP_INDEX_URL=$PIP_INDEX_URL \
+    UV_DEFAULT_INDEX=$PIP_INDEX_URL \
+    UV_INDEX_URL=$PIP_INDEX_URL \
+    UV_PYTHON_DOWNLOADS=never
+RUN pip install --no-cache-dir uv
+
+COPY backend/pyproject.toml backend/uv.lock backend/.python-version ./
+RUN uv export --frozen --no-dev --no-hashes --no-emit-project > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt
+
+COPY backend/app ./app
+COPY backend/alembic ./alembic
+COPY backend/scripts ./scripts
+COPY backend/alembic.ini ./
+COPY deploy/docker/entrypoints/backend.sh /entrypoint.sh
+COPY --from=web-build /app/dist /app/web/dist
+RUN chmod +x /entrypoint.sh
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    WEB_DIST=/app/web/dist
+EXPOSE 8000
+ENTRYPOINT ["/entrypoint.sh"]

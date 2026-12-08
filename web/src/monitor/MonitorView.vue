@@ -1,0 +1,2859 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { NDropdown, NPopover, NSwitch, NTooltip, useDialog, useMessage, type DropdownOption } from 'naive-ui'
+import { h } from 'vue'
+import {
+  ArrowLeft,
+  ArrowRight,
+  BatteryLow,
+  Clock,
+  Copy,
+  Crosshair,
+  Ellipsis,
+  Layers,
+  MapPin,
+  Maximize,
+  Minus,
+  MousePointerClick,
+  Plus,
+  Power,
+  Trash2,
+  Truck,
+  X,
+} from '@lucide/vue'
+import { api } from './api'
+import { useI18n } from '../i18n'
+import type { OrderState, PlantModel, PlantModelLocation, VehicleState } from './api'
+import { createRenderer, type MapLayers, type MapSelection } from './render'
+import { session } from '../shared/auth'
+import { bff } from '../shared/bff'
+import { vehicleRouteProblem } from '../shared/reachability'
+import { dispatchableLocations, operationsFor } from '../shared/plantModel'
+import { friendlyError } from '../shared/errors'
+import DispatchBar from '../shared/DispatchBar.vue'
+import { formatDistance, routeLength } from '../shared/routing'
+import {
+  canDispatch,
+  integrationLabel,
+  LOCATION_KIND_COLOR,
+  locationKindLabel,
+  locationKind,
+  operationLabel,
+  VEHICLE_STATUS,
+  statusLabel,
+  statusHint,
+  vehicleStatus,
+} from '../shared/vehicleStatus'
+import {
+  autoOrderLabel,
+  autoOrderKind,
+  applyLedgerState,
+  BLOCK_CONFIRM_MS,
+  findNextBlockedStep,
+  formatDuration,
+  orderDestination,
+  orderInsight,
+  orderRoute,
+  orderStops,
+  remainingSteps,
+  type BlockedStep,
+} from '../shared/orderInsights'
+
+const { t } = useI18n()
+const message = useMessage()
+const dialog = useDialog()
+
+const canvasEl = ref<HTMLCanvasElement | null>(null)
+type ConnState = 'loading' | 'live' | 'offline' | 'error'
+const connState = ref<ConnState>('loading')
+const connDetail = ref('')
+const kernelVer = ref('')
+const locations = ref<PlantModelLocation[]>([])
+const plantModel = ref<PlantModel | null>(null)
+const vehicles = reactive<VehicleState[]>([])
+const orders = reactive<OrderState[]>([])
+const ledgerStates = reactive<Record<string, string>>({})
+// 用户视角的路线问题：位置不匹配 / 无法出发 / 路线不通
+const routeProblems = computed(() => {
+  const problems = new Map<string, { label: string; tone: 'warn' | 'err'; text: string }>()
+  for (const v of vehicles) {
+    const problem = vehicleRouteProblem(plantModel.value, v, orders)
+    if (problem) problems.set(v.name, problem)
+  }
+  return problems
+})
+const dest = ref('')
+const selectedVehicle = ref('')
+const operation = ref('NOP')
+const selection = ref<MapSelection | null>(null)
+const sideTab = ref<'vehicles' | 'orders'>('vehicles')
+const orderFilter = ref<'active' | 'abnormal' | 'withdrawn' | 'finished' | 'all'>('active')
+const clock = ref(Date.now())
+const hoverTip = ref<{ text: string; sub?: string; x: number; y: number } | null>(null)
+const loggedIn = computed(() => session.loggedIn)
+const busy = ref(false)
+const levelBusy = ref(false)
+const zoomLevel = ref(1)
+const highlightOrder = ref<string | null>(null)
+const layers = reactive<MapLayers>({
+  locationLabels: true,
+  vehicleLabels: true,
+  pointNames: false,
+  blocks: false,
+  envelopes: false,
+  directions: true,
+})
+try {
+  Object.assign(layers, JSON.parse(localStorage.getItem('rcs_map_layers') || '{}'))
+} catch {
+  /* ignore */
+}
+watch(
+  layers,
+  (v) => {
+    renderer?.setLayers(v)
+    try {
+      localStorage.setItem('rcs_map_layers', JSON.stringify(v))
+    } catch {
+      /* ignore */
+    }
+  },
+  { deep: true },
+)
+
+let renderer: ReturnType<typeof createRenderer> | null = null
+/** 模板里的地图按钮：renderer 不是响应式的，经这层转发 */
+const mapCtl = {
+  zoomIn: () => renderer?.zoomIn(),
+  zoomOut: () => renderer?.zoomOut(),
+  reset: () => renderer?.resetView(),
+}
+let es: EventSource | null = null
+let resizeObserver: ResizeObserver | null = null
+let sseRetryTimer: number | null = null
+let clockTimer: number | null = null
+let sseConnecting = false
+let leavingPage = false
+
+function orderStateLabel(s: string, o?: OrderState): string {
+  if (o && (s === 'FAILED' || s === 'WITHDRAWN')) {
+    const kind = autoOrderKind(o)
+    if (kind === 'park' || kind === 'charge') return t('order.state.CANCELLED')
+  }
+  const key = `order.state.${s}`
+  return t(key) !== key ? t(key) : s
+}
+function orderTone(s: string, o?: OrderState): string {
+  if (o && (s === 'FAILED' || s === 'WITHDRAWN')) {
+    const kind = autoOrderKind(o)
+    if (kind === 'park' || kind === 'charge') return ''
+  }
+  if (s === 'BEING_PROCESSED') return 'accent'
+  if (s === 'FINISHED') return 'ok'
+  if (s === 'FAILED' || s === 'UNROUTABLE') return 'err'
+  return ''
+}
+function orderStage(s: string) {
+  const map: Record<string, number> = {
+    RAW: 1,
+    ACTIVE: 1,
+    DISPATCHABLE: 2,
+    BEING_PROCESSED: 3,
+    FINISHED: 4,
+  }
+  return map[s] ?? 0
+}
+
+const TERMINAL_ORDER = ['FINISHED', 'WITHDRAWN', 'FAILED', 'UNROUTABLE']
+/** 车辆还挂着一张已经结束的订单：车没回报完成，调度不会再给它派单 */
+// 撤单后内核要几秒到十几秒才放开车辆（等车回报取消、释放占用的点位），这段时间
+// 车上仍挂着已结束的订单，属于正常收尾。超过这个时长还没放开，才算卡单。
+const STUCK_AFTER_MS = 30_000
+const terminalSince = reactive<Record<string, number>>({})
+watch(
+  () => orders.map((o) => `${o.name}:${o.state}`).join('|'),
+  () => {
+    const now = Date.now()
+    for (const o of orders) {
+      if (TERMINAL_ORDER.includes(o.state)) terminalSince[o.name] ??= now
+      else delete terminalSince[o.name]
+    }
+  },
+  { immediate: true },
+)
+/** 车辆挂着已结束的订单：'wrapping' 正在收尾，'stuck' 超时仍未放开 */
+function endedOrderOf(v: VehicleState): { order: OrderState; phase: 'wrapping' | 'stuck' } | null {
+  if (!v.transportOrder) return null
+  const o = orders.find((x) => x.name === v.transportOrder)
+  if (!o || !TERMINAL_ORDER.includes(o.state)) return null
+  const since = terminalSince[o.name] ?? clock.value
+  return { order: o, phase: clock.value - since >= STUCK_AFTER_MS ? 'stuck' : 'wrapping' }
+}
+function stuckOrderOf(v: VehicleState): OrderState | null {
+  const e = endedOrderOf(v)
+  return e?.phase === 'stuck' ? e.order : null
+}
+const pickedEnding = computed(() => (pickedVehicle.value ? endedOrderOf(pickedVehicle.value) : null))
+const pickedStuck = computed(() => (pickedVehicle.value ? stuckOrderOf(pickedVehicle.value) : null))
+
+/** 车辆详情顶部：一个状态标签 + 一句话；受阻优先于车辆自身状态 */
+const vehicleNow = computed(() => {
+  const v = pickedVehicle.value
+  if (!v) return { label: '', tone: '', color: '#8b94a1', sentence: '' }
+  const meta = VEHICLE_STATUS[vehicleStatus(v)]
+  const ending = pickedEnding.value
+  if (ending?.phase === 'wrapping') {
+    return {
+      label: t('monitor.closing'),
+      tone: '',
+      color: meta.color,
+      sentence: t('monitor.closingSentence', { state: orderStateLabel(ending.order.state, ending.order) }),
+    }
+  }
+  const stuck = pickedStuck.value
+  if (stuck) {
+    return {
+      label: t('monitor.orderStuck'),
+      tone: 'warn',
+      color: '#c26a0a',
+      sentence: t('monitor.orderStuckSentence', { state: orderStateLabel(stuck.state, stuck) }),
+    }
+  }
+  const routeProblem = routeProblems.value.get(v.name)
+  if (routeProblem) {
+    return {
+      label: routeProblem.label,
+      tone: routeProblem.tone,
+      color: routeProblem.tone === 'err' ? '#c2312f' : '#c26a0a',
+      sentence: routeProblem.text,
+    }
+  }
+  const block = pickedBlock.value
+  if (block) {
+    return block.confirmed
+      ? { label: t('monitor.blocked'), tone: 'err', color: '#c2312f', sentence: '' }
+      : { label: t('monitor.waitingAhead'), tone: 'warn', color: '#c26a0a', sentence: '' }
+  }
+  const order = pickedOrder.value
+  // 普通空闲/未调度不需要再写一句“可以接受派单/不会派单”：
+  // 状态标签和下面的信息行已经表达了，重复反而显得吵。
+  let sentence =
+    vehicleStatus(v) === 'offline' || vehicleStatus(v) === 'error' ? statusHint(vehicleStatus(v)) : ''
+  if (order && autoOrderKind(order)) {
+    return { label: autoLabel(order), tone: '', color: meta.color, sentence: '' }
+  }
+  return { label: statusLabel(vehicleStatus(v)), tone: meta.tone, color: meta.color, sentence }
+})
+
+/** 订单最后一个目的地的操作；仅到达时不显示 */
+function orderOp(o: OrderState): string {
+  if (autoOrderKind(o)) return ''
+  const op = o.driveOrders?.at(-1)?.destination?.operation
+  return op && op !== 'NOP' && op !== 'MOVE' ? operationLabel(op) : ''
+}
+function autoLabel(o: OrderState): string {
+  const kind = autoOrderKind(o)
+  return kind ? autoOrderLabel(kind) : ''
+}
+/** 车辆当前执行的是自动停车/充电单 */
+function vehicleAutoOrder(v: VehicleState): OrderState | null {
+  const o = v.transportOrder ? orders.find((x) => x.name === v.transportOrder) : null
+  return o && autoOrderKind(o) && isActiveOrder(o) ? o : null
+}
+const isActiveOrder = (o: OrderState) => ['RAW', 'ACTIVE', 'DISPATCHABLE', 'BEING_PROCESSED'].includes(o.state)
+
+/** 订单卡上的一句人话：为什么这单还没动。 */
+function orderProblem(o: OrderState): string {
+  if (!isActiveOrder(o)) return ''
+  const vehicle = o.processingVehicle || o.intendedVehicle
+  if (!vehicle) return ''
+  const problem = routeProblems.value.get(vehicle)
+  return problem ? `${vehicle} ${problem.label}：${problem.text}` : ''
+}
+
+const ROW_COLOR: Record<string, string> = { ok: '#15803d', accent: '#2563eb', warn: '#c26a0a', err: '#c2312f', '': '#b4bac3' }
+
+/**
+ * 车辆在列表和统计里的归类：统计、筛选、行内状态都用这一份，保证数字和列表对得上。
+ * ready 可派单 · busy 在执行任务（含自动停车/充电）· attention 要人看一眼 · off 不参与（离线/未调度）
+ */
+type Bucket = 'ready' | 'busy' | 'attention' | 'off'
+const LOW_BATTERY = 30
+
+function bucketOf(v: VehicleState): Bucket {
+  const s = vehicleStatus(v)
+  if (s === 'offline' || s === 'standby') return 'off'
+  if (
+    s === 'error' ||
+    stuckOrderOf(v) ||
+    vehicleBlockState(v.name) === 'blocked' ||
+    routeProblems.value.has(v.name)
+  ) {
+    return 'attention'
+  }
+  if (!v.currentPosition) return 'attention'
+  if (v.transportOrder || s === 'executing' || s === 'charging') return 'busy'
+  return 'ready'
+}
+
+/** 每辆车一个状态 + 一句话：列表行、地图悬停用 */
+function rowOf(v: VehicleState): { label: string; tone: string; text: string } {
+  const s = vehicleStatus(v)
+  if (s === 'offline') return { label: t('vehicle.status.offline.label'), tone: '', text: t('monitor.offlineHint') }
+  if (s === 'standby') return { label: t('vehicle.status.standby.label'), tone: '', text: t('monitor.standbyHint') }
+  if (s === 'error') return { label: t('vehicle.status.error.label'), tone: 'err', text: t('monitor.errorHint') }
+  if (stuckOrderOf(v)) return { label: t('monitor.orderStuck'), tone: 'warn', text: t('monitor.stuckHint') }
+  const routeProblem = routeProblems.value.get(v.name)
+  if (routeProblem) return { label: routeProblem.label, tone: routeProblem.tone, text: routeProblem.text }
+  const block = blockedInfoFor(v.name)
+  if (block) {
+    const by = t('monitor.blockedBy', { name: block.blocker.name })
+    return block.confirmed
+      ? { label: t('monitor.blocked'), tone: 'err', text: `${vehicleOrderText(v) || t('monitor.waitingAhead')} · ${by}` }
+      : { label: t('monitor.waitingAhead'), tone: 'warn', text: `${vehicleOrderText(v) || t('monitor.waitingAhead')} · ${t('monitor.waitingFor', { name: block.blocker.name })}` }
+  }
+  if (!v.currentPosition) return { label: t('monitor.notReady'), tone: 'warn', text: t('monitor.unknownPoint') }
+  const auto = vehicleAutoOrder(v)
+  if (auto) return { label: autoLabel(auto), tone: '', text: vehicleOrderText(v) }
+  if (v.transportOrder) return { label: t('vehicle.status.executing.label'), tone: 'accent', text: vehicleOrderText(v) }
+  if (s === 'charging') return { label: t('vehicle.status.charging.label'), tone: 'warn', text: t('monitor.chargingAt', { point: v.currentPosition ?? '—' }) }
+  return { label: t('vehicle.status.idle.label'), tone: 'ok', text: t('monitor.atPoint', { point: v.currentPosition ?? '—' }) }
+}
+
+const fleet = computed(() => {
+  const c: Record<Bucket, number> = { ready: 0, busy: 0, attention: 0, off: 0 }
+  for (const v of vehicles) c[bucketOf(v)] += 1
+  return c
+})
+const FLEET_CELLS = computed<{ key: Bucket; label: string; dot: string }[]>(() => [
+  { key: 'ready', label: t('monitor.bucket.ready'), dot: 'ok' },
+  { key: 'busy', label: t('monitor.bucket.busy'), dot: 'accent' },
+  { key: 'attention', label: t('monitor.bucket.attention'), dot: 'err' },
+  { key: 'off', label: t('monitor.bucket.off'), dot: '' },
+])
+const fleetFilter = ref<Bucket | null>(null)
+function toggleFleetFilter(key: Bucket) {
+  fleetFilter.value = fleetFilter.value === key ? null : key
+  sideTab.value = 'vehicles'
+}
+
+const BUCKET_RANK: Record<Bucket, number> = { attention: 0, busy: 1, ready: 2, off: 3 }
+const sortedVehicles = computed(() =>
+  [...vehicles]
+    .filter((v) => !fleetFilter.value || bucketOf(v) === fleetFilter.value)
+    .sort((a, b) => BUCKET_RANK[bucketOf(a)] - BUCKET_RANK[bucketOf(b)] || a.name.localeCompare(b.name)),
+)
+
+function vehicleOrderText(v: VehicleState): string {
+  if (!v.transportOrder) return ''
+  const auto = vehicleAutoOrder(v)
+  if (auto) {
+    const kind = autoOrderKind(auto)
+    return t(kind === 'charge' ? 'monitor.goCharge' : kind === 'test' ? 'monitor.goTest' : kind === 'yield' ? 'monitor.goYield' : 'monitor.goPark', { place: orderDestination(auto) || t('vehicle.location.other') })
+  }
+  const o = orders.find((x) => x.name === v.transportOrder)
+  const d = o ? orderDestination(o) : ''
+  const stops = o ? orderStops(o) : []
+  if (stops.length > 1) {
+    const cur = stops.findIndex((s) => s.status === 'current') + 1
+    return t('monitor.toStop', { name: d, cur: cur || stops.length, total: stops.length })
+  }
+  return d ? t('monitor.toDestination', { name: d }) : t('monitor.orderRef', { name: v.transportOrder ?? '' })
+}
+
+const orderCounts = computed(() => {
+  const c = { active: 0, abnormal: 0, withdrawn: 0, finished: 0 }
+  for (const o of orders) c[orderInsight(o, vehicles, clock.value).category] += 1
+  return c
+})
+const visibleOrders = computed(() =>
+  orders
+    .filter((o) => orderFilter.value === 'all' || orderInsight(o, vehicles, clock.value).category === orderFilter.value)
+    .sort((a, b) => (b.creationTime ?? '').localeCompare(a.creationTime ?? '')),
+)
+function insightOf(o: OrderState) {
+  return orderInsight(o, vehicles, clock.value)
+}
+const ORDER_FILTERS = computed(() => [
+  { key: 'active', label: t('monitor.filter.active') },
+  { key: 'abnormal', label: t('monitor.filter.abnormal') },
+  { key: 'finished', label: t('monitor.filter.finished') },
+  { key: 'withdrawn', label: t('monitor.filter.withdrawn') },
+] as const)
+function emptyOrderText(): string {
+  if (orderFilter.value === 'abnormal') return t('monitor.empty.abnormal')
+  if (orderFilter.value === 'withdrawn') return t('monitor.empty.withdrawn')
+  if (orderFilter.value === 'finished') return t('monitor.empty.finished')
+  return t('monitor.empty.active')
+}
+
+const pickedVehicle = computed(() =>
+  selection.value?.kind === 'vehicle'
+    ? (vehicles.find((v) => v.name === selection.value?.name) ?? null)
+    : null,
+)
+const blockedCandidates = computed(() => {
+  const result = new Map<string, BlockedStep>()
+  for (const vehicle of vehicles) {
+    if (!vehicle.transportOrder) continue
+    if (routeProblems.value.has(vehicle.name)) continue
+    const order = orders.find((o) => o.name === vehicle.transportOrder)
+    if (!order || !['ACTIVE', 'DISPATCHABLE', 'BEING_PROCESSED'].includes(order.state)) continue
+    const info = findNextBlockedStep(order, vehicle, vehicles)
+    if (info) result.set(vehicle.name, info)
+  }
+  return result
+})
+
+const blockedSince = reactive<Record<string, number>>({})
+
+watch(
+  blockedCandidates,
+  (next) => {
+    const now = Date.now()
+    for (const key of Object.keys(blockedSince)) {
+      if (!next.has(key)) delete blockedSince[key]
+    }
+    for (const key of next.keys()) {
+      if (!(key in blockedSince)) blockedSince[key] = now
+    }
+  },
+  { immediate: true },
+)
+
+function blockedInfoFor(name: string) {
+  const info = blockedCandidates.value.get(name)
+  if (!info) return null
+  const since = blockedSince[name] ?? clock.value
+  return { ...info, confirmed: clock.value - since >= BLOCK_CONFIRM_MS }
+}
+
+const pickedBlock = computed(() =>
+  pickedVehicle.value ? blockedInfoFor(pickedVehicle.value.name) : null,
+)
+
+function vehicleBlockState(name: string): 'blocked' | 'waiting' | null {
+  const info = blockedInfoFor(name)
+  if (!info) return null
+  return info.confirmed ? 'blocked' : 'waiting'
+}
+const pickedPoint = computed(() =>
+  selection.value?.kind === 'point'
+    ? (plantModel.value?.points.find((p) => p.name === selection.value?.name) ?? null)
+    : null,
+)
+const pickedPath = computed(() =>
+  selection.value?.kind === 'path'
+    ? (plantModel.value?.paths.find((p) => p.name === selection.value?.name) ?? null)
+    : null,
+)
+const pickedLocation = computed(() =>
+  selection.value?.kind === 'location'
+    ? (plantModel.value?.locations.find((l) => l.name === selection.value?.name) ?? null)
+    : null,
+)
+
+function vehiclesAtPoint(pointName: string): VehicleState[] {
+  return vehicles.filter((v) => v.currentPosition === pointName)
+}
+function locationsForPoint(pointName: string): PlantModelLocation[] {
+  return (plantModel.value?.locations ?? []).filter((l) =>
+    l.links.some((link) => link.pointName === pointName),
+  )
+}
+function pathsFromPoint(pointName: string) {
+  return (plantModel.value?.paths ?? []).filter((p) => p.srcPointName === pointName)
+}
+function pathsToPoint(pointName: string) {
+  return (plantModel.value?.paths ?? []).filter((p) => p.destPointName === pointName)
+}
+function vehiclesAtLocation(loc: PlantModelLocation): VehicleState[] {
+  const points = new Set(loc.links.map((l) => l.pointName))
+  return vehicles.filter((v) => v.currentPosition && points.has(v.currentPosition))
+}
+function blocksForPath(pathName: string) {
+  return (plantModel.value?.blocks ?? []).filter((b) => b.memberNames.includes(pathName))
+}
+function pathEnvelopeKeys(pathName: string): string[] {
+  const path = plantModel.value?.paths.find((p) => p.name === pathName)
+  return (path?.vehicleEnvelopes ?? []).map((e) => e.key ?? '').filter(Boolean)
+}
+function fmtPos(p?: { x: number; y: number; z?: number } | null): string {
+  return p ? `${p.x}, ${p.y}${p.z ? `, ${p.z}` : ''}` : '—'
+}
+
+const pickedOrder = computed(() => {
+  const v = pickedVehicle.value
+  if (!v?.transportOrder) return null
+  const o = orders.find((x) => x.name === v.transportOrder) ?? null
+  return o && isActiveOrder(o) ? o : null
+})
+const pickedLocationMeta = computed(() => {
+  const l = pickedLocation.value
+  if (!l) return null
+  const kind = locationKind(l.typeName)
+  const all = operationsFor(l.typeName, plantModel.value?.locationTypes)
+  return {
+    kindLabel: locationKindLabel(kind),
+    ops: all.filter((op) => op !== 'NOP').map(operationLabel),
+    options: all,
+    dispatchable: all.length > 0,
+  }
+})
+
+const dispatchPreview = ref<{ points: string[]; length: number } | null>(null)
+let previewSeq = 0
+watch(
+  () => [dest.value, selectedVehicle.value, vehicles.find((x) => x.name === selectedVehicle.value)?.currentPosition] as const,
+  async ([d, name, at]) => {
+    const seq = ++previewSeq
+    if (!d || !name || !at || !plantModel.value) {
+      dispatchPreview.value = null
+      return
+    }
+    try {
+      const r = (await bff.routes(name, [d], at)).routes[0]
+      if (seq !== previewSeq) return
+      dispatchPreview.value = r ? { points: r.points, length: routeLength(plantModel.value, r.points) } : null
+    } catch {
+      if (seq === previewSeq) dispatchPreview.value = null
+    }
+  },
+)
+const dispatchIntent = ref(false)
+watch([dispatchPreview, dispatchIntent], ([r, on]) => {
+  const v = vehicles.find((x) => x.name === selectedVehicle.value)
+  renderer?.setPreviewRoute(on && r && v ? { points: r.points, color: VEHICLE_STATUS[vehicleStatus(v)].color } : null)
+})
+const dispatchDistance = computed(() => (dispatchPreview.value ? formatDistance(dispatchPreview.value.length) : null))
+watch(dest, (d) => renderer?.setPreviewDest(d || null))
+watch(
+  () => vehicles.map((v) => v.name).join('\u0000'),
+  () => {
+    const names = new Set(vehicles.map((v) => v.name))
+    if (selection.value?.kind === 'vehicle' && !names.has(selection.value.name)) {
+      selection.value = null
+      renderer?.setSelection(null)
+    }
+    if (selectedVehicle.value && !names.has(selectedVehicle.value)) {
+      selectedVehicle.value = ''
+    }
+  },
+)
+const dispatchBar = ref<InstanceType<typeof DispatchBar> | null>(null)
+const dispatchVehicles = computed(() =>
+  vehicles.filter((v) => !routeProblems.value.has(v.name)),
+)
+watch(routeProblems, (problems) => {
+  if (selectedVehicle.value && problems.has(selectedVehicle.value)) {
+    selectedVehicle.value = ''
+  }
+})
+
+function clearDispatchTarget() {
+  dest.value = ''
+  selectedVehicle.value = ''
+  dispatchPreview.value = null
+  dispatchIntent.value = false
+  renderer?.setPreviewDest(null)
+}
+
+/** 让行完成后，把参与这次让行的车辆选中态收掉，避免动作结束了车还亮着。 */
+function clearVehicleSelection(names: string[]) {
+  if (
+    selection.value?.kind === 'vehicle' &&
+    names.includes(selection.value.name)
+  ) {
+    selection.value = null
+    renderer?.setSelection(null)
+  }
+  if (selectedVehicle.value && names.includes(selectedVehicle.value)) {
+    selectedVehicle.value = ''
+  }
+}
+
+function select(
+  sel: MapSelection | null,
+  opts: { center?: boolean; stageVehicle?: boolean } = {},
+) {
+  if (yielding.value) cancelYield()
+
+  const same =
+    !!sel &&
+    !!selection.value &&
+    sel.kind === selection.value.kind &&
+    sel.name === selection.value.name
+  if (same) {
+    selection.value = null
+    renderer?.setSelection(null)
+    clearDispatchTarget()
+    return
+  }
+
+  selection.value = sel
+  renderer?.setSelection(sel)
+  const stageVehicle = opts.stageVehicle ?? true
+  if (sel?.kind === 'vehicle') {
+    const v = vehicles.find((x) => x.name === sel.name)
+    if (stageVehicle) {
+      selectedVehicle.value =
+        v && canDispatch(v) && v.currentPosition && !routeProblems.value.has(v.name)
+          ? v.name
+          : ''
+    }
+  } else if (!sel) {
+    clearDispatchTarget()
+  } else if (sel?.kind === 'location') {
+    if (locations.value.some((l) => l.name === sel.name)) dest.value = sel.name
+  } else {
+    clearDispatchTarget()
+  }
+  if (sel?.kind === 'vehicle' && opts.center) {
+    const p = renderer?.vehiclePosition(sel.name)
+    if (p) renderer?.centerOn(p)
+  }
+}
+const selectVehicle = (name: string, center = false, stage = true) =>
+  select({ kind: 'vehicle', name }, { center, stageVehicle: stage })
+const selectPointByName = (name: string) => select({ kind: 'point', name })
+const selectLocationByName = (name: string) => select({ kind: 'location', name })
+const clearSelection = () => select(null)
+
+/** 派车栏的 ❌：同时收起库位选中态，避免“目标没了但库位还亮着”。 */
+function onClearDestination() {
+  dest.value = ''
+  dispatchIntent.value = false
+  if (selection.value?.kind === 'location') {
+    selection.value = null
+    renderer?.setSelection(null)
+  }
+}
+
+function focusOrder(o: OrderState) {
+  if (o.processingVehicle) selectVehicle(o.processingVehicle, false, false)
+  else message.info(t('monitor.waitingDispatch', { name: o.name }))
+}
+
+function locateVehicle(name: string) {
+  const p = renderer?.vehiclePosition(name)
+  if (p) renderer?.centerOn(p)
+  else message.warning(t('monitor.noPositionReported'))
+}
+
+interface YieldSpot {
+  point: string
+  route: string[]
+  distance: number
+  park: boolean
+}
+const yielding = ref<{ blocker: string; victim: string; spots: YieldSpot[]; chosen: string | null; route: string[] } | null>(null)
+const yieldBusy = ref(false)
+
+/** 挡路的车能不能挪：只有空闲、没任务（或只是自动停车）的车可以 */
+function canYield(v: VehicleState): boolean {
+  return canDispatch(v) && (!v.transportOrder || !!vehicleAutoOrder(v)) && !!v.currentPosition
+}
+
+/** 让行候选：空着的、不在受阻车后续路线上的点，由调度内核算路线和距离；停车位优先 */
+async function yieldSpots(blocker: VehicleState, victim: VehicleState): Promise<YieldSpot[]> {
+  const m = plantModel.value
+  if (!m || !blocker.currentPosition) return []
+  const occupied = new Set(vehicles.map((v) => v.currentPosition).filter(Boolean) as string[])
+  const order = victim.transportOrder ? orders.find((o) => o.name === victim.transportOrder) : null
+  const onRoute = new Set<string>()
+  for (const st of order ? remainingSteps(order) : []) {
+    if (st.sourcePoint) onRoute.add(st.sourcePoint)
+    if (st.destinationPoint) onRoute.add(st.destinationPoint)
+  }
+  const free = m.points.filter((p) => !occupied.has(p.name) && !onRoute.has(p.name))
+  const { routes } = await bff.routes(blocker.name, free.map((p) => p.name), blocker.currentPosition)
+  const types = new Map(m.points.map((p) => [p.name, p.type]))
+  return routes
+    .map((r) => ({
+      point: r.destination,
+      route: r.points,
+      distance: routeLength(m, r.points),
+      park: types.get(r.destination) === 'PARK_POSITION',
+    }))
+    .sort((a, b) => Number(b.park) - Number(a.park) || a.distance - b.distance)
+    .slice(0, 3)
+    .sort((a, b) => a.distance - b.distance)
+}
+
+async function startYield() {
+  const block = pickedBlock.value
+  const victim = pickedVehicle.value
+  if (!block || !victim) return
+  const blocker = vehicles.find((v) => v.name === block.blocker.name)
+  if (!blocker) return
+  let spots: YieldSpot[]
+  try {
+    spots = await yieldSpots(blocker, victim)
+  } catch (e) {
+    message.error(t('monitor.yieldCalcFail', { err: friendlyError(e) }))
+    return
+  }
+  if (!spots.length) {
+    message.warning(t('monitor.yieldNoSpot', { name: blocker.name }))
+    return
+  }
+  yielding.value = { blocker: blocker.name, victim: victim.name, spots, chosen: spots[0].point, route: spots[0].route }
+  syncYieldMap()
+}
+async function chooseYield(point: string) {
+  const y = yielding.value
+  if (!y) return
+  y.chosen = point
+  const known = y.spots.find((sp) => sp.point === point)
+  if (known) {
+    y.route = known.route
+  } else {
+    // 地图上点的位置：同样让内核算一下能不能开过去
+    const blocker = vehicles.find((v) => v.name === y.blocker)
+    y.route = []
+    try {
+      const r = (await bff.routes(y.blocker, [point], blocker?.currentPosition ?? undefined)).routes[0]
+      if (yielding.value?.chosen !== point) return
+      if (!r) {
+        message.warning(t('monitor.yieldCannotReach', { name: y.blocker, point }))
+        y.chosen = y.spots[0]?.point ?? null
+        y.route = y.spots[0]?.route ?? []
+      } else {
+        y.route = r.points
+      }
+    } catch {
+      /* 算不出来就不画路线 */
+    }
+  }
+  syncYieldMap()
+}
+function syncYieldMap() {
+  const y = yielding.value
+  renderer?.setYieldPick(y ? { vehicle: y.blocker, candidates: y.spots.map((sp) => sp.point), chosen: y.chosen, route: y.route } : null)
+}
+function cancelYield() {
+  yielding.value = null
+  renderer?.setYieldPick(null)
+}
+const yieldChosenOutside = computed(
+  () => !!yielding.value?.chosen && !yielding.value.spots.some((s) => s.point === yielding.value!.chosen),
+)
+
+async function confirmYield() {
+  const y = yielding.value
+  if (!y?.chosen || yieldBusy.value) return
+  yieldBusy.value = true
+  try {
+    await bff.createPointOrder(y.chosen, y.blocker)
+    message.success(t('monitor.yieldMoving', { name: y.blocker, point: y.chosen }))
+    cancelYield()
+    // 让行动作已经交给车执行；被挡车/让路车的选中态不再代表任何未完成操作。
+    clearVehicleSelection([y.blocker, y.victim])
+    await refreshOrders()
+  } catch (e) {
+    message.error(t('monitor.yieldFail', { err: friendlyError(e) }))
+  } finally {
+    yieldBusy.value = false
+  }
+}
+
+function orderProgress(o: OrderState): string {
+  if (o.state !== 'BEING_PROCESSED') return orderStateLabel(o.state, o)
+  const drive = o.driveOrders?.[Math.max(0, o.currentDriveOrderIndex ?? 0)]
+  const total = drive?.route?.steps?.length ?? 0
+  const done = Math.max(0, o.currentRouteStepIndex ?? 0)
+  if (!total) return t('vehicle.status.executing.label')
+  const left = Math.max(0, total - done)
+  return left === 0 ? t('monitor.arriving') : t('monitor.segmentsLeft', { n: left })
+}
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success(t('monitor.copyOk'))
+  } catch {
+    message.error(t('monitor.copyFail'))
+  }
+}
+
+const vehicleMenuOptions = computed<DropdownOption[]>(() => {
+  const v = pickedVehicle.value
+  if (!v) return []
+  const out: DropdownOption[] = [{ key: 'locate', label: t('monitor.locate'), icon: () => h(Crosshair, { size: 15, strokeWidth: 1.75 }) }]
+  const o = pickedOrder.value
+  if (o) {
+    out.push({ key: 'copy', label: t('monitor.copyOrder'), icon: () => h(Copy, { size: 15, strokeWidth: 1.75 }) })
+    if (!autoOrderKind(o)) out.push({ key: 'withdraw', label: t('monitor.withdrawTask'), icon: () => h(X, { size: 15, strokeWidth: 1.75 }) })
+  }
+  return out
+})
+function onVehicleMenu(key: string) {
+  const v = pickedVehicle.value
+  if (!v) return
+  if (key === 'locate') locateVehicle(v.name)
+  else if (key === 'copy' && pickedOrder.value) void copyText(pickedOrder.value.name)
+  else if (key === 'withdraw' && pickedOrder.value) withdraw(pickedOrder.value.name)
+}
+
+/** 详情里唯一的一个操作：只在需要人处理时出现 */
+const detailAction = computed<{ label: string; run: () => void } | null>(() => {
+  const v = pickedVehicle.value
+  if (!v) return null
+  if (pickedStuck.value) return { label: t('monitor.releaseVehicle'), run: () => releaseStuck(v) }
+  const block = pickedBlock.value
+  if (block?.confirmed && canYield(block.blocker)) return { label: t('monitor.assignYield', { name: block.blocker.name }), run: () => void startYield() }
+  return null
+})
+
+let drag: { x: number; y: number; moved: boolean } | null = null
+const dragging = ref(false)
+
+function onCanvasDown(e: PointerEvent) {
+  if (e.button !== 0) return
+  drag = { x: e.clientX, y: e.clientY, moved: false }
+  ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
+}
+function onCanvasMove(e: PointerEvent) {
+  if (drag) {
+    const dx = e.clientX - drag.x
+    const dy = e.clientY - drag.y
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return
+    drag.moved = true
+    dragging.value = true
+    hoverTip.value = null
+    renderer?.panBy(dx, dy)
+    drag.x = e.clientX
+    drag.y = e.clientY
+    return
+  }
+  const picked = renderer?.pick(e.clientX, e.clientY) ?? null
+  renderer?.setHover(picked)
+  hoverTip.value = picked ? { ...hoverText(picked), x: e.clientX + 14, y: e.clientY + 16 } : null
+}
+function onCanvasUp(e: PointerEvent) {
+  const wasDrag = drag?.moved
+  drag = null
+  dragging.value = false
+  if (wasDrag) return
+  if (yielding.value) {
+    const pt = renderer?.pickPoint(e.clientX, e.clientY)
+    const occupied = new Set(vehicles.map((v) => v.currentPosition))
+    if (pt && !occupied.has(pt)) void chooseYield(pt)
+    else if (pt) message.warning(t('monitor.alreadyAt', { point: pt }))
+    return
+  }
+  select(renderer?.pick(e.clientX, e.clientY) ?? null)
+}
+function onCanvasLeave() {
+  hoverTip.value = null
+  renderer?.setHover(null)
+}
+function onWheel(e: WheelEvent) {
+  e.preventDefault()
+  const rect = (e.target as HTMLElement).getBoundingClientRect()
+  renderer?.zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - rect.left, e.clientY - rect.top)
+}
+
+function hoverText(sel: MapSelection): { text: string; sub?: string } {
+  if (sel.kind === 'vehicle') {
+    const v = vehicles.find((x) => x.name === sel.name)
+    return { text: sel.name, sub: v ? `${rowOf(v).label} · ${rowOf(v).text}` : undefined }
+  }
+  if (sel.kind === 'path') {
+    const p = plantModel.value?.paths.find((item) => item.name === sel.name)
+    return { text: p ? `${p.srcPointName} → ${p.destPointName}` : sel.name, sub: t('monitor.path') }
+  }
+  if (yielding.value && sel.kind === 'point') return { text: sel.name, sub: t('monitor.clickYieldPoint') }
+  if (sel.kind === 'location') {
+    const l = plantModel.value?.locations.find((item) => item.name === sel.name)
+    return { text: sel.name, sub: l ? t('monitor.clickDispatchLocation', { kind: locationKindLabel(locationKind(l.typeName)) }) : t('vehicle.location.other') }
+  }
+  return { text: sel.name, sub: t('monitor.pointType') }
+}
+
+const LAYER_ITEMS: { key: keyof MapLayers; label: string }[] = [
+  { key: 'vehicleLabels', label: t('monitor.layer.vehicleLabels') },
+  { key: 'locationLabels', label: t('monitor.layer.locationLabels') },
+  { key: 'pointNames', label: t('monitor.layer.pointNames') },
+  { key: 'directions', label: t('monitor.layer.directions') },
+  { key: 'blocks', label: t('monitor.layer.blocks') },
+  { key: 'envelopes', label: t('monitor.layer.envelopes') },
+]
+
+function previewDest(name: string | null) {
+  renderer?.setPreviewDest(name ?? (dest.value || null))
+}
+
+async function refreshOrders() {
+  try {
+    const [os, ledger] = await Promise.all([
+      api.orders(),
+      bff.orders().catch(() => null),
+    ])
+    Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
+    Object.assign(ledgerStates, ledger?.ledger_states ?? {})
+    const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
+    orders.splice(0, orders.length, ...normalized)
+    renderer?.setOrders(normalized)
+  } catch {
+    /* 保留上一次列表；SSE/下次刷新会恢复 */
+  }
+}
+
+// openTCS 7.5 的 SSE 与 REST 序列化不一致：
+// REST /vehicles 的 state/procState 是字符串，SSE 里是 {state,timestamp}/{procState,timestamp}。
+// 不归一化就会把对象塞进车辆列表，模板 .toLowerCase() 直接抛异常。
+type SseVehicleState = Omit<VehicleState, 'state' | 'procState'> & {
+  state: string | { state?: string }
+  procState: string | { procState?: string }
+  // 内核 SSE 把精确位姿序列化成 pose.position；REST 是 precisePosition。
+  pose?: { position?: { x: number; y: number; z?: number } | null; orientationAngle?: number | null } | null
+}
+type SseOrderState = Omit<OrderState, 'state'> & {
+  state: string | { state?: string }
+}
+
+function normalizeVehicle(raw: SseVehicleState): VehicleState {
+  const state = typeof raw.state === 'string' ? raw.state : raw.state?.state ?? 'UNKNOWN'
+  const procState =
+    typeof raw.procState === 'string' ? raw.procState : raw.procState?.procState ?? 'IDLE'
+  const posePosition = raw.pose?.position
+  const precisePosition =
+    raw.precisePosition ?? (posePosition && posePosition.x !== undefined ? posePosition : null)
+  const orientationAngle = raw.orientationAngle ?? raw.pose?.orientationAngle ?? 0
+  return { ...raw, state, procState, precisePosition, orientationAngle } as VehicleState
+}
+
+function normalizeOrder(raw: SseOrderState): OrderState {
+  const state = typeof raw.state === 'string' ? raw.state : raw.state?.state ?? 'UNKNOWN'
+  return { ...raw, state } as OrderState
+}
+
+function handleEvent(e: MessageEvent) {
+  const data = JSON.parse(e.data) as {
+    currentObjectState?: SseVehicleState | SseOrderState
+  }
+  const cur = data.currentObjectState
+  if (!cur || typeof cur.name !== 'string') return
+  if ('procState' in cur) {
+    const vehicle = normalizeVehicle(cur)
+    renderer?.upsertVehicle(vehicle)
+    const i = vehicles.findIndex((v) => v.name === vehicle.name)
+    if (i >= 0) vehicles[i] = vehicle
+    else vehicles.push(vehicle)
+  } else if ('driveOrders' in cur || 'state' in cur) {
+    const order = normalizeOrder(cur)
+    renderer?.upsertOrder(applyLedgerState(order, ledgerStates))
+    void refreshOrders()
+    // 订单结束后内核会陆续放开车辆，但空闲车不一定再推事件：几秒后按 REST 校正一次
+    if (TERMINAL_ORDER.includes(order.state)) scheduleVehicleResync()
+  }
+}
+
+let resyncTimers: number[] = []
+function scheduleVehicleResync() {
+  for (const delay of [3000, 10000, 30000]) {
+    resyncTimers.push(window.setTimeout(() => void reloadVehicles().catch(() => undefined), delay))
+  }
+}
+
+function closeRealtime() {
+  if (sseRetryTimer !== null) {
+    window.clearTimeout(sseRetryTimer)
+    sseRetryTimer = null
+  }
+  es?.close()
+  es = null
+}
+
+function scheduleSseReconnect() {
+  if (leavingPage || sseRetryTimer !== null || !loggedIn.value) return
+  sseRetryTimer = window.setTimeout(() => {
+    sseRetryTimer = null
+    if (!leavingPage && loggedIn.value) void connectSse()
+  }, 1500)
+}
+
+async function connectSse() {
+  if (leavingPage || sseConnecting) return
+  sseConnecting = true
+  // 刷新/重连前先关旧连接，避免 Safari 把旧 SSE 留在 6 条同源连接配额里
+  closeRealtime()
+  let source: EventSource
+  try {
+    // 先换短时票据（长期令牌不进查询串/日志，ADR-016）
+    source = await api.sse()
+  } catch (e) {
+    const text = String(e)
+    connState.value = 'error'
+    connDetail.value = t('monitor.sseTicketFail', { err: text })
+    if (!text.includes('401') && !text.includes('登录已过期') && !text.includes('缺少认证')) {
+      scheduleSseReconnect()
+    }
+    sseConnecting = false
+    return
+  }
+  sseConnecting = false
+  if (leavingPage) {
+    source.close()
+    return
+  }
+  es = source
+  source.onmessage = handleEvent
+  source.addEventListener('vehicles', (e) => handleEvent(e as MessageEvent))
+  source.addEventListener('/events/vehicles', (e) => handleEvent(e as MessageEvent))
+  source.addEventListener('transportOrders', (e) => handleEvent(e as MessageEvent))
+  source.addEventListener('/events/transportOrders', (e) => handleEvent(e as MessageEvent))
+  source.onopen = () => {
+    if (es === source) {
+      connState.value = 'live'
+      connDetail.value = ''
+    }
+  }
+  source.onerror = () => {
+    if (es !== source) {
+      source.close()
+      return
+    }
+    connState.value = 'offline'
+    connDetail.value = ''
+    source.close()
+    es = null
+    scheduleSseReconnect()
+  }
+}
+
+async function loadSnapshot() {
+  const [ver, model, vs, os, ledger] = await Promise.all([
+    api.version().catch(() => null),
+    api.plantModel(),
+    api.vehicles(),
+    api.orders(),
+    bff.orders().catch(() => null),
+  ])
+  if (ver) kernelVer.value = ver.baselineVersion
+  plantModel.value = model
+  // 订单固定用 NOP；过滤掉 Fire door 这类不支持 NOP 的库位
+  locations.value = dispatchableLocations(model.locations, model.locationTypes)
+  renderer?.setModel(model)
+  renderer?.setVehicles(vs)
+  vehicles.splice(0, vehicles.length, ...vs)
+  Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
+  Object.assign(ledgerStates, ledger?.ledger_states ?? {})
+  const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
+  orders.splice(0, orders.length, ...normalized)
+  renderer?.setOrders(normalized)
+  connState.value = 'live'
+  connDetail.value = ''
+}
+
+async function reloadVehicles() {
+  const vs = await api.vehicles()
+  vehicles.splice(0, vehicles.length, ...vs)
+  renderer?.setVehicles(vs)
+}
+
+const pickedLevelAction = computed<{ label: string; disabled: boolean; title: string } | null>(() => {
+  const v = pickedVehicle.value
+  if (!v) return null
+  const inService = v.integrationLevel === 'TO_BE_UTILIZED'
+  if (inService) {
+    return { label: t('monitor.exitDispatch'), disabled: levelBusy.value, title: t('monitor.exitDispatchHint') }
+  }
+  const offline = vehicleStatus(v) === 'offline' || vehicleStatus(v) === 'error'
+  return {
+    label: t('monitor.joinDispatch'),
+    disabled: levelBusy.value || offline,
+    title: offline ? t('monitor.joinDispatchOffline') : t('monitor.joinDispatchHint'),
+  }
+})
+
+function toggleVehicleLevel() {
+  const v = pickedVehicle.value
+  const action = pickedLevelAction.value
+  if (!v || !action || action.disabled) return
+  if (v.integrationLevel === 'TO_BE_UTILIZED') {
+    dialog.warning({
+      title: t('monitor.exitDispatchTitle', { name: v.name }),
+      content: v.transportOrder
+        ? t('monitor.exitDispatchBusy')
+        : t('monitor.exitDispatchIdle'),
+      positiveText: t('monitor.exitDispatch'),
+      negativeText: t('common.cancel'),
+      onPositiveClick: () => setVehicleLevel(v.name, false),
+    })
+    return
+  }
+  void setVehicleLevel(v.name, true)
+}
+
+async function setVehicleLevel(name: string, online: boolean) {
+  if (levelBusy.value) return
+  levelBusy.value = true
+  try {
+    await api.setIntegrationLevel(name, online ? 'TO_BE_UTILIZED' : 'TO_BE_RESPECTED')
+    await reloadVehicles()
+    message.success(online ? t('monitor.joinedDispatch', { name }) : t('monitor.leftDispatch', { name }))
+  } catch (e) {
+    message.error(t('monitor.dispatchChangeFail', { action: online ? t('monitor.joinDispatch') : t('monitor.exitDispatch'), err: friendlyError(e) }))
+  } finally {
+    levelBusy.value = false
+  }
+}
+
+async function placeOrder() {
+  if (!dest.value || busy.value) return
+  // 手动指定车辆 → 原样提交；未指定 → 交给服务端自动选车（空闲优先/避让占路/剩余路程）
+  const explicit = selectedVehicle.value
+  const autoVehicle = explicit || dispatchVehicles.value.find((v) => canDispatch(v) && v.currentPosition)?.name
+  if (!autoVehicle) {
+    message.warning(t('monitor.noExecutableVehicle'))
+    return
+  }
+  const target = vehicles.find((v) => v.name === autoVehicle)
+  if (explicit && target && !canDispatch(target)) {
+    message.warning(t('monitor.cannotDispatchStatus', { name: target.name, status: statusLabel(vehicleStatus(target)) }))
+    return
+  }
+  busy.value = true
+  try {
+    const op = operationsFor(locations.value.find((l) => l.name === dest.value)?.typeName ?? '', plantModel.value?.locationTypes).includes(operation.value)
+      ? operation.value
+      : 'NOP'
+    const created = await bff.createOrder(dest.value, explicit, op)
+    const chosen = created?.intendedVehicle
+    message.success(
+      op === 'NOP'
+        ? (chosen ? t('monitor.dispatchedToVehicle', { name: dest.value, vehicle: chosen }) : t('monitor.dispatchedTo', { name: dest.value }))
+        : (chosen ? t('monitor.dispatchedWithOpVehicle', { name: dest.value, op: operationLabel(op), vehicle: chosen }) : t('monitor.dispatchedWithOp', { name: dest.value, op: operationLabel(op) })),
+    )
+    selection.value = null
+    renderer?.setSelection(null)
+    clearDispatchTarget()
+    await refreshOrders()
+    sideTab.value = 'orders'
+    orderFilter.value = 'active'
+    highlightOrder.value = created?.name ?? null
+    window.setTimeout(() => (highlightOrder.value = null), 2400)
+  } catch (e) {
+    message.error(t('monitor.dispatchFail', { err: friendlyError(e) }))
+  } finally {
+    busy.value = false
+  }
+}
+
+function releaseStuck(v: VehicleState) {
+  const o = stuckOrderOf(v)
+  if (!o) return
+  dialog.warning({
+    title: t('monitor.releaseTitle', { name: v.name }),
+    content: t('monitor.releaseContent', { order: o.name }),
+    positiveText: t('monitor.releaseVehicle'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      try {
+        await bff.releaseStuckOrder(o.name)
+        message.success(t('monitor.releaseDone', { name: v.name }))
+      } catch (e) {
+        // 内核已经自己放开了车：页面数据落后，刷新即可，不算失败
+        if (!/已经没有挂在车辆上/.test(String(e))) {
+          message.error(t('monitor.releaseFail', { err: friendlyError(e) }))
+          return
+        }
+        message.info(t('monitor.alreadyFree', { name: v.name }))
+      } finally {
+        await Promise.all([reloadVehicles(), refreshOrders()])
+      }
+    },
+  })
+}
+
+function withdraw(name: string) {
+  dialog.warning({
+    title: t('monitor.withdrawTitle'),
+    content: t('monitor.withdrawContent', { name }),
+    positiveText: t('monitor.withdrawAction'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      try {
+        await bff.withdrawOrder(name)
+        message.success(t('monitor.withdrawDone', { name }))
+        await refreshOrders()
+      } catch (e) {
+        message.error(t('monitor.withdrawFail', { err: friendlyError(e) }))
+      }
+    },
+  })
+}
+
+const moreOptions = computed<DropdownOption[]>(() => [
+  {
+    key: 'online',
+    label: t('monitor.joinAll'),
+    icon: () => h(Power, { size: 15, strokeWidth: 1.75 }),
+  },
+  { type: 'divider', key: 'd1' },
+  {
+    key: 'clear',
+    label: t('monitor.withdrawAll'),
+    disabled: !orders.some(isActiveOrder),
+    icon: () => h(Trash2, { size: 15, strokeWidth: 1.75 }),
+    props: { style: 'color: var(--err)' },
+  },
+])
+function onMore(key: string) {
+  if (key === 'online') void bringVehiclesOnline()
+  else if (key === 'clear') clearActiveOrders()
+}
+
+async function bringVehiclesOnline() {
+  const targets = vehicles.filter((v) => vehicleStatus(v) === 'standby')
+  if (!targets.length) {
+    message.info(vehicles.some((v) => vehicleStatus(v) === 'offline') ? t('monitor.allJoining') : t('monitor.allJoined'))
+    return
+  }
+  const results = await Promise.allSettled(targets.map((v) => api.setIntegrationLevel(v.name, 'TO_BE_UTILIZED')))
+  await reloadVehicles()
+  const ok = results.filter((r) => r.status === 'fulfilled').length
+  if (ok === targets.length) message.success(t('monitor.joinResult', { n: ok }))
+  else message.warning(t('monitor.joinPartial', { ok, total: targets.length }))
+}
+
+function clearActiveOrders() {
+  const active = orders.filter(isActiveOrder)
+  if (!active.length) return
+  dialog.error({
+    title: t('monitor.withdrawAllTitle', { n: active.length }),
+    content: t('monitor.withdrawAllContent'),
+    positiveText: t('monitor.withdrawAllAction'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      const results = await Promise.allSettled(active.map((o) => bff.withdrawOrder(o.name)))
+      await refreshOrders()
+      const ok = results.filter((r) => r.status === 'fulfilled').length
+      if (ok === active.length) message.success(t('monitor.withdrawAllDone', { n: ok }))
+      else message.warning(t('monitor.withdrawAllPartial', { ok, total: active.length }))
+    },
+  })
+}
+
+async function startRealtime() {
+  leavingPage = false
+  await loadSnapshot().catch((e) => {
+    connState.value = 'error'
+    connDetail.value = t('monitor.loadFailed', { err: friendlyError(e) })
+  })
+  await connectSse()
+}
+
+function handlePageHide() {
+  // 刷新/关闭/跳转：Safari 必须显式 close，否则旧 SSE 会占住同源连接
+  leavingPage = true
+  closeRealtime()
+}
+
+function handlePageShow(event: PageTransitionEvent) {
+  if (event.persisted && loggedIn.value) {
+    // 从 bfcache 返回：连接已断，重新建
+    leavingPage = false
+    void startRealtime()
+  }
+}
+
+function handleGlobalKey(event: KeyboardEvent) {
+  const tag = (event.target as HTMLElement | null)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return
+  if (event.key === '/') {
+    event.preventDefault()
+    dispatchBar.value?.openSearch()
+  } else if (event.key === 'Escape') {
+    if (yielding.value) cancelYield()
+    else clearSelection()
+  }
+  else if (event.key === '+' || event.key === '=') renderer?.zoomIn()
+  else if (event.key === '-') renderer?.zoomOut()
+  else if (event.key === '0') renderer?.resetView()
+}
+
+onMounted(() => {
+  window.addEventListener('pagehide', handlePageHide)
+  window.addEventListener('beforeunload', handlePageHide)
+  window.addEventListener('pageshow', handlePageShow)
+  window.addEventListener('keydown', handleGlobalKey)
+  clockTimer = window.setInterval(() => {
+    clock.value = Date.now()
+    renderer?.redraw()
+  }, 1000)
+  if (canvasEl.value) {
+    renderer = createRenderer(canvasEl.value)
+    renderer.setLayers(layers)
+    renderer.onViewChange((z) => (zoomLevel.value = z))
+    resizeObserver = new ResizeObserver(() => renderer?.resize())
+    resizeObserver.observe(canvasEl.value)
+  }
+  startRealtime().catch((e) => {
+    connState.value = 'error'
+    connDetail.value = t('monitor.loadFailed', { err: friendlyError(e) })
+  })
+})
+
+onBeforeUnmount(() => {
+  leavingPage = true
+  if (clockTimer !== null) window.clearInterval(clockTimer)
+  resyncTimers.forEach((t) => window.clearTimeout(t))
+  resyncTimers = []
+  window.removeEventListener('pagehide', handlePageHide)
+  window.removeEventListener('beforeunload', handlePageHide)
+  window.removeEventListener('pageshow', handlePageShow)
+  window.removeEventListener('keydown', handleGlobalKey)
+  closeRealtime()
+  resizeObserver?.disconnect()
+})
+</script>
+
+<template>
+  <div class="monitor">
+    <header class="page-head topbar">
+      <span class="page-title">{{ t('nav.monitor') }}</span>
+      <NTooltip>
+        <template #trigger>
+          <span class="conn" :class="connState === 'live' ? 'ok' : 'warn'">
+            <span class="dot" :class="connState === 'live' ? 'ok live' : 'warn'" />
+            {{ connState === 'live' ? t('monitor.live') : connState === 'offline' ? t('monitor.disconnected') : connState === 'error' ? (connDetail || t('monitor.loading')) : t('monitor.loading') }}
+          </span>
+        </template>
+        {{ connState === 'live' ? t('monitor.connectedKernel', { ver: kernelVer }) : connState === 'error' ? (connDetail || t('monitor.reconnecting')) : t('monitor.reconnecting') }}
+      </NTooltip>
+      <div class="actions">
+        <DispatchBar
+          ref="dispatchBar"
+          v-model:dest="dest"
+          v-model:vehicle="selectedVehicle"
+          v-model:operation="operation"
+          :locations="locations"
+          :location-types="plantModel?.locationTypes"
+          :vehicles="dispatchVehicles"
+          :busy="busy"
+          :distance="dispatchDistance"
+          @place="placeOrder"
+          @preview="previewDest"
+          @intent="(on: boolean) => (dispatchIntent = on)"
+          @clear="onClearDestination"
+        />
+        <NDropdown trigger="click" placement="bottom-end" :options="moreOptions" @select="onMore">
+          <button class="icon-btn" :aria-label="t('common.more')">
+            <Ellipsis :size="16" :stroke-width="1.75" />
+          </button>
+        </NDropdown>
+      </div>
+    </header>
+
+    <main class="body">
+      <div class="stage">
+        <canvas
+          ref="canvasEl"
+          class="canvas"
+          :class="{ dragging }"
+          @pointerdown="onCanvasDown"
+          @pointermove="onCanvasMove"
+          @pointerup="onCanvasUp"
+          @pointerleave="onCanvasLeave"
+          @wheel="onWheel"
+        />
+        <div v-if="hoverTip" class="map-tip" :style="{ left: hoverTip.x + 'px', top: hoverTip.y + 'px' }">
+          <b>{{ hoverTip.text }}</b>
+          <span v-if="hoverTip.sub">{{ hoverTip.sub }}</span>
+        </div>
+
+        <div v-if="yielding" class="yield-bar" role="dialog" :aria-label="t('monitor.yieldTitle', { name: yielding.blocker })">
+          <div class="yb-head">
+            <b>{{ t('monitor.yieldTitle', { name: yielding.blocker }) }}</b>
+            <span>{{ t('monitor.yieldHint') }}</span>
+          </div>
+          <div class="yb-row">
+          <div class="yb-spots" role="radiogroup">
+            <button
+              v-for="(sp, i) in yielding.spots"
+              :key="sp.point"
+              role="radio"
+              :aria-checked="yielding.chosen === sp.point"
+              :class="{ on: yielding.chosen === sp.point }"
+              @click="chooseYield(sp.point)"
+            >
+              <span class="yb-n">{{ i + 1 }}</span>
+              <span class="mono">{{ sp.point }}</span>
+              <small>{{ formatDistance(sp.distance) }}</small>
+            </button>
+            <button v-if="yieldChosenOutside" class="on" role="radio" aria-checked="true">
+              <span class="yb-n">✓</span>
+              <span class="mono">{{ yielding.chosen }}</span>
+            </button>
+          </div>
+          <div class="yb-actions">
+            <button class="ghost" @click="cancelYield">{{ t('monitor.yieldCancel') }}</button>
+            <button class="primary" :disabled="!yielding.chosen || yieldBusy" @click="confirmYield">{{ t('monitor.yieldConfirm') }}</button>
+          </div>
+          </div>
+        </div>
+
+        <div v-if="!yielding" class="legend" :aria-label="t('monitor.vehicleLegend')">
+          <span v-for="st in (['executing', 'idle', 'charging', 'standby', 'error'] as const)" :key="st" class="li">
+            <i class="sw" :style="{ background: VEHICLE_STATUS[st].color }" />{{ statusLabel(st) }}
+          </span>
+        </div>
+
+        <div class="map-ctrl">
+          <NPopover trigger="click" placement="top-end" :show-arrow="false" raw>
+            <template #trigger>
+              <button class="ctrl-btn" :aria-label="t('monitor.layers')" :title="t('monitor.layers')">
+                <Layers :size="16" :stroke-width="1.75" />
+              </button>
+            </template>
+            <div class="layer-panel">
+              <div class="layer-title">{{ t('monitor.mapDisplay') }}</div>
+              <div v-for="item in LAYER_ITEMS" :key="item.key" class="layer-row" @click="layers[item.key] = !layers[item.key]">
+                <span>{{ item.label }}</span>
+                <NSwitch :value="layers[item.key]" size="small" @click.stop @update:value="(v: boolean) => (layers[item.key] = v)" />
+              </div>
+              <div class="layer-title">{{ t('monitor.vehicleColors') }}</div>
+              <div class="loc-legend">
+                <span v-for="st in (['executing', 'idle', 'charging', 'error', 'standby'] as const)" :key="st">
+                  <i class="sw" :style="{ background: VEHICLE_STATUS[st].color }" />{{ statusLabel(st) }}
+                </span>
+              </div>
+              <div class="layer-title">{{ t('monitor.locationTypes') }}</div>
+              <div class="loc-legend">
+                <span v-for="kd in (['transfer', 'charge', 'work', 'door'] as const)" :key="kd">
+                  <i class="lg" :class="`lg-${kd}`" :style="{ backgroundColor: LOCATION_KIND_COLOR[kd] }" />{{ locationKindLabel(kd) }}
+                </span>
+              </div>
+            </div>
+          </NPopover>
+          <div class="ctrl-group">
+            <button class="ctrl-btn" :aria-label="t('monitor.zoomIn')" :title="t('monitor.zoomIn')" @click="mapCtl.zoomIn">
+              <Plus :size="16" :stroke-width="1.75" />
+            </button>
+            <span class="zoom-num">{{ Math.round(zoomLevel * 100) }}%</span>
+            <button class="ctrl-btn" :aria-label="t('monitor.zoomOut')" :title="t('monitor.zoomOut')" @click="mapCtl.zoomOut">
+              <Minus :size="16" :stroke-width="1.75" />
+            </button>
+          </div>
+          <button class="ctrl-btn" :aria-label="t('monitor.fitView')" :title="t('monitor.fitView')" @click="mapCtl.reset">
+            <Maximize :size="15" :stroke-width="1.75" />
+          </button>
+        </div>
+      </div>
+
+      <aside class="side">
+        <template v-if="selection">
+          <div class="detail-bar">
+            <button class="ghost back" @click="clearSelection">
+              <ArrowLeft :size="16" :stroke-width="1.75" />
+              {{ sideTab === 'orders' ? t('monitor.orders') : t('monitor.vehicles') }}
+            </button>
+          </div>
+
+          <div v-if="pickedVehicle" class="detail">
+            <div class="d-head">
+              <span class="d-icon" :style="{ color: vehicleNow.color, background: vehicleNow.color + '14' }">
+                <Truck :size="20" :stroke-width="1.75" />
+              </span>
+              <div class="d-title">
+                <h3>{{ pickedVehicle.name }}</h3>
+              </div>
+              <NDropdown trigger="click" placement="bottom-end" :options="vehicleMenuOptions" @select="onVehicleMenu">
+                <button class="ghost icon-btn" :aria-label="t('common.more')">
+                  <Ellipsis :size="16" :stroke-width="1.75" />
+                </button>
+              </NDropdown>
+            </div>
+
+            <dl class="kv-list">
+              <div>
+                <dt>{{ t('common.status') }}</dt>
+                <dd class="status-cell"><span class="dot" :class="vehicleNow.tone" />{{ vehicleNow.label }}</dd>
+              </div>
+              <div v-if="pickedBlock">
+                <dt>{{ t('monitor.ahead') }}</dt>
+                <dd class="dd-row">
+                  <span
+                    class="blocked-copy"
+                    :title="t('monitor.occupiedBy', { point: pickedBlock.destinationPoint, name: pickedBlock.blocker.name })"
+                  >
+                    {{ t('monitor.occupiedBy', { point: pickedBlock.destinationPoint, name: pickedBlock.blocker.name }) }}
+                    <span v-if="!pickedBlock.confirmed" class="muted">{{ t('monitor.waitYield') }}</span>
+                    <span v-else-if="!canYield(pickedBlock.blocker) && pickedBlock.blocker.transportOrder" class="muted">{{ t('monitor.willYieldAfterTask') }}</span>
+                    <span v-else-if="!canYield(pickedBlock.blocker)" class="muted">{{ t('monitor.handleBlockerFirst') }}</span>
+                  </span>
+                  <button
+                    v-if="pickedBlock.confirmed && detailAction"
+                    class="row-action"
+                    :title="detailAction.label"
+                    :disabled="!!yielding"
+                    @click="detailAction.run()"
+                  >
+                    {{ t('monitor.assignYieldShort') }}
+                  </button>
+                </dd>
+              </div>
+
+              <div v-if="pickedStuck">
+                <dt>{{ t('monitor.orders') }}</dt>
+                <dd class="dd-row">
+                  <span class="mono muted">{{ pickedStuck.name }}</span>
+                  <span class="dd-right">
+                    <span class="o-op">{{ orderStateLabel(pickedStuck.state, pickedStuck) }}</span>
+                    <button v-if="detailAction" class="text-action danger-text" @click="detailAction.run()">
+                      {{ detailAction.label }}
+                    </button>
+                  </span>
+                </dd>
+              </div>
+
+              <template v-else-if="pickedOrder">
+                <div v-if="orderStops(pickedOrder).length > 1" class="stops-row">
+                  <dt>{{ t('monitor.route') }}</dt>
+                  <dd>
+                    <ol class="mini-stops">
+                      <li v-for="(st, i) in orderStops(pickedOrder)" :key="i" :class="st.status">
+                        <span class="ms-num">{{ i + 1 }}</span>
+                        <span class="ms-loc">{{ st.location }}</span>
+                        <span v-if="st.operation !== 'NOP' && st.operation !== 'MOVE'" class="o-op">{{ operationLabel(st.operation) }}</span>
+                      </li>
+                    </ol>
+                  </dd>
+                </div>
+                <div v-else>
+                  <dt>{{ autoOrderKind(pickedOrder) ? autoOrderLabel(autoOrderKind(pickedOrder)!) : t('monitor.to') }}</dt>
+                  <dd class="dd-row">
+                    <span>{{ orderDestination(pickedOrder) || '—' }}</span>
+                    <span v-if="orderOp(pickedOrder)" class="o-op">{{ orderOp(pickedOrder) }}</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>{{ t('monitor.progress') }}</dt>
+                  <dd class="progress-cell">
+                    <span class="pbar" :class="vehicleNow.tone">
+                      <i v-for="n in 4" :key="n" :class="{ on: orderStage(pickedOrder.state) >= n }" />
+                    </span>
+                    <span class="pstage">{{ orderProgress(pickedOrder) }}</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>{{ t('monitor.orders') }}</dt>
+                  <dd class="dd-row">
+                    <span class="mono muted">{{ pickedOrder.name }}</span>
+                    <button
+                      v-if="isActiveOrder(pickedOrder) && !autoOrderKind(pickedOrder)"
+                      class="text-action danger-text"
+                      @click="withdraw(pickedOrder.name)"
+                    >
+                      {{ t('monitor.withdraw') }}
+                    </button>
+                  </dd>
+                </div>
+              </template>
+
+              <div v-if="pickedEnding && !pickedStuck">
+                <dt>{{ t('monitor.note') }}</dt>
+                <dd>{{ t('monitor.endingDetail', { state: orderStateLabel(pickedEnding.order.state, pickedEnding.order) }) }}</dd>
+              </div>
+              <div v-else-if="!pickedStuck && vehicleNow.sentence">
+                <dt>{{ t('monitor.note') }}</dt>
+                <dd>{{ vehicleNow.sentence }}</dd>
+              </div>
+
+              <div><dt>{{ t('monitor.position') }}</dt><dd class="mono">{{ pickedVehicle.currentPosition ?? t('monitor.notReported') }}</dd></div>
+              <div>
+                <dt>{{ t('monitor.battery') }}</dt>
+                <dd class="energy-cell" :class="{ low: (pickedVehicle.energyLevel ?? 100) < LOW_BATTERY }">
+                  <span class="energy-bar"><i :style="{ width: (pickedVehicle.energyLevel ?? 0) + '%' }" /></span>
+                  {{ pickedVehicle.energyLevel ?? '—' }}%
+                </dd>
+              </div>
+              <div v-if="pickedVehicle.integrationLevel !== 'TO_BE_UTILIZED'">
+                <dt>{{ t('monitor.dispatch') }}</dt>
+                <dd>{{ integrationLabel(pickedVehicle.integrationLevel) }}</dd>
+              </div>
+            </dl>
+
+            <div v-if="pickedLevelAction" class="detail-actions">
+              <button
+                class="level-btn"
+                :class="{ primary: pickedVehicle.integrationLevel !== 'TO_BE_UTILIZED', leave: pickedVehicle.integrationLevel === 'TO_BE_UTILIZED' }"
+                :disabled="pickedLevelAction.disabled"
+                :title="pickedLevelAction.title"
+                @click="toggleVehicleLevel"
+              >
+                <Power :size="15" :stroke-width="1.75" />
+                {{ levelBusy ? t('common.processing') : pickedLevelAction.label }}
+              </button>
+            </div>
+          </div>
+
+          <div v-else-if="pickedLocation && pickedLocationMeta" class="detail">
+            <div class="d-head">
+              <span class="d-icon loc" :style="{ background: LOCATION_KIND_COLOR[locationKind(pickedLocation.typeName)] }"><MapPin :size="20" :stroke-width="1.75" /></span>
+              <div class="d-title">
+                <h3>{{ pickedLocation.name }}</h3>
+                <span class="tag">{{ pickedLocationMeta.kindLabel }}</span>
+              </div>
+            </div>
+            <dl class="kv-list">
+              <div>
+                <dt>{{ t('monitor.vehicles') }}</dt>
+                <dd>{{ vehiclesAtLocation(pickedLocation).map((v) => v.name).join(', ') || t('vehicle.status.idle.label') }}</dd>
+              </div>
+              <div v-if="pickedLocationMeta.ops.length"><dt>{{ t('monitor.operations') }}</dt><dd>{{ pickedLocationMeta.ops.join('、') }}</dd></div>
+              <div>
+                <dt>{{ t('monitor.stopPoint') }}</dt>
+                <dd class="chips">
+                  <button v-for="link in pickedLocation.links" :key="link.pointName" class="chip mono" @click="selectPointByName(link.pointName)">
+                    {{ link.pointName }}
+                  </button>
+                  <span v-if="!pickedLocation.links.length" class="muted">{{ t('monitor.unlinked') }}</span>
+                </dd>
+              </div>
+              <div><dt>{{ t('monitor.coordinates') }}</dt><dd class="mono">{{ fmtPos(pickedLocation.position) }}</dd></div>
+            </dl>
+            <p v-if="!pickedLocationMeta.dispatchable" class="hint">{{ t('monitor.notDispatchable') }}</p>
+          </div>
+
+          <div v-else-if="pickedPoint" class="detail">
+            <div class="d-head">
+              <span class="d-icon"><MousePointerClick :size="20" :stroke-width="1.75" /></span>
+              <div class="d-title">
+                <h3 class="mono">{{ pickedPoint.name }}</h3>
+                <span class="tag">{{ pickedPoint.type === 'PARK_POSITION' ? t('monitor.parkingSpot') : t('monitor.pointType') }}</span>
+              </div>
+            </div>
+            <dl class="kv-list">
+              <div><dt>{{ t('monitor.vehicles') }}</dt><dd>{{ vehiclesAtPoint(pickedPoint.name).map((v) => v.name).join(', ') || t('common.none') }}</dd></div>
+              <div>
+                <dt>{{ t('monitor.locations') }}</dt>
+                <dd class="chips">
+                  <button v-for="l in locationsForPoint(pickedPoint.name)" :key="l.name" class="chip" @click="selectLocationByName(l.name)">
+                    {{ l.name }}
+                  </button>
+                  <span v-if="!locationsForPoint(pickedPoint.name).length" class="muted">{{ t('common.none') }}</span>
+                </dd>
+              </div>
+              <div><dt>{{ t('monitor.connections') }}</dt><dd>{{ t('monitor.connectionsText', { out: pathsFromPoint(pickedPoint.name).length, in: pathsToPoint(pickedPoint.name).length }) }}</dd></div>
+              <div><dt>{{ t('monitor.coordinates') }}</dt><dd class="mono">{{ fmtPos(pickedPoint.position) }}</dd></div>
+            </dl>
+          </div>
+
+          <div v-else-if="pickedPath" class="detail">
+            <div class="d-head">
+              <span class="d-icon"><ArrowRight :size="20" :stroke-width="1.75" /></span>
+              <div class="d-title">
+                <h3>{{ t('monitor.path') }}</h3>
+                <span class="tag" :class="{ err: pickedPath.locked }">{{ pickedPath.locked ? t('monitor.locked') : (pickedPath.maxReverseVelocity ?? 0) > 0 ? t('monitor.bidirectional') : t('monitor.oneway') }}</span>
+              </div>
+            </div>
+            <div class="path-ends">
+              <button class="chip mono" @click="selectPointByName(pickedPath.srcPointName)">{{ pickedPath.srcPointName }}</button>
+              <ArrowRight :size="14" :stroke-width="2" class="muted" />
+              <button class="chip mono" @click="selectPointByName(pickedPath.destPointName)">{{ pickedPath.destPointName }}</button>
+            </div>
+            <dl class="kv-list">
+              <div><dt>{{ t('monitor.length') }}</dt><dd>{{ pickedPath.length != null ? `${(pickedPath.length / 1000).toFixed(2)} m` : '—' }}</dd></div>
+              <div><dt>{{ t('monitor.speedLimit') }}</dt><dd>{{ (pickedPath.maxVelocity / 1000).toFixed(2) }} m/s</dd></div>
+              <div v-if="blocksForPath(pickedPath.name).length"><dt>{{ t('monitor.blocks') }}</dt><dd>{{ blocksForPath(pickedPath.name).map((b) => b.name).join('、') }}</dd></div>
+              <div v-if="pathEnvelopeKeys(pickedPath.name).length"><dt>{{ t('monitor.envelopes') }}</dt><dd>{{ pathEnvelopeKeys(pickedPath.name).join('、') }}</dd></div>
+            </dl>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="fleet" role="group" :aria-label="t('monitor.fleetOverview')">
+            <button
+              v-for="c in FLEET_CELLS"
+              :key="c.key"
+              class="f-cell"
+              :class="{ on: fleetFilter === c.key, alert: c.key === 'attention' && fleet.attention > 0, zero: fleet[c.key] === 0 }"
+              :aria-pressed="fleetFilter === c.key"
+              :disabled="fleet[c.key] === 0 && fleetFilter !== c.key"
+              @click="toggleFleetFilter(c.key)"
+            >
+              <span class="f-num">{{ fleet[c.key] }}</span>
+              <span class="f-label"><i class="dot" :class="c.dot" />{{ c.label }}</span>
+            </button>
+          </div>
+
+          <div class="tabs" role="tablist">
+            <button role="tab" :class="{ active: sideTab === 'vehicles' }" @click="sideTab = 'vehicles'">
+              {{ t('monitor.vehicles') }} <span class="count">{{ vehicles.length }}</span>
+            </button>
+            <button role="tab" :class="{ active: sideTab === 'orders' }" @click="sideTab = 'orders'">
+              {{ t('monitor.orders') }} <span class="count">{{ orderCounts.active }}</span>
+              <span v-if="orderCounts.abnormal" class="tab-alert">{{ orderCounts.abnormal }}</span>
+            </button>
+          </div>
+
+          <div v-if="sideTab === 'vehicles'" class="list">
+            <div v-if="fleetFilter" class="filter-note">
+              Only “{{ FLEET_CELLS.find((c) => c.key === fleetFilter)!.label }}”
+              <button class="ghost small" @click="fleetFilter = null">{{ t('orders.showAll') }}</button>
+            </div>
+            <button
+              v-for="v in sortedVehicles"
+              :key="v.name"
+              class="vrow"
+              :class="{ dim: bucketOf(v) === 'off' }"
+              @click="selectVehicle(v.name)"
+            >
+              <span class="v-mark" :style="{ background: ROW_COLOR[rowOf(v).tone] }" />
+              <span class="v-main">
+                <span class="v-name">{{ v.name }}</span>
+                <span class="v-sub" :class="rowOf(v).tone === 'err' || rowOf(v).tone === 'warn' ? rowOf(v).tone : ''">{{ rowOf(v).text }}</span>
+              </span>
+              <span class="v-side">
+                <span class="tag" :class="rowOf(v).tone">{{ rowOf(v).label }}</span>
+                <span v-if="bucketOf(v) !== 'off' && (v.energyLevel ?? 100) < LOW_BATTERY" class="v-energy low">
+                  <BatteryLow :size="13" :stroke-width="1.75" />{{ v.energyLevel }}%
+                </span>
+              </span>
+            </button>
+            <div v-if="!vehicles.length" class="empty small">{{ t('monitor.noVehicles') }}</div>
+          </div>
+
+          <div v-else class="list">
+            <div class="filters" role="tablist">
+              <button
+                v-for="f in ORDER_FILTERS"
+                :key="f.key"
+                :class="{ active: orderFilter === f.key, alert: f.key === 'abnormal' && orderCounts.abnormal > 0 }"
+                @click="orderFilter = f.key"
+              >
+                {{ f.label }}<span class="fc">{{ orderCounts[f.key] }}</span>
+              </button>
+            </div>
+            <div
+              v-for="o in visibleOrders"
+              :key="o.name"
+              class="ocard"
+              :class="{ flash: highlightOrder === o.name, clickable: !!o.processingVehicle }"
+              @click="focusOrder(o)"
+            >
+              <div class="ocard-top">
+                <span class="o-dest">
+                  <MapPin :size="14" :stroke-width="1.75" />{{ orderRoute(o) || '—' }}
+                  <span v-if="orderOp(o)" class="o-op">{{ orderOp(o) }}</span>
+                  <span v-if="autoLabel(o)" class="o-op auto">{{ autoLabel(o) }}</span>
+                </span>
+                <span class="tag" :class="orderTone(o.state, o)">{{ orderStateLabel(o.state, o) }}</span>
+              </div>
+              <div class="ocard-meta">
+                <span class="o-veh"><Truck :size="13" :stroke-width="1.75" />{{ o.processingVehicle ?? t('orders.waitingVehicle') }}</span>
+                <span v-if="insightOf(o).ageSeconds >= 30 && isActiveOrder(o)" class="o-age" :class="{ warn: insightOf(o).stalled }">
+                  <Clock :size="12" :stroke-width="1.75" />{{ formatDuration(insightOf(o).ageSeconds) }}
+                </span>
+              </div>
+              <div v-if="orderProblem(o)" class="ocard-hint warn">
+                {{ orderProblem(o) }}
+              </div>
+              <div v-else-if="insightOf(o).reason && (insightOf(o).stalled || insightOf(o).category === 'abnormal')" class="ocard-hint warn">
+                {{ insightOf(o).reason }}
+              </div>
+              <div v-if="isActiveOrder(o)" class="steps">
+                <span class="seg" :class="{ on: orderStage(o.state) >= 1 }" />
+                <span class="seg" :class="{ on: orderStage(o.state) >= 2 }" />
+                <span class="seg" :class="{ on: orderStage(o.state) >= 3 }" />
+                <span class="seg" :class="{ on: orderStage(o.state) >= 4 }" />
+              </div>
+              <div class="ocard-foot">
+                <span class="mono muted">{{ o.name }}</span>
+                <button
+                  v-if="isActiveOrder(o)"
+                  class="ghost small danger-text"
+                  :title="t('monitor.withdrawTask')"
+                  :aria-label="t('monitor.withdrawTask')"
+                  @click.stop="withdraw(o.name)"
+                >
+                  <X :size="13" :stroke-width="2" />{{ t('monitor.withdrawShort') }}
+                </button>
+              </div>
+            </div>
+            <div v-if="!visibleOrders.length" class="empty small">
+              {{ emptyOrderText() }}
+              <span v-if="orderFilter === 'active'" class="muted">{{ t('monitor.searchDestinationHint') }}</span>
+            </div>
+          </div>
+        </template>
+      </aside>
+    </main>
+  </div>
+</template>
+
+<style scoped>
+.monitor {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.topbar {
+  gap: 12px;
+}
+.conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: default;
+}
+.conn.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.canvas {
+  flex: 1;
+  min-width: 0;
+  cursor: grab;
+  touch-action: none;
+}
+.canvas.dragging {
+  cursor: grabbing;
+}
+.map-tip {
+  position: fixed;
+  z-index: 50;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-width: 280px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #151a21;
+  color: #fff;
+  font-size: 12.5px;
+  line-height: 1.4;
+  box-shadow: var(--shadow-float);
+}
+.map-tip span {
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 12px;
+}
+
+.legend {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 32px;
+  padding: 0 12px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(6px);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.yield-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: saturate(180%) blur(20px);
+  box-shadow: var(--shadow-float);
+  animation: rise 0.22s var(--ease);
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+}
+.yb-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 0 2px;
+  white-space: nowrap;
+}
+.yb-head b {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.yb-head span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.yb-spots {
+  display: flex;
+  gap: 6px;
+}
+.yb-spots button,
+.yb-spots button:hover:not(:disabled) {
+  height: 36px;
+  gap: 7px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 10px;
+  background: var(--raised);
+  box-shadow: none;
+  font-weight: 500;
+}
+.yb-spots button.on,
+.yb-spots button.on:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+.yb-spots .mono {
+  font-size: 12.5px;
+}
+.yb-spots small {
+  font-size: 11.5px;
+  font-weight: 400;
+  opacity: 0.7;
+}
+.yb-n {
+  width: 17px;
+  height: 17px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.yb-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.yb-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+.yb-actions button {
+  height: 36px;
+  border-radius: 10px;
+}
+.sw {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.map-ctrl {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ctrl-group {
+  display: flex;
+  align-items: center;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+}
+.ctrl-group .ctrl-btn {
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+.ctrl-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 10px;
+  border-color: var(--border);
+  box-shadow: var(--shadow);
+  color: var(--text-2);
+}
+.zoom-num {
+  min-width: 40px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.layer-panel {
+  width: 240px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-float);
+}
+.layer-title {
+  margin: 4px 0 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.layer-title + .layer-row {
+  margin-top: 0;
+}
+.layer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 32px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.layer-row + .layer-title {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.loc-legend {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.loc-legend span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.lg {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
+  background-position: center !important;
+  background-repeat: no-repeat !important;
+  background-size: 11px !important;
+}
+.lg-transfer { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z'/%3E%3Cpath d='M12 22V12M3.29 7 12 12l8.71-5'/%3E%3C/svg%3E"); }
+.lg-charge { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15.914 4a1.5 1.5 0 0 0-2.474-1.561l-9 9A1.5 1.5 0 0 0 5.5 14h4.002a.5.5 0 0 1 .471.666L8.086 20a1.5 1.5 0 0 0 2.475 1.56l9-9A1.5 1.5 0 0 0 18.5 10h-3.997a.5.5 0 0 1-.472-.667z'/%3E%3C/svg%3E"); }
+.lg-work { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z'/%3E%3C/svg%3E"); }
+.lg-door { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M19 21V5a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v16M2 21h20M9 12h.01'/%3E%3C/svg%3E"); }
+
+/* ---- 右栏 ---- */
+.side {
+  width: 368px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+}
+.fleet {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 16px 16px 0;
+}
+.f-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  height: auto;
+  padding: 10px 11px;
+  border: none;
+  border-radius: 12px;
+  background: var(--panel-2);
+  box-shadow: none;
+  text-align: left;
+  font-weight: 400;
+}
+.f-cell:hover:not(:disabled) {
+  background: var(--raised);
+}
+.f-cell:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.f-cell.zero .f-num {
+  color: var(--muted);
+  font-weight: 500;
+}
+.f-cell.on {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.f-num {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.f-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--muted);
+  white-space: normal;
+}
+.f-label .dot {
+  margin-top: 0.35em;
+}
+.f-label .dot:not(.ok):not(.accent):not(.err) {
+  background: var(--border-strong);
+}
+.f-cell.alert {
+  background: var(--err-soft);
+}
+.f-cell.alert .f-num {
+  color: var(--err);
+}
+.f-cell.alert.on {
+  box-shadow: inset 0 0 0 1.5px var(--err);
+}
+.filter-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 6px 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.tabs {
+  display: flex;
+  gap: 20px;
+  padding: 0 16px;
+  margin-top: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.tabs button {
+  position: relative;
+  height: 40px;
+  padding: 0 2px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+.tabs button:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+.tabs button.active {
+  color: var(--text);
+  font-weight: 600;
+}
+.tabs button.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+}
+.count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.tab-alert {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--err);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+}
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 8px 16px;
+}
+
+/* 车辆行 */
+.vrow {
+  width: 100%;
+  height: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 10px 10px 12px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  font-weight: 400;
+  line-height: 1.4;
+}
+.vrow:hover:not(:disabled) {
+  background: var(--panel-2);
+}
+.v-mark {
+  width: 4px;
+  align-self: stretch;
+  border-radius: 2px;
+  flex: none;
+}
+.vrow.dim .v-mark {
+  opacity: 0.55;
+}
+.v-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.v-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vrow.dim .v-name {
+  color: var(--text-2);
+}
+.v-sub {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v-sub.warn {
+  color: var(--warn);
+}
+.v-sub.err {
+  color: var(--err);
+}
+.v-side {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.v-energy {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.v-energy.low {
+  color: var(--err);
+}
+
+/* 订单 */
+.filters {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 4px 4px 10px;
+}
+.filters button {
+  flex: 1 1 0;
+  min-width: 0;
+  justify-content: center;
+  height: 28px;
+  padding: 0 6px;
+  gap: 4px;
+  border-radius: 7px;
+  border-color: var(--border);
+  box-shadow: none;
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.filters button.active {
+  background: var(--text);
+  border-color: var(--text);
+  color: #fff;
+}
+.filters button.active:hover:not(:disabled) {
+  background: var(--text);
+  color: #fff;
+}
+.fc {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  opacity: 0.7;
+}
+.filters button.alert:not(.active) .fc {
+  color: var(--err);
+  opacity: 1;
+  font-weight: 600;
+}
+.ocard {
+  margin: 0 4px 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  transition: border-color var(--dur) var(--ease), background-color 600ms var(--ease);
+}
+.ocard.clickable {
+  cursor: pointer;
+}
+.ocard.clickable:hover {
+  border-color: var(--border-strong);
+}
+.ocard.flash {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.35);
+}
+.ocard-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.o-dest {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.o-op {
+  flex: none;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--raised);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.stops-row {
+  align-items: start !important;
+}
+.mini-stops {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mini-stops li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.ms-num {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--raised);
+  color: var(--text-2);
+}
+.mini-stops li.current .ms-num {
+  background: var(--accent);
+  color: #fff;
+}
+.mini-stops li.done {
+  color: var(--muted);
+}
+.mini-stops li.done .ms-num {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.ms-loc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.o-op.auto {
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+  color: var(--muted);
+}
+.op-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.op-label {
+  flex: none;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.op-pick .segmented {
+  flex: 1;
+  display: flex;
+}
+.op-pick .segmented button {
+  flex: 1;
+}
+.o-dest svg {
+  color: var(--muted);
+  flex: none;
+}
+.ocard-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.o-veh,
+.o-age {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.o-veh svg,
+.o-age svg {
+  color: var(--muted);
+}
+.o-age {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.o-age.warn {
+  color: var(--warn);
+}
+.ocard-hint {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.ocard .steps {
+  display: flex;
+  gap: 3px;
+  margin-top: 10px;
+}
+.ocard .seg {
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--raised);
+}
+.ocard .seg.on {
+  background: var(--accent);
+}
+.ocard-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  min-height: 24px;
+}
+.ocard-foot .mono {
+  font-size: 11.5px;
+}
+button.small {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  gap: 4px;
+}
+.danger-text {
+  color: var(--muted);
+}
+.danger-text:hover:not(:disabled) {
+  color: var(--err);
+  background: var(--err-soft);
+}
+.empty.small {
+  margin: 8px 4px;
+  padding: 28px 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  gap: 4px;
+}
+
+/* ---- 详情 ---- */
+.detail-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 52px;
+  padding: 0 12px 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+.back {
+  gap: 4px;
+  padding: 0 8px;
+  color: var(--text-2);
+}
+.detail-kind {
+  font-size: 12px;
+  color: var(--muted);
+}
+.detail {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+.d-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.d-icon {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text-2);
+}
+.d-icon.loc {
+  color: #ffffff;
+}
+.d-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.d-title h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.dd-right {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.row-action {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.row-action:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.35);
+  color: var(--accent-ink);
+}
+.blocked-copy {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.5;
+}
+.blocked-copy .mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.status-cell {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.dd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.progress-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.pbar {
+  display: flex;
+  gap: 3px;
+  width: 96px;
+}
+.pbar i {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--raised);
+}
+.pbar i.on {
+  background: var(--accent);
+}
+.pbar.warn i.on {
+  background: var(--warn);
+}
+.pbar.err i.on {
+  background: var(--err);
+}
+.pstage {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.text-action {
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.text-action:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--text);
+}
+.text-action.danger-text:hover:not(:disabled) {
+  background: var(--err-soft);
+  color: var(--err);
+}
+.link-btn {
+  height: auto;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+}
+.link-btn:hover:not(:disabled) {
+  background: none;
+  color: var(--accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.small {
+  font-size: 12px;
+}
+
+.d-actions .text-action {
+  align-self: center;
+  height: 32px;
+}
+.hint.center {
+  text-align: center;
+  margin-top: -2px;
+}
+.link {
+  display: inline;
+  height: auto;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link:hover:not(:disabled) {
+  background: none;
+  color: inherit;
+}
+.kv-list {
+  margin: 16px 0 0;
+}
+.kv-list > div {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.kv-list > div:last-child {
+  border-bottom: none;
+}
+.kv-list dt {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.kv-list dd {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.kv-list dd.mono {
+  font-size: 12.5px;
+}
+.detail-actions {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.level-btn {
+  width: 100%;
+  height: 38px;
+  border-radius: var(--radius);
+  font-size: 13px;
+}
+.level-btn.leave {
+  color: var(--text-2);
+  background: var(--panel);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+.level-btn.leave:hover:not(:disabled) {
+  color: var(--err);
+  background: var(--err-soft);
+  border-color: rgba(194, 49, 47, 0.35);
+}
+.energy-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.energy-bar {
+  width: 80px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--raised);
+  overflow: hidden;
+}
+.energy-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--ok);
+}
+.energy-cell.low {
+  color: var(--err);
+}
+.energy-cell.low .energy-bar i {
+  background: var(--err);
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.chip {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: var(--radius-xs);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+.chip:hover:not(:disabled) {
+  background: #e2eafc;
+  color: var(--accent-ink);
+}
+.chip.mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.path-ends {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+.d-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 20px;
+}
+.d-actions button {
+  height: 38px;
+}
+.d-actions .hint {
+  margin: 0;
+}
+.muted {
+  color: var(--muted);
+}
+.mono {
+  font-family: var(--font-mono);
+}
+@media (max-width: 1280px) {
+  .legend {
+    display: none;
+  }
+  .side {
+    width: 320px;
+  }
+}
+</style>

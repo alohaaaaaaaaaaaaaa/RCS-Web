@@ -1,0 +1,193 @@
+# RCS-Web 一键部署（单现场模式；中心模式见 profiles.center）
+name: rcs-web
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: opentcs
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opentcs-dev}
+      POSTGRES_DB: opentcs
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U opentcs"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  minio:
+    # MinIO 官方社区镜像已不再提供匿名 Docker Hub 拉取；Chainguard 的
+    # MinIO 镜像包含同一上游二进制，匿名可拉。生产请固定 digest/tag。
+    image: cgr.dev/chainguard/minio:latest
+    restart: unless-stopped
+    user: "0"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-rcs-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-rcs-minio-secret}
+    volumes:
+      - miniodata:/data
+    ports:
+      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+
+  minio-init:
+    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-latest}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-rcs-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-rcs-minio-secret}
+      MINIO_APP_USER: ${MINIO_APP_USER:-rcs-app}
+      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:-rcs-app-secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-rcs-assets}
+      MINIO_SECURE: "false"
+    entrypoint: ["python", "/app/scripts/init_minio.py"]
+
+  mqtt:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    volumes:
+      - ./config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mqttdata:/mosquitto/data
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+
+  vda-sim:
+    image: ${IMAGE_PREFIX:-rcs-web}/vda-sim:${IMAGE_TAG:-latest}
+    build:
+      context: ./vda-sim
+      dockerfile: Dockerfile
+    profiles: ["vda"]
+    restart: unless-stopped
+    depends_on:
+      mqtt:
+        condition: service_started
+    environment:
+      MQTT_HOST: mqtt
+      MQTT_PORT: 1883
+      VDA_VERSION: "2.0"
+      VDA_INTERFACE: uagv
+      VDA_MANUFACTURER: acme
+      VDA_SERIAL: "1"
+      VDA_MAP_ID: map
+      VDA_INITIAL_NODE: Point-0003
+      VDA_INITIAL_X: "31.0"
+      VDA_INITIAL_Y: "5.0"
+      # 一个进程模拟多辆车：manufacturer:serial@初始点:x:y（米）
+      # acme/1 已在内核登记；acme/2、acme/3 模拟"新到的车"，用来走车辆接入流程
+      VDA_VEHICLES: ${VDA_SIM_VEHICLES:-acme:1001@Point-0003:31.0:5.0,acme:1002@Point-0015:7.85:-11.0,acme:1003@Point-0017:-12.0:-15.0,acme:1004@Point-0029:-2.0:11.0}
+      VDA_SPEED: "${VDA_SPEED:-1.0}"
+      VDA_STATE_HZ: "${VDA_STATE_HZ:-5}"
+
+  kernel:
+    image: ${IMAGE_PREFIX:-rcs-web}/kernel:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.kernel
+      args:
+        KERNEL_DIST: build/kernel-dist
+        IMAGE_TAG: ${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      OPENTCS_KERNEL_BIND_PORT: ${KERNEL_PORT:-55200}
+      OPENTCS_KERNEL_MQTT_HOST: mqtt
+      OPENTCS_KERNEL_MQTT_PORT: 1883
+    volumes:
+      - kerneldata:/opt/opentcs-kernel/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:$${OPENTCS_KERNEL_BIND_PORT}/v1/kernel/version >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  backend:
+    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-latest}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      kernel:
+        condition: service_healthy
+      mqtt:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-opentcs-dev}@db:5432/opentcs
+      KERNEL_BASE_URL: http://kernel:${KERNEL_PORT:-55200}/v1
+      VDA_MQTT_HOST: ${VDA_MQTT_HOST:-mqtt}
+      VDA_MQTT_PORT: ${VDA_MQTT_PORT:-1883}
+      VDA_MQTT_SECURE: ${VDA_MQTT_SECURE:-false}
+      MODE: site
+      SITE_ID: ${SITE_ID:-site-001}
+      CENTER_URL: ${CENTER_URL:-}
+      AGENT_TOKEN: ${AGENT_TOKEN:-change-me}
+      SECRET_KEY: ${SECRET_KEY:-dev-only-secret-change-in-production}
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
+      HEARTBEAT_INTERVAL_S: ${HEARTBEAT_INTERVAL_S:-30}
+      REDIS_REQUIRED: ${REDIS_REQUIRED:-false}
+      ORDER_WATCHDOG_INTERVAL_S: ${ORDER_WATCHDOG_INTERVAL_S:-60}
+      ORDER_STALL_THRESHOLD_S: ${ORDER_STALL_THRESHOLD_S:-300}
+      ORDER_STALL_AUTO_WITHDRAW: ${ORDER_STALL_AUTO_WITHDRAW:-false}
+      ORDER_WEBHOOKS: ${ORDER_WEBHOOKS:-}
+      REQUIRE_PUBLISH_APPROVAL: ${REQUIRE_PUBLISH_APPROVAL:-false}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_APP_USER:-rcs-app}
+      MINIO_SECRET_KEY: ${MINIO_APP_PASSWORD:-rcs-app-secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-rcs-assets}
+      MINIO_SECURE: "false"
+      MINIO_REQUIRED: ${MINIO_REQUIRED:-true}
+    entrypoint: ["/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  web:
+    image: ${IMAGE_PREFIX:-rcs-web}/web:${IMAGE_TAG:-latest}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.web
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-8090}:80"
+
+  center:
+    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-latest}
+    profiles: ["center"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-opentcs-dev}@db:5432/opentcs
+      MODE: center
+      AGENT_TOKEN: ${AGENT_TOKEN:-change-me}
+      SECRET_KEY: ${SECRET_KEY:-dev-only-secret-change-in-production}
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
+    entrypoint: ["/entrypoint.sh"]
+    ports:
+      - "${CENTER_PORT:-8000}:8000"
+
+volumes:
+  pgdata:
+  miniodata:
+  kerneldata:
+  mqttdata:
