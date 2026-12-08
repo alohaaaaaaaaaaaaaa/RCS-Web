@@ -4,7 +4,7 @@
 
 **A web workbench for AGV dispatch, delivered as a runnable reference implementation.**
 
-RCS-Web unifies vehicles, road networks and transport orders in the browser. It supports map version publishing with rollback, and provides permission, approval and audit capabilities. Vehicles connect over the VDA5050 protocol, openTCS acts as the dispatch kernel, and PostgreSQL stores business data.
+RCS-Web unifies vehicles, road networks and transport orders in the browser. It supports map version publishing with rollback, and provides permission, approval and audit capabilities. Vehicles connect over the VDA5050 protocol, openTCS acts as the dispatch kernel, and PostgreSQL stores business data. For ERP integration, see [odoo-agv](https://github.com/alohaaaaaaaaaaaaaa/odoo-agv).
 
 ```text
 Live demo: http://43.143.117.176
