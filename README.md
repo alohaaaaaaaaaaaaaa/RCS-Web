@@ -4,7 +4,7 @@
 
 **面向 AGV 调度的 Web 工作台与可运行参考实现。**
 
-RCS-Web 在浏览器中完成车辆、路网和订单的统一调度管理，支持地图版本发布与回滚，并提供权限、审批和审计能力。系统通过 VDA5050 协议接入车辆，以 openTCS 作为调度内核，PostgreSQL 保存业务数据。对接 ERP 系统参考 [odoo-agv](https://github.com/alohaaaaaaaaaaaaaa/odoo-agv)。
+RCS-Web 在浏览器中完成车辆、路网和订单的统一调度管理，支持地图版本发布与回滚，并提供权限、审批和审计能力。系统通过 VDA5050 协议接入车辆，以 openTCS 作为调度内核，PostgreSQL 保存业务数据。对接 ERP 系统参考 [odoo-agv](https://github.com/alohaaaaaaaaaaaaaa/odoo-agv)
 
 ```text
 在线演示：http://43.143.117.176
