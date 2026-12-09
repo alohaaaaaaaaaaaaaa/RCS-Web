@@ -105,3 +105,14 @@ def test_compile_strips_editor_fields() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+def test_issues_carry_code_and_params_for_translation() -> None:
+    from app.application.plant_model.precheck import precheck_model
+
+    issues = precheck_model(
+        {"points": [], "paths": [], "locations": [{"name": "Fire door 01", "links": []}]}
+    )
+    p6 = next(i for i in issues if i["code"] == "P6")
+    assert p6["params"] == {"location": "Fire door 01"}
+    assert "Fire door 01" in p6["detail"]

@@ -88,7 +88,7 @@ interface MModel {
   [k: string]: unknown
 }
 
-const { t, locale } = useI18n()
+const { t, locale, dict } = useI18n()
 
 const props = withDefaults(defineProps<{ initialMapId?: string; active?: boolean }>(), { active: true })
 const emit = defineEmits<{ (e: 'map-open', mapId: string): void }>()
@@ -1840,10 +1840,24 @@ const publishJob = ref('')
 const diffLines = ref<string[]>([])
 const diffCount = ref(0)
 const diffRemoved = ref(0)
-const precheckIssues = ref<{ severity: 'error' | 'warning'; code: string; detail: string }[]>([])
+type CheckIssue = {
+  severity: 'error' | 'warning'
+  code: string
+  detail: string
+  params?: Record<string, string | number | string[]>
+}
+const precheckIssues = ref<CheckIssue[]>([])
 const precheckErrors = ref(0)
 const precheckWarnings = ref(0)
-const routeIssues = ref<{ severity: 'error' | 'warning'; code: string; detail: string }[]>([])
+const routeIssues = ref<CheckIssue[]>([])
+function issueText(issue: CheckIssue): string {
+  const key = `check.${issue.code}`
+  if (!issue.params || !(key in dict)) return issue.detail
+  const sep = locale.value === 'zh' ? '、' : ', '
+  const params: Record<string, string | number> = {}
+  for (const [k, v] of Object.entries(issue.params)) params[k] = Array.isArray(v) ? v.join(sep) : v
+  return t(key, params)
+}
 const routeErrors = ref(0)
 const routeWarnings = ref(0)
 const publishOpen = ref(false)
@@ -2331,25 +2345,25 @@ watch(
         <div class="diff-list">
           <div v-for="(line, i) in diffLines" :key="i" class="diff-line">{{ line }}</div>
         </div>
-        <div v-if="publishOpen && diffRemoved" class="callout warn">{{ t('editor.deleteElements', { n: diffRemoved }) }}</div>
+        <div v-if="publishOpen && diffRemoved" class="callout warn">{{ t(diffRemoved === 1 ? 'editor.deleteElement' : 'editor.deleteElements', { n: diffRemoved }) }}</div>
         <div v-if="precheckErrors" class="callout err">
-          <b>{{ t('editor.problemsFix', { n: precheckErrors }) }}{{ publishOpen ? t('editor.beforePublish') : '' }}</b>
-          <span v-for="issue in precheckIssues.filter((i) => i.severity === 'error')" :key="issue.code + issue.detail">{{ issue.detail }}</span>
+          <b>{{ t(precheckErrors === 1 ? 'editor.problemFix' : 'editor.problemsFix', { n: precheckErrors }) }}{{ publishOpen ? t('editor.beforePublish') : '' }}</b>
+          <span v-for="issue in precheckIssues.filter((i) => i.severity === 'error')" :key="issue.code + issue.detail">{{ issueText(issue) }}</span>
         </div>
         <div v-if="precheckWarnings" class="callout warn">
-          <b>{{ t('editor.warnings', { n: precheckWarnings }) }}</b>
-          <span v-for="issue in precheckIssues.filter((i) => i.severity === 'warning')" :key="issue.code + issue.detail">{{ issue.detail }}</span>
+          <b>{{ t(precheckWarnings === 1 ? 'editor.warning' : 'editor.warnings', { n: precheckWarnings }) }}</b>
+          <span v-for="issue in precheckIssues.filter((i) => i.severity === 'warning')" :key="issue.code + issue.detail">{{ issueText(issue) }}</span>
         </div>
         <div v-if="publishOpen && routeErrors" class="callout err">
-          <b>{{ t('editor.routeProblems', { n: routeErrors }) }}</b>
+          <b>{{ t(routeErrors === 1 ? 'editor.routeProblem' : 'editor.routeProblems', { n: routeErrors }) }}</b>
           <span v-for="issue in routeIssues.filter((i) => i.severity === 'error')" :key="issue.code + issue.detail">
-            {{ issue.detail }}
+            {{ issueText(issue) }}
           </span>
         </div>
         <div v-if="publishOpen && routeWarnings" class="callout warn">
           <b>{{ t('editor.routeWarnings', { n: routeWarnings }) }}</b>
           <span v-for="issue in routeIssues.filter((i) => i.severity === 'warning')" :key="issue.code + issue.detail">
-            {{ issue.detail }}
+            {{ issueText(issue) }}
           </span>
         </div>
         <div class="modal-actions">

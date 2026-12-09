@@ -17,7 +17,7 @@ Demo data: reset every day at 04:00 (server time)
 > Project status: a complete runnable reference implementation. The demo environment uses simulated vehicles; do not store real information in it.
 
 <p align="center">
-  <img src="assets/dispatch.gif" alt="Task dispatch demo" width="860" />
+  <img src="assets/dispatch-en.gif" alt="Task dispatch demo" width="860" />
 </p>
 
 ---
@@ -56,7 +56,7 @@ View vehicles, the road network, orders and exceptions on a single map, and perf
 - After selecting a location and a vehicle, the route can be previewed before dispatching
 - Abnormal vehicles and blocked paths are marked directly on the map
 
-![Live Monitor](assets/monitor.png)
+![Live Monitor](assets/monitor-en.png)
 
 ### 3.2 Order Operations
 
@@ -70,11 +70,11 @@ Orders are recorded in a dedicated business ledger, while the kernel performs ex
 
 Example template: North pickup to outbound gate 02 — load at Goods in north 02 and unload at Goods out 02.
 
-![Running transport task](assets/task-running.png)
+![Running transport task](assets/task-running-en.png)
 
-![Order list](assets/orders.png)
+![Order list](assets/orders-en.png)
 
-![New task](assets/order-create.png)
+![New task](assets/order-create-en.png)
 
 ### 3.3 Vehicles
 
@@ -89,7 +89,7 @@ VDA5050 vehicles → MQTT Broker → openTCS dispatch kernel
 - Position, battery, task and status diagnostics
 - VDA5050 1.1 / 2.0 with Mosquitto as the default broker
 
-![Vehicles](assets/vehicles.png)
+![Vehicles](assets/vehicles-en.png)
 
 ### 3.4 Operations Center
 
@@ -100,7 +100,7 @@ Scenarios that require operator attention are centralized in the operations entr
 - Stalled orders
 - Alarm acknowledgment and automatic resolution
 
-![Operations Center](assets/ops.png)
+![Operations Center](assets/ops-en.png)
 
 ### 3.5 Map Editor
 
@@ -111,11 +111,11 @@ Map editing is isolated from live operations; changes go through a complete publ
 - Pre-publish checks for location links, paths and reachability
 - Draft → version → precheck → publish → verify, with automatic rollback on failure
 
-![Map Editor](assets/editor.png)
+![Map Editor](assets/editor-en.png)
 
-![Publish precheck](assets/map-publish.png)
+![Publish precheck](assets/map-publish-en.png)
 
-![Version list and live status](assets/versions.png)
+![Version list and live status](assets/versions-en.png)
 
 ### 3.6 Approvals
 
@@ -125,7 +125,7 @@ High-risk operations support dual approval; they execute only after approval.
 - Approval status and results are recorded
 - The operation does not execute until approved
 
-![Approvals](assets/approvals.png)
+![Approvals](assets/approvals-en.png)
 
 ### 3.7 Center View
 
@@ -135,7 +135,7 @@ Aggregates online status and alarms across sites.
 - Online status and alarm aggregation
 - Sites keep running locally when disconnected and report back after recovery
 
-![Center View](assets/center.png)
+![Center View](assets/center-en.png)
 
 ### 3.8 Audit Log
 
@@ -145,7 +145,7 @@ Records the time, action, target, actor and result of operations.
 - Operations are audit-logged
 - Failed operations record their reasons as well
 
-![Audit Log](assets/audit.png)
+![Audit Log](assets/audit-en.png)
 
 ### 3.9 Users
 
@@ -155,7 +155,7 @@ Accounts, roles and access permissions are managed centrally.
 - Account enable/disable and role assignment
 - Protection for the last administrator and the current account
 
-![Users](assets/users.png)
+![Users](assets/users-en.png)
 
 ## 4. Feature Overview
 

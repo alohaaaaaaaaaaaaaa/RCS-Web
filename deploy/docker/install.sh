@@ -50,7 +50,7 @@ if [ ! -f .env ]; then
   set_env MINIO_APP_PASSWORD "$(openssl rand -hex 18)"
   set_env BOOTSTRAP_TOKEN "$(openssl rand -hex 16)"
   set_env IMAGE_PREFIX "ghcr.io/alohaaaaaaaaaaaaaa/rcs-web"
-  set_env IMAGE_TAG "v1.0.0"
+  set_env IMAGE_TAG "v1.0.1"
   set_env WEB_PORT "127.0.0.1:8090"
   set_env MQTT_PORT "127.0.0.1:1883"
   echo "[install] generated .env with fresh secrets"

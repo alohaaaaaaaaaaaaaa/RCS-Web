@@ -2,7 +2,7 @@
 # .github/workflows/build-images.yml），本文件直接引用 GHCR 镜像，连仓库即部署。
 #
 # 使用前：
-#   1) GitHub 打 tag v1.0.0 → Actions 自动构建 rcs-web-{kernel,backend,web} 推到 GHCR
+#   1) GitHub 打 tag v1.0.1 → Actions 自动构建 rcs-web-{kernel,backend,web} 推到 GHCR
 #   2) 把下面 image 的 ghcr.io/<你的用户名>/ 替换成你自己的
 #   3) Render → New → Blueprint → 选本仓库 → 自动创建 4 个服务
 #

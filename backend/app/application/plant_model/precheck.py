@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-Issue = dict[str, str]
+Issue = dict[str, Any]
 
 
 def _names(items: list[dict[str, Any]]) -> set[str]:
@@ -56,6 +56,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                     "severity": "error",
                     "code": "P1",
                     "detail": f"重名 '{name}'：{seen[name]} 与 {kind}",
+                    "params": {"name": name, "first": seen[name], "second": kind},
                 }
             )
         else:
@@ -70,6 +71,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                         "severity": "error",
                         "code": "P2",
                         "detail": f"路径 '{p.get('name')}' 引用了不存在的点 '{ref}'",
+                        "params": {"path": str(p.get("name")), "point": str(ref)},
                     }
                 )
 
@@ -83,6 +85,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                         "severity": "error",
                         "code": "P3",
                         "detail": f"库位 '{loc.get('name')}' 的 link 指向不存在的点 '{pn}'",
+                        "params": {"location": str(loc.get("name")), "point": str(pn)},
                     }
                 )
 
@@ -95,6 +98,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                     "severity": "error",
                     "code": "P4",
                     "detail": f"库位 '{loc.get('name')}' 引用了不存在的库位类型 '{tn}'",
+                    "params": {"location": str(loc.get("name")), "type": str(tn)},
                 }
             )
 
@@ -107,6 +111,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                         "severity": "error",
                         "code": "P5",
                         "detail": f"block '{b.get('name')}' 引用了不存在的路径 '{m}'",
+                        "params": {"block": str(b.get("name")), "path": str(m)},
                     }
                 )
 
@@ -118,6 +123,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                     "severity": "warning",
                     "code": "P6",
                     "detail": f"库位 '{loc.get('name')}' 没有任何 link（车辆无法到达）",
+                    "params": {"location": str(loc.get("name"))},
                 }
             )
 
@@ -133,6 +139,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                     "severity": "error",
                     "code": "P7",
                     "detail": f"路径 '{path_name}' 同时属于多个 block: {owners}",
+                    "params": {"path": path_name, "blocks": ", ".join(owners)},
                 }
             )
 
@@ -170,6 +177,7 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                     "severity": "warning",
                     "code": "P9",
                     "detail": f"库位 link 点分布在 {len(comps)} 个互不连通的网络分量中",
+                    "params": {"n": len(comps)},
                 }
             )
 

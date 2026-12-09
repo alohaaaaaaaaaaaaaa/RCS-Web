@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
-Issue = dict[str, str]
+Issue = dict[str, Any]
 
 
 def _build_graph(model: dict[str, Any]) -> tuple[dict[str, set[str]], set[str]]:
@@ -87,6 +87,7 @@ def analyze_routes(
                         "severity": "warning",
                         "code": "R1",
                         "detail": f"车辆 {name} 还没有上报当前位置，发布后无法确认它能否接单",
+                        "params": {"vehicle": name},
                     }
                 )
             continue
@@ -97,6 +98,7 @@ def analyze_routes(
                     "severity": "error",
                     "code": "R2",
                     "detail": f"车辆 {name} 当前在 {position}，但这个点不在新地图里",
+                    "params": {"vehicle": name, "point": position},
                 }
             )
             continue
@@ -122,6 +124,12 @@ def analyze_routes(
                                 f"车辆 {name} 上报坐标 ({x:.0f}, {y:.0f}) 不在新地图范围内；"
                                 f"内核目前把它映射到 {position}，但这个位置不可信，地图上也看不到它"
                             ),
+                            "params": {
+                                "vehicle": name,
+                                "x": f"{x:.0f}",
+                                "y": f"{y:.0f}",
+                                "point": position,
+                            },
                         }
                     )
                     # 坐标都不可信时，不要再基于这个映射点报“没有驶出的路线”，
@@ -141,6 +149,7 @@ def analyze_routes(
                         f"车辆 {name} 当前在 {position}，但这个点没有驶出的路线，"
                         "发布后它会一直停在这里"
                     ),
+                    "params": {"vehicle": name, "point": position},
                 }
             )
 
@@ -162,6 +171,7 @@ def analyze_routes(
                         f"库位 {loc_name} 的停靠点 {point_name} 没有驶出的路线，"
                         "车辆进去后出不来"
                     ),
+                    "params": {"location": loc_name, "point": point_name},
                 }
             )
         if reach_by_vehicle and point_name not in reachable_anywhere:
@@ -172,6 +182,7 @@ def analyze_routes(
                     "detail": (
                         f"库位 {loc_name} 的停靠点 {point_name} 没有任何可用车辆能到达"
                     ),
+                    "params": {"location": loc_name, "point": point_name},
                 }
             )
 
@@ -219,6 +230,7 @@ def analyze_map(model: dict[str, Any]) -> list[Issue]:
                         f"库位 {loc_name} 的停靠点 {point_name} 没有驶出的路线，"
                         "车辆进去后出不来"
                     ),
+                    "params": {"location": loc_name, "point": point_name},
                 }
             )
 
@@ -248,6 +260,7 @@ def analyze_map(model: dict[str, Any]) -> list[Issue]:
                         f"库位 {loc_name} 到不了库位 {'、'.join(unreachable)}，"
                         "说明这些库位不在同一个可通行网络里"
                     ),
+                    "params": {"location": loc_name, "others": unreachable},
                 }
             )
 
@@ -264,6 +277,7 @@ def analyze_map(model: dict[str, Any]) -> list[Issue]:
                         "severity": "warning",
                         "code": "M3",
                         "detail": f"点 {point_name} 只有驶入、没有驶出，车辆停在上面会出不来",
+                        "params": {"point": point_name},
                     }
                 )
     return issues

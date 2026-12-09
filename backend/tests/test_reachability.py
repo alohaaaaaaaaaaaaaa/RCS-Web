@@ -95,3 +95,17 @@ def test_map_location_link_must_have_exit() -> None:
     m["locations"] = [{"name": "L", "links": [{"pointName": "C"}]}]
     issues = analyze_map(m)
     assert any(i["code"] == "M1" for i in issues)
+
+
+def test_route_issues_carry_params_for_translation() -> None:
+    from app.application.plant_model.reachability import analyze_map
+
+    issues = analyze_map(
+        {
+            "points": [{"name": "A"}, {"name": "B"}],
+            "paths": [{"name": "A--B", "srcPointName": "A", "destPointName": "B"}],
+            "locations": [{"name": "L-B", "links": [{"pointName": "B"}]}],
+        }
+    )
+    m1 = next(i for i in issues if i["code"] == "M1")
+    assert m1["params"] == {"location": "L-B", "point": "B"}
