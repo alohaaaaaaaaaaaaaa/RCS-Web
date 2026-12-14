@@ -770,6 +770,7 @@ const dict: Record<string, { zh: string; en: string }> = {
   'orders.todayAt': { zh: '今天 {time}', en: 'Today {time}' },
   'orders.yesterdayAt': { zh: '昨天 {time}', en: 'Yesterday {time}' },
   'orders.dateAt': { zh: '{month}月{day}日 {time}', en: '{month}/{day} {time}' },
+  'orders.dateAtYear': { zh: '{year}年{month}月{day}日', en: '{month}/{day}/{year}' },
   'orders.durationSeconds': { zh: '{n} 秒', en: '{n}s' },
   'orders.durationMinutes': { zh: '{m} 分 {s} 秒', en: '{m}m {s}s' },
   'orders.durationHours': { zh: '{h} 小时 {m} 分', en: '{h}h {m}m' },

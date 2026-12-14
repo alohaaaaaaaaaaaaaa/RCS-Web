@@ -110,6 +110,7 @@ function timeText(iso: string | null | undefined): string {
   if (date.toDateString() === today.toDateString()) return tr('orders.todayAt', { time: hm })
   const y = new Date(now.value - 86400000)
   if (date.toDateString() === y.toDateString()) return tr('orders.yesterdayAt', { time: hm })
+  if (date.getFullYear() !== today.getFullYear()) return tr('orders.dateAtYear', { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() })
   return tr('orders.dateAt', { month: date.getMonth() + 1, day: date.getDate(), time: hm })
 }
 function fullTime(iso: string | null | undefined): string {
