@@ -6,7 +6,7 @@
 set -e
 
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-VERSION=${1:-1.0.1}
+VERSION=${1:-1.0.2}
 NAME=rcs-web-$VERSION
 OUT=$REPO_ROOT/dist
 PKG=$OUT/$NAME
