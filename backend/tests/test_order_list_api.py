@@ -154,3 +154,48 @@ async def test_preempted_auto_park_is_cancelled_not_failed(api, db) -> None:  # 
     assert r.status_code == 200, r.text
     assert r.json()["state"] == "WITHDRAWN"
     assert r.json()["auto_cancelled"] is True
+
+
+async def test_list_vehicle_falls_back_to_intended(api, db) -> None:  # noqa: F811
+    from sqlalchemy import select
+
+    from app.adapters.persistence.models import OrderLedger, Site
+    from app.application.orders.service import OrderLedgerService
+
+    client, kernel = api
+    _, Session = db
+    async with Session() as s:
+        await seed_user_and_site(s)
+    headers = await _login(client)
+
+    # 已完成订单：内核清空了 processingVehicle，账本里仍有 intendedVehicle
+    kernel.orders["T-FALLBACK"] = {
+        "name": "T-FALLBACK",
+        "state": "FINISHED",
+        "processingVehicle": None,
+        "creationTime": "2026-12-05T10:00:00Z",
+    }
+    async with Session() as s:
+        site = (
+            await s.execute(select(Site).where(Site.code == "site-001"))
+        ).scalars().one()
+        svc = OrderLedgerService(s, kernel)
+        await svc.record_order(
+            site.id,
+            "T-FALLBACK",
+            {
+                "destinations": [{"locationName": "L1", "operation": "NOP"}],
+                "intendedVehicle": "V1",
+            },
+        )
+        ledger = (
+            await s.execute(
+                select(OrderLedger).where(OrderLedger.kernel_name == "T-FALLBACK")
+            )
+        ).scalars().one()
+        await svc.sync_state(ledger.id, "FINISHED")
+
+    r = await client.get("/api/orders/list", headers=headers)
+    assert r.status_code == 200, r.text
+    item = next(i for i in r.json()["items"] if i["name"] == "T-FALLBACK")
+    assert item["vehicle"] == "V1"

@@ -533,7 +533,11 @@ def _order_row(o: OrderLedger, users: dict, kernel: dict) -> dict:
         "name": o.kernel_name,
         "state": "LOST" if lost else o.state,
         "kernel_state": k.get("state"),
-        "vehicle": None if lost else k.get("processingVehicle"),
+        "vehicle": (
+            None
+            if lost
+            else (k.get("processingVehicle") or (o.payload or {}).get("intendedVehicle"))
+        ),
         "intended_vehicle": (o.payload or {}).get("intendedVehicle"),
         "destinations": [
             {"location": d.get("locationName"), "operation": d.get("operation", "NOP")}
