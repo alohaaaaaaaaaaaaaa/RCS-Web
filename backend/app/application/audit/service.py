@@ -35,6 +35,10 @@ class AuditService:
         ok: bool = True,
         commit: bool = False,
     ) -> AuditLog:
+        if ip is None:
+            from app.core.client_ip import get_client_ip
+
+            ip = get_client_ip()
         row = AuditLog(
             site_id=site_id,
             actor=actor,

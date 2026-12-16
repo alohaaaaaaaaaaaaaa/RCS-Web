@@ -106,15 +106,19 @@ async def test_onboard_rejects_duplicates(api, db) -> None:  # noqa: F811
     headers = await _login(client)
     kernel.model = _model()
     url = "/api/integration/vda5050/onboard"
+    set_discovery(_discovery())
 
     async def post(name: str, serial: str):
         body = {"name": name, "manufacturer": "acme", "serial_number": serial}
         return await client.post(url, headers=headers, json=body)
 
-    r = await post("X", "1")
-    assert r.status_code == 409 and "V1" in r.json()["detail"]
-    assert (await post("V1", "9")).status_code == 409
-    assert (await post("bad name", "9")).status_code == 409
+    try:
+        r = await post("X", "1")
+        assert "V1" in r.json()["detail"]
+        assert (await post("V1", "9")).status_code == 409
+        assert (await post("bad name", "9")).status_code == 409
+    finally:
+        set_discovery(None)
     assert kernel.puts == []
 
 
@@ -143,11 +147,15 @@ async def test_onboard_does_not_wait_for_auto_park_orders(api, db) -> None:  # n
     headers = await _login(client)
     kernel.model = _model()
     kernel.orders["Park-1"] = {"name": "Park-1", "state": "BEING_PROCESSED", "type": "Park"}
-    r = await client.post(
+    set_discovery(_discovery())
+    try:
+        r = await client.post(
         "/api/integration/vda5050/onboard",
         headers=headers,
         json={"name": "AGV-02", "manufacturer": "acme", "serial_number": "2"},
     )
+    finally:
+        set_discovery(None)
     assert r.status_code == 200, r.text
 
 
@@ -200,3 +208,24 @@ async def test_route_query_maps_locations_to_points(api, db) -> None:  # noqa: F
     assert [x["destination"] for x in routes] == ["Dock", "A"]
     assert routes[0]["point"] == "B"
     assert kernel.route_queries == [("V1", ["B", "A"], "A")]
+
+
+async def test_onboard_rejects_unseen_vehicle(api, db) -> None:  # noqa: F811
+    client, kernel = api
+    _, Session = db
+    async with Session() as s:
+        await seed_user_and_site(s)
+    headers = await _login(client)
+    kernel.model = _model()
+    set_discovery(None)
+    try:
+        r = await client.post(
+            "/api/integration/vda5050/onboard",
+            headers=headers,
+            json={"name": "AGV-02", "manufacturer": "acme", "serial_number": "2"},
+        )
+    finally:
+        set_discovery(None)
+    assert r.status_code == 409, r.text
+    assert "未在 Broker 上出现" in r.json()["detail"]
+    assert kernel.puts == []

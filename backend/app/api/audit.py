@@ -47,6 +47,7 @@ async def list_audit(
             "actor_name": actors[r.actor].username if r.actor in actors else None,
             "reason": r.reason,
             "ok": r.ok,
+            "ip": r.ip,
             "created_at": r.created_at,
         }
         for r in rows

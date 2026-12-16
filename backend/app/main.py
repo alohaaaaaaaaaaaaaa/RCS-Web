@@ -241,6 +241,11 @@ def create_app() -> FastAPI:
 
     app.add_middleware(RequestContextMiddleware)
 
+    # 来源 IP（审计用）：优先 X-Forwarded-For 最左值
+    from app.core.client_ip import client_ip_middleware
+
+    app.middleware("http")(client_ip_middleware)
+
     # 前端统一走 /api；在路由前剥掉前缀（nginx 保留完整路径转发）
     from app.core.api_prefix import ApiPrefixMiddleware
 

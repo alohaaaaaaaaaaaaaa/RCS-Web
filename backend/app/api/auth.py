@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -22,6 +24,17 @@ from app.core.security import (
 from app.core.tokens import TokenError, issue_pair, revoke, rotate
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+# 登录失败限速（内存态）：同一来源 + 用户名，60 秒内最多 5 次失败
+_LOGIN_WINDOW_S = 60.0
+_LOGIN_MAX_FAILS = 5
+_login_fails: dict[tuple[str, str], list[float]] = defaultdict(list)
+
+
+def _login_key(request: Request, username: str) -> tuple[str, str]:
+    xff = request.headers.get("x-forwarded-for") or ""
+    ip = xff.split(",")[0].strip() or (request.client.host if request.client else "")
+    return (ip, username)
 
 
 class LoginBody(BaseModel):
@@ -59,13 +72,21 @@ async def login(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
+    key = _login_key(request, body.username)
+    now = time.monotonic()
+    stamps = [t for t in _login_fails.get(key, []) if now - t < _LOGIN_WINDOW_S]
+    if len(stamps) >= _LOGIN_MAX_FAILS:
+        raise HTTPException(status_code=429, detail="登录尝试过于频繁，请稍后再试")
     user = await find_user_by_username(session, body.username)
     if user is None or not user.password_hash or not verify_password(
         body.password, user.password_hash
     ):
+        stamps.append(now)
+        _login_fails[key] = stamps[-20:]
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     if user.status != "active":
         raise HTTPException(status_code=401, detail="用户已停用")
+    _login_fails.pop(key, None)
     user.last_login_at = datetime.now(UTC)
     access, refresh = await issue_pair(session, user, request.headers.get("user-agent"))
     return TokenResponse(

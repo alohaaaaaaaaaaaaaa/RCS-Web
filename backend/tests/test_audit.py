@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import Site, User
 from app.application.audit.service import AuditService
+from tests.test_api_smoke import api, seed_user_and_site  # noqa: F401  (fixture 复用)
 
 
 async def setup(session: AsyncSession) -> tuple[Site, User]:
@@ -43,3 +44,34 @@ async def test_list_limit(session: AsyncSession) -> None:
         await svc.record(site.id, "order.created", "order", f"O{i}", actor=user.id)
     rows = await svc.list(site.id, limit=2)
     assert len(rows) == 2
+
+
+async def test_audit_api_records_client_ip(api, db) -> None:  # noqa: F811
+    client, kernel = api
+    _, Session = db
+    async with Session() as s:
+        await seed_user_and_site(s)
+    r = await client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    kernel.model = {
+        "name": "P", "points": [{"name": "A", "position": {"x": 0, "y": 0}}],
+        "paths": [], "blocks": [],
+        "locationTypes": [{"name": "LT", "allowedOperations": ["NOP"]}],
+        "locations": [{"name": "L1", "typeName": "LT", "position": {"x": 0, "y": 0},
+                       "links": [{"pointName": "A"}]}],
+        "vehicles": [{"name": "V1"}], "properties": [],
+    }
+    kernel.vehicles = [
+        {"name": "V1", "currentPosition": "A", "integrationLevel": "TO_BE_UTILIZED",
+         "precisePosition": {"x": 0, "y": 0, "z": 0}}
+    ]
+    r = await client.post(
+        "/api/orders",
+        json={"destinations": [{"locationName": "L1", "operation": "NOP"}]},
+        headers={**headers, "X-Forwarded-For": "203.0.113.7, 10.0.0.1"},
+    )
+    assert r.status_code == 200, r.text
+    r = await client.get("/api/audit?limit=20", headers=headers)
+    assert r.status_code == 200, r.text
+    row = next(x for x in r.json() if x["action"] == "order.created")
+    assert row["ip"] == "203.0.113.7"

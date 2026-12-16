@@ -323,6 +323,12 @@ async def onboard(
         ),
         None,
     )
+    if seen is None:
+        raise HTTPException(
+            status_code=409,
+            detail="该车辆未在 Broker 上出现，请确认车辆已上线后再接入",
+        )
+    seen_online = str(seen.get("connection_state") or "") == "ONLINE"
     map_id = body.map_id or (seen or {}).get("map_id") or "map"
     version = body.version or (seen or {}).get("version") or "2.0"
     audit_row = None
@@ -361,7 +367,45 @@ async def onboard(
         raise HTTPException(status_code=409, detail=str(e)) from e
     if audit_row is not None:
         await session.commit()
-    return {"ok": True, "vehicle": vehicle}
+    # 内核 PUT /plantModel 会复位车辆状态；等车重新上报位置，
+    # 避免出现“在线但 currentPosition 为空、永远派不了单”的情况。
+    position_adopted = False
+    if seen_online:
+        for _ in range(6):
+            await asyncio.sleep(0.4)
+            state = next(
+                (v for v in await gateway.list_vehicles() if v.get("name") == body.name),
+                {},
+            )
+            if state.get("currentPosition"):
+                position_adopted = True
+                break
+        if not position_adopted:
+            # 再强制重挂一次通讯适配器，然后给内核一点时间采纳
+            with contextlib.suppress(Exception):
+                await gateway.set_integration_level(body.name, "TO_BE_RESPECTED")
+                await asyncio.sleep(0.4)
+                await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
+            for _ in range(4):
+                await asyncio.sleep(0.4)
+                state = next(
+                    (v for v in await gateway.list_vehicles() if v.get("name") == body.name),
+                    {},
+                )
+                if state.get("currentPosition"):
+                    position_adopted = True
+                    break
+    return {
+        "ok": True,
+        "vehicle": vehicle,
+        "position_adopted": position_adopted,
+        "warning": (
+            None
+            if position_adopted
+            else ("车辆已登记，但内核尚未采纳其位置；稍后重试接入或在车辆管理里重新启用"
+                  if seen_online else "该车辆当前离线，接入后不会立刻参与调度")
+        ),
+    }
 
 
 async def _audit(
