@@ -61,3 +61,43 @@ async def test_unknown_order_ignored(session: AsyncSession) -> None:
     await setup(session)
     assert await handle_order_event(session, {"name": "OTHER", "state": "ACTIVE"}) is False
     assert await handle_order_event(session, {"state": "ACTIVE"}) is False
+
+
+async def test_withdraw_race_keeps_withdrawn(db) -> None:
+    """撤单与 SSE 同步并发：旧会话里的 DISPATCHABLE 不能把已撤销覆盖成 FAILED。"""
+    from sqlalchemy import select
+
+    from app.adapters.persistence.models import OrderEvent
+
+    _, Session = db
+    async with Session() as s1:
+        site = Site(id=uuid.uuid4(), code=f"S-{uuid.uuid4().hex[:6]}", name="S")
+        s1.add(site)
+        await s1.commit()
+        ledger, _ = await OrderLedgerService(s1, FakeGateway()).record_order(
+            site.id, "TOrder-RACE", {"destinations": []}
+        )
+        order_id = ledger.id
+
+    # 另一个会话提前读到 DISPATCHABLE（模拟 SSE worker 的旧快照）
+    async with Session() as s_stale:
+        stale = await s_stale.get(OrderLedger, order_id)
+        assert stale is not None
+        await s_stale.commit()
+
+        # 撤单接口写 WITHDRAWN 并提交
+        async with Session() as s_withdraw:
+            await OrderLedgerService(s_withdraw, FakeGateway()).sync_state(order_id, "WITHDRAWN")
+
+        # 旧会话此时收到内核 FAILED
+        await OrderLedgerService(s_stale, FakeGateway()).sync_state(order_id, "FAILED")
+
+        row = await s_stale.get(OrderLedger, order_id)
+        assert row is not None
+        assert row.state == "WITHDRAWN"
+        events = (
+            await s_stale.execute(
+                select(OrderEvent).where(OrderEvent.order_id == order_id)
+            )
+        ).scalars().all()
+        assert any(e.event_type == "kernel_failed_after_withdraw" for e in events)

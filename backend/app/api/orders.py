@@ -767,7 +767,7 @@ async def withdraw_order(
     ).scalars().first()
     if ledger is not None:
         svc = OrderLedgerService(session, gateway)
-        await svc.sync_state(ledger.id, "WITHDRAWN")
+        await svc.sync_state(ledger.id, "WITHDRAWN", operator=True)
     from app.application.audit.service import AuditService
 
     site = await resolve_site_or_none(session)

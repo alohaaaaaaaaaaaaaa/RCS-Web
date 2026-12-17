@@ -87,45 +87,66 @@ class OrderLedgerService:
         await self._session.commit()
         return ledger, False
 
-    async def sync_state(self, order_id: uuid.UUID, kernel_state: str) -> OrderLedger:
-        ledger = await self._session.get(OrderLedger, order_id)
+    async def sync_state(
+        self, order_id: uuid.UUID, kernel_state: str, *, operator: bool = False
+    ) -> OrderLedger:
+        # 行锁 + 强制刷新：撤单与内核事件同步可能并发，必须基于最新已提交状态判断，
+        # 否则旧状态对象会绕过终态保护，把账本覆盖成别的状态。
+        ledger = (
+            await self._session.execute(
+                select(OrderLedger)
+                .where(OrderLedger.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().first()
         if ledger is None:
             raise ValueError(f"order {order_id} 不存在")
         new_state = _KERNEL_TO_LEDGER.get(kernel_state, ledger.state)
-        # openTCS 对已派车/执行中的订单撤单会走 WITHDRAWN -> FAILED。
-        # 一旦操作员撤销，账本必须保留 WITHDRAWN 语义，不能被后续 FAILED 覆盖，
-        # 否则前端会把“已撤销”误显示成“执行失败”，且无法再撤。
-        if ledger.state == "WITHDRAWN" and new_state == "FAILED":
-            await self._append_event(
-                ledger,
-                "kernel_failed_after_withdraw",
-                {"kernel_state": kernel_state},
-            )
-            await self._session.commit()
+        # 终态不可回退：内核事件只能把进行中的订单推进到终态，已在终态的订单不再改动。
+        # 唯一例外是操作员撤单（operator=True）：内核先报了 FAILED 也要定为 WITHDRAWN；
+        # 已完成（FINISHED）的订单不允许再改成撤销。
+        if ledger.state in _FINAL:
+            if operator and new_state == "WITHDRAWN" and ledger.state == "FAILED":
+                await self._transition(ledger, new_state, kernel_state)
+            elif ledger.state == "WITHDRAWN" and new_state == "FAILED":
+                # openTCS 对已派车/执行中的订单撤单会走 WITHDRAWN -> FAILED；
+                # 保留该事件供前端显示“内核撤单后失败”，但账本保持已撤销。
+                await self._append_event(
+                    ledger,
+                    "kernel_failed_after_withdraw",
+                    {"kernel_state": kernel_state},
+                )
+                await self._session.commit()
             return ledger
         if new_state != ledger.state:
-            old_state = ledger.state
-            ledger.state = new_state
-            if new_state in _FINAL and ledger.finished_at is None:
-                ledger.finished_at = datetime.now(UTC)
-            event = await self._append_event(
-                ledger,
-                "state_changed",
-                {"kernel_state": kernel_state, "from": old_state, "to": new_state},
-            )
-            await self._session.commit()
-            dispatch_webhook(
-                event.id,
-                {
-                    "event_id": event.id,
-                    "order": ledger.kernel_name,
-                    "state": new_state,
-                    "previous_state": old_state,
-                    "kernel_state": kernel_state,
-                    "at": _iso(event.occurred_at),
-                },
-            )
+            await self._transition(ledger, new_state, kernel_state)
         return ledger
+
+    async def _transition(
+        self, ledger: OrderLedger, new_state: str, kernel_state: str
+    ) -> None:
+        old_state = ledger.state
+        ledger.state = new_state
+        if new_state in _FINAL and ledger.finished_at is None:
+            ledger.finished_at = datetime.now(UTC)
+        event = await self._append_event(
+            ledger,
+            "state_changed",
+            {"kernel_state": kernel_state, "from": old_state, "to": new_state},
+        )
+        await self._session.commit()
+        dispatch_webhook(
+            event.id,
+            {
+                "event_id": event.id,
+                "order": ledger.kernel_name,
+                "state": new_state,
+                "previous_state": old_state,
+                "kernel_state": kernel_state,
+                "at": _iso(event.occurred_at),
+            },
+        )
 
     async def list_open(self, site_id: uuid.UUID) -> list[OrderLedger]:
         return list(

@@ -164,6 +164,46 @@ async def test_withdrawn_not_overwritten_by_kernel_failed(session):
     assert any(e.event_type == "kernel_failed_after_withdraw" for e in events)
 
 
+async def test_terminal_state_not_reopened_by_kernel(session):
+    """终态不可回退：迟到的内核事件不能把已完成的订单改回进行中。"""
+    site = await setup(session)
+    svc = OrderLedgerService(session, FakeKernel())
+    ledger, _ = await svc.record_order(site.id, "O-FINAL", {"destinations": []})
+    await svc.sync_state(ledger.id, "FINISHED")
+
+    await svc.sync_state(ledger.id, "BEING_PROCESSED")
+    await svc.sync_state(ledger.id, "FAILED")
+
+    row = await session.get(OrderLedger, ledger.id)
+    assert row.state == "FINISHED"
+
+
+async def test_operator_withdraw_overrides_kernel_failed(session):
+    """内核 FAILED 先到、操作员撤单后到：账本最终必须是已撤销。"""
+    site = await setup(session)
+    svc = OrderLedgerService(session, FakeKernel())
+    ledger, _ = await svc.record_order(site.id, "O-OPW", {"destinations": []})
+    await svc.sync_state(ledger.id, "FAILED")
+
+    await svc.sync_state(ledger.id, "WITHDRAWN", operator=True)
+
+    row = await session.get(OrderLedger, ledger.id)
+    assert row.state == "WITHDRAWN"
+
+
+async def test_operator_withdraw_does_not_override_finished(session):
+    """已完成（FINISHED）的订单不能被撤单改成已撤销。"""
+    site = await setup(session)
+    svc = OrderLedgerService(session, FakeKernel())
+    ledger, _ = await svc.record_order(site.id, "O-DONE", {"destinations": []})
+    await svc.sync_state(ledger.id, "FINISHED")
+
+    await svc.sync_state(ledger.id, "WITHDRAWN", operator=True)
+
+    row = await session.get(OrderLedger, ledger.id)
+    assert row.state == "FINISHED"
+
+
 async def test_apply_reconcile_only_selected_orders(session):
     site = await setup(session)
     fake = FakeKernel()
