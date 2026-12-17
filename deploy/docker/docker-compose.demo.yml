@@ -18,6 +18,11 @@ services:
       - caddyconfig:/config
     depends_on:
       - web
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   caddydata:

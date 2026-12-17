@@ -1,4 +1,8 @@
 {$DEMO_DOMAIN:localhost} {
 	encode zstd gzip
+	log {
+		output stdout
+		format json
+	}
 	reverse_proxy web:80
 }

@@ -6,6 +6,7 @@ import { useI18n } from '../i18n'
 import { bootstrap, login as doLogin } from './auth'
 
 const props = defineProps<{ mode: 'site' | 'center' }>()
+const appVersion = __APP_VERSION__
 const { t, locale, toggle } = useI18n()
 
 const busy = ref(false)
@@ -191,7 +192,7 @@ onMounted(checkInitStatus)
         <p v-if="msg" class="gate-msg" role="alert">{{ msg }}</p>
       </div>
 
-      <p class="foot">v0.1.0</p>
+      <p class="foot">v{{ appVersion }}</p>
     </section>
   </div>
 </template>
