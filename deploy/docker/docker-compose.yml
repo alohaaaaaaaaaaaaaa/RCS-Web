@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: opentcs
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opentcs-dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: opentcs
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -28,13 +28,13 @@ services:
     logging: *default-logging
     # MinIO 官方社区镜像已不再提供匿名 Docker Hub 拉取；Chainguard 的
     # MinIO 镜像包含同一上游二进制，匿名可拉。生产请固定 digest/tag。
-    image: cgr.dev/chainguard/minio:latest
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
     restart: unless-stopped
     user: "0"
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-rcs-minio}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-rcs-minio-secret}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
     volumes:
       - miniodata:/data
     ports:
@@ -43,7 +43,8 @@ services:
 
   minio-init:
     logging: *default-logging
-    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-local}
+    pull_policy: ${APP_PULL_POLICY:-build}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.backend
@@ -54,9 +55,9 @@ services:
     environment:
       MINIO_ENDPOINT: minio:9000
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-rcs-minio}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-rcs-minio-secret}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
       MINIO_APP_USER: ${MINIO_APP_USER:-rcs-app}
-      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:-rcs-app-secret}
+      MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:-}
       MINIO_BUCKET: ${MINIO_BUCKET:-rcs-assets}
       MINIO_SECURE: "false"
     entrypoint: ["python", "/app/scripts/init_minio.py"]
@@ -70,11 +71,12 @@ services:
       - mqttdata:/mosquitto/data
     ports:
       # 只在 loopback 发布；.env.example 的 MQTT_PORT 自带 127.0.0.1: 前缀
-      - "${MQTT_PORT:-1883}:1883"
+      - "${MQTT_PORT:-127.0.0.1:1883}:1883"
 
   vda-sim:
     logging: *default-logging
-    image: ${IMAGE_PREFIX:-rcs-web}/vda-sim:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-rcs-web}/vda-sim:${IMAGE_TAG:-local}
+    pull_policy: ${APP_PULL_POLICY:-build}
     build:
       context: ./vda-sim
       dockerfile: Dockerfile
@@ -103,15 +105,20 @@ services:
 
   kernel:
     logging: *default-logging
-    image: ${IMAGE_PREFIX:-rcs-web}/kernel:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-rcs-web}/kernel:${IMAGE_TAG:-local}
+    pull_policy: ${APP_PULL_POLICY:-build}
     build:
       context: .
       dockerfile: Dockerfile.kernel
       args:
         KERNEL_DIST: build/kernel-dist
-        IMAGE_TAG: ${IMAGE_TAG:-latest}
+        IMAGE_TAG: ${IMAGE_TAG:-local}
     restart: unless-stopped
     environment:
+      RCS_DEMO: "${RCS_DEMO:-false}"
+      OPENTCS_AUTO_ENABLE_DRIVERS: "${OPENTCS_AUTO_ENABLE_DRIVERS:-}"
+      OPENTCS_AUTO_PARK: "${OPENTCS_AUTO_PARK:-}"
+      OPENTCS_AUTO_RECHARGE: "${OPENTCS_AUTO_RECHARGE:-}"
       OPENTCS_KERNEL_BIND_PORT: ${KERNEL_PORT:-55200}
       OPENTCS_KERNEL_MQTT_HOST: mqtt
       OPENTCS_KERNEL_MQTT_PORT: 1883
@@ -119,15 +126,29 @@ services:
     volumes:
       - kerneldata:/opt/opentcs-kernel/data
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:$${OPENTCS_KERNEL_BIND_PORT}/v1/kernel/version >/dev/null"]
+      test:
+        - CMD-SHELL
+        - |
+          umask 077
+          cfg=$$(mktemp) || exit 1
+          trap 'rm -f "$$cfg"' EXIT
+          if [ -n "$${KERNEL_API_KEY}" ]; then
+            printf 'header = X-Api-Access-Key: %s\n' "$${KERNEL_API_KEY}" > "$$cfg" || exit 1
+          fi
+          wget -q --config="$$cfg" -O - "http://127.0.0.1:$${OPENTCS_KERNEL_BIND_PORT}/v1/kernel/version" >/dev/null
       interval: 10s
       timeout: 5s
       retries: 30
       start_period: 30s
 
   backend:
+    networks:
+      default: {}
+      proxy:
+        ipv4_address: "${RCS_PROXY_PREFIX:-172.29.243}.2"
     logging: *default-logging
-    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-local}
+    pull_policy: ${APP_PULL_POLICY:-build}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.backend
@@ -142,7 +163,7 @@ services:
       minio-init:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-opentcs-dev}@db:5432/opentcs
+      DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-}@db:5432/opentcs
       KERNEL_BASE_URL: http://kernel:${KERNEL_PORT:-55200}/v1
       KERNEL_API_KEY: ${KERNEL_API_KEY:-}
       BRIDGE_TOKEN: ${BRIDGE_TOKEN:-}
@@ -150,21 +171,27 @@ services:
       VDA_MQTT_PORT: ${VDA_MQTT_PORT:-1883}
       VDA_MQTT_SECURE: ${VDA_MQTT_SECURE:-false}
       MODE: site
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-${RCS_PROXY_PREFIX:-172.29.243}.3}"
+      MQTT_REQUIRED: ${MQTT_REQUIRED:-true}
+      VDA_DISCOVERY_ENABLED: ${VDA_DISCOVERY_ENABLED:-true}
       SITE_ID: ${SITE_ID:-site-001}
       CENTER_URL: ${CENTER_URL:-}
       AGENT_TOKEN: ${AGENT_TOKEN:-change-me}
       SECRET_KEY: ${SECRET_KEY:-dev-only-secret-change-in-production}
       BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
-      HEARTBEAT_INTERVAL_S: ${HEARTBEAT_INTERVAL_S:-30}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      REDIS_URL: ${REDIS_URL:-}
       REDIS_REQUIRED: ${REDIS_REQUIRED:-false}
+      LOGIN_RATE_LIMIT_REDIS: ${LOGIN_RATE_LIMIT_REDIS:-false}
+      HEARTBEAT_INTERVAL_S: ${HEARTBEAT_INTERVAL_S:-30}
       ORDER_WATCHDOG_INTERVAL_S: ${ORDER_WATCHDOG_INTERVAL_S:-60}
       ORDER_STALL_THRESHOLD_S: ${ORDER_STALL_THRESHOLD_S:-300}
       ORDER_STALL_AUTO_WITHDRAW: ${ORDER_STALL_AUTO_WITHDRAW:-false}
       ORDER_WEBHOOKS: ${ORDER_WEBHOOKS:-}
-      REQUIRE_PUBLISH_APPROVAL: ${REQUIRE_PUBLISH_APPROVAL:-false}
+      REQUIRE_PUBLISH_APPROVAL: ${REQUIRE_PUBLISH_APPROVAL:-true}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: ${MINIO_APP_USER:-rcs-app}
-      MINIO_SECRET_KEY: ${MINIO_APP_PASSWORD:-rcs-app-secret}
+      MINIO_SECRET_KEY: ${MINIO_APP_PASSWORD:-}
       MINIO_BUCKET: ${MINIO_BUCKET:-rcs-assets}
       MINIO_SECURE: "false"
       MINIO_REQUIRED: ${MINIO_REQUIRED:-true}
@@ -177,7 +204,8 @@ services:
 
   web:
     logging: *default-logging
-    image: ${IMAGE_PREFIX:-rcs-web}/web:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-rcs-web}/web:${IMAGE_TAG:-local}
+    pull_policy: ${APP_PULL_POLICY:-build}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.web
@@ -186,28 +214,51 @@ services:
       backend:
         condition: service_healthy
     ports:
-      - "${WEB_PORT:-8090}:80"
+      - "${WEB_PORT:-127.0.0.1:8090}:80"
+    environment:
+      RCS_CADDY_IP: "${RCS_PROXY_PREFIX:-172.29.243}.4"
+    networks:
+      proxy:
+        ipv4_address: "${RCS_PROXY_PREFIX:-172.29.243}.3"
 
   center:
     logging: *default-logging
-    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-rcs-web}/backend:${IMAGE_TAG:-local}
+    pull_policy: ${APP_PULL_POLICY:-build}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
     profiles: ["center"]
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-opentcs-dev}@db:5432/opentcs
+      DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-}@db:5432/opentcs
       MODE: center
+      TRUSTED_PROXIES: ${CENTER_TRUSTED_PROXIES:-}
       AGENT_TOKEN: ${AGENT_TOKEN:-change-me}
       SECRET_KEY: ${SECRET_KEY:-dev-only-secret-change-in-production}
       BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      REDIS_URL: ${REDIS_URL:-}
+      REDIS_REQUIRED: ${REDIS_REQUIRED:-false}
+      LOGIN_RATE_LIMIT_REDIS: ${LOGIN_RATE_LIMIT_REDIS:-false}
     entrypoint: ["/entrypoint.sh"]
     ports:
-      - "${CENTER_PORT:-8000}:8000"
+      - "${CENTER_PORT:-127.0.0.1:8000}:8000"
 
 volumes:
   pgdata:
   miniodata:
   kerneldata:
   mqttdata:
+
+
+# Isolate the HTTP proxy peers from the DB, broker, kernel and storage.
+# Each concurrent installation needs an unused /29 (e.g. RCS_PROXY_PREFIX=172.29.244).
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: "${RCS_PROXY_PREFIX:-172.29.243}.0/29"

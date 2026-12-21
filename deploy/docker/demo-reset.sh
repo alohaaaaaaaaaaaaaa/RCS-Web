@@ -4,6 +4,8 @@
 set -eu
 cd "$(dirname "$0")"
 . ./demo/lib.sh
+grep -qx 'RCS_DEMO=true' .env || { echo "[reset] requires RCS_DEMO=true" >&2; exit 1; }
+export APP_PULL_POLICY=never
 
 SNAP_DIR="${DEMO_SNAPSHOT_DIR:-$PWD/demo-snapshots/baseline}"
 for f in opentcs.dump minio-data.tar.gz kernel-data.tar.gz mqtt-data.tar.gz SHA256SUMS; do
@@ -33,7 +35,7 @@ cleanup() {
   rmdir "$LOCK" 2>/dev/null || true
   if [ "$code" -ne 0 ]; then
     echo "[reset] failed; attempting to restart the stack" >&2
-    compose up -d >/dev/null 2>&1 || true
+    compose up -d --no-build >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT INT TERM
@@ -69,7 +71,7 @@ docker run --rm \
   sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} +; tar xzf /snapshot/mqtt-data.tar.gz -C /data'
 
 echo "[reset] starting services"
-compose up -d >/dev/null
+compose up -d --no-build >/dev/null
 
 echo "[reset] waiting for backend"
 ok=0
@@ -83,17 +85,17 @@ done
 # Put the demo fleet back into dispatch after every reset.
 echo "[reset] enabling demo vehicles"
 compose exec -T backend python - <<'PY'
+import os
 import httpx
 
-base = "http://kernel:55200/v1"
-vehicles = httpx.get(f"{base}/vehicles", timeout=10).json()
-for vehicle in vehicles:
-    name = vehicle.get("name", "")
-    if name.startswith("AGV-"):
-        httpx.put(
-            f"{base}/vehicles/{name}/integrationLevel?newValue=TO_BE_UTILIZED",
-            timeout=10,
-        )
+headers = {"X-Api-Access-Key": os.environ["KERNEL_API_KEY"]} if os.getenv("KERNEL_API_KEY") else {}
+with httpx.Client(base_url=os.environ["KERNEL_BASE_URL"] + "/", headers=headers, timeout=10) as api:
+    for vehicle in api.get("vehicles").raise_for_status().json():
+        name = vehicle.get("name", "")
+        if name.startswith("AGV-"):
+            api.put(
+                f"vehicles/{name}/integrationLevel", params={"newValue": "TO_BE_UTILIZED"}
+            ).raise_for_status()
 PY
 
 echo "[reset] done at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

@@ -23,8 +23,14 @@ check() {
   fi
 }
 
-if [ -f minio-tls/certs/public.crt ]; then check "MinIO server" minio-tls/certs/public.crt; else echo "SKIP     MinIO TLS not configured"; fi
-if [ -f mqtt-secure/certs/server.crt ]; then
+if [ -f minio-tls/certs/public.crt ] || [ -f minio-tls/certs/ca.crt ]; then
+  check "MinIO CA" minio-tls/certs/ca.crt
+  check "MinIO server" minio-tls/certs/public.crt
+else
+  echo "SKIP     MinIO TLS not configured"
+fi
+if [ -f mqtt-secure/certs/server.crt ] || [ -f mqtt-secure/certs/ca.crt ]; then
+  check "MQTT CA" mqtt-secure/certs/ca.crt
   check "MQTT server" mqtt-secure/certs/server.crt
   check "MQTT client" mqtt-secure/certs/client.crt
 else

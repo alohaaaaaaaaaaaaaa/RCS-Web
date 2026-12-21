@@ -1,7 +1,8 @@
 #!/bin/sh
 # kernel 容器入口：镜像内固定 base 配置 → 注入端口/MQTT → 前台运行官方 RunKernel
 # 与 deploy/native/kernel-run.sh 同一套启动参数；容器文件系统可重复启动（幂等覆盖）。
-set -e
+set -eu
+umask 077
 
 HOME_DIR=/opt/opentcs-kernel
 PORT="${OPENTCS_KERNEL_BIND_PORT:-55200}"
@@ -12,20 +13,39 @@ MQTT_USERNAME="${OPENTCS_KERNEL_MQTT_USERNAME:-}"
 MQTT_PASSWORD="${OPENTCS_KERNEL_MQTT_PASSWORD:-}"
 MQTT_ENCRYPTED="${OPENTCS_KERNEL_MQTT_ENCRYPTED:-false}"
 MQTT_TRUSTSTORE="${OPENTCS_KERNEL_MQTT_TRUSTSTORE:-}"
-MQTT_TRUSTSTORE_PASSWORD="${OPENTCS_KERNEL_MQTT_TRUSTSTORE_PASSWORD:-changeit}"
+MQTT_TRUSTSTORE_PASSWORD="${OPENTCS_KERNEL_MQTT_TRUSTSTORE_PASSWORD:-}"
 MQTT_KEYSTORE="${OPENTCS_KERNEL_MQTT_KEYSTORE:-}"
-MQTT_KEYSTORE_PASSWORD="${OPENTCS_KERNEL_MQTT_KEYSTORE_PASSWORD:-changeit}"
+MQTT_KEYSTORE_PASSWORD="${OPENTCS_KERNEL_MQTT_KEYSTORE_PASSWORD:-}"
 
 cd "$HOME_DIR"
 
+# Site installs start empty. Demo mode only seeds an uninitialized volume.
+DEMO=${RCS_DEMO:-false}
+AUTO_DRIVERS=${OPENTCS_AUTO_ENABLE_DRIVERS:-$DEMO}
+AUTO_PARK=${OPENTCS_AUTO_PARK:-$DEMO}
+AUTO_RECHARGE=${OPENTCS_AUTO_RECHARGE:-$DEMO}
+for setting in "$DEMO" "$AUTO_DRIVERS" "$AUTO_PARK" "$AUTO_RECHARGE" "$MQTT_ENCRYPTED"; do
+  case "$setting" in true|false) ;; *) echo "Expected true or false for kernel flags" >&2; exit 1 ;; esac
+done
+if [ ! -e data/model.xml ]; then
+  seed=Empty.xml
+  if [ "$DEMO" = true ]; then seed=Demo-01.xml; fi
+  cp "seed/$seed" data/model.xml.tmp
+  mv data/model.xml.tmp data/model.xml
+fi
+
 # 端口/MQTT 覆盖（幂等：先删旧键再追加；配置即胶水，不改源码）
 CONF="$HOME_DIR/config/opentcs-kernel.properties"
-grep -v -E '^servicewebapi\.(bindPort|v8\.enable|accessKey)=' "$CONF" > "$CONF.tmp"
+grep -v -E '^(servicewebapi\.(bindPort|v8\.enable|accessKey)|kernelapp\.autoEnable(Peripheral)?DriversOnStartup|defaultdispatcher\.(park|recharge)IdleVehicles)=' "$CONF" > "$CONF.tmp"
 grep -v -E '^commadapter\.vehicle\.vda5050\.mqtt\.(brokerHost|brokerPort|clientId|username|password|connectionEncrypted)=' "$CONF.tmp" > "$CONF.tmp2"
 mv "$CONF.tmp2" "$CONF.tmp"
 cat >> "$CONF.tmp" <<EOF
 servicewebapi.bindPort=${PORT}
 servicewebapi.v8.enable=false
+kernelapp.autoEnableDriversOnStartup=${AUTO_DRIVERS}
+kernelapp.autoEnablePeripheralDriversOnStartup=${AUTO_DRIVERS}
+defaultdispatcher.parkIdleVehicles=${AUTO_PARK}
+defaultdispatcher.rechargeIdleVehicles=${AUTO_RECHARGE}
 commadapter.vehicle.vda5050.mqtt.brokerHost=${MQTT_HOST}
 commadapter.vehicle.vda5050.mqtt.brokerPort=${MQTT_PORT}
 commadapter.vehicle.vda5050.mqtt.clientId=${VDA_CLIENT_ID}
@@ -35,19 +55,43 @@ commadapter.vehicle.vda5050.mqtt.password=${MQTT_PASSWORD}
 EOF
 # 可选：BFF 与 kernel 共享的 Web API 访问密钥（两边都配 KERNEL_API_KEY 才启用）
 if [ -n "${KERNEL_API_KEY:-}" ]; then
-  echo "servicewebapi.accessKey=${KERNEL_API_KEY}" >> "$CONF.tmp"
+  printf 'servicewebapi.accessKey=%s\n' "$KERNEL_API_KEY" >> "$CONF.tmp"
 fi
+chmod 600 "$CONF.tmp"
 mv "$CONF.tmp" "$CONF"
 
-JAVA_OPTS="-Xmx${OPENTCS_KERNEL_XMX:-512m}"
-if [ "${MQTT_ENCRYPTED}" = "true" ] && [ -n "${MQTT_TRUSTSTORE}" ]; then
-  JAVA_OPTS="-Djavax.net.ssl.trustStore=${MQTT_TRUSTSTORE} -Djavax.net.ssl.trustStorePassword=${MQTT_TRUSTSTORE_PASSWORD} -Djavax.net.ssl.trustStoreType=PKCS12"
-fi
-if [ "${MQTT_ENCRYPTED}" = "true" ] && [ -n "${MQTT_KEYSTORE}" ]; then
-  JAVA_OPTS="${JAVA_OPTS} -Djavax.net.ssl.keyStore=${MQTT_KEYSTORE} -Djavax.net.ssl.keyStorePassword=${MQTT_KEYSTORE_PASSWORD} -Djavax.net.ssl.keyStoreType=PKCS12"
+# Keep PKCS12 passwords out of process listings. This directory is private to
+# the kernel container. Truncate on every startup, including after disabling TLS.
+TLS_ARGS="$HOME_DIR/config/rcs-ssl.args"
+: > "$TLS_ARGS"
+chmod 600 "$TLS_ARGS"
+write_ssl_property() {
+  case "$2" in
+    *'
+'*|*"$(printf '\r')"*) echo "Invalid multiline TLS property: $1" >&2; exit 1 ;;
+  esac
+  # Java @argfile syntax accepts escaped double quotes and backslashes.
+  escaped=$(printf '%s' "$2" | sed 's/[\\"]/\\&/g')
+  printf '"-Djavax.net.ssl.%s=%s"\n' "$1" "$escaped" >> "$TLS_ARGS"
+}
+configure_store() {
+  [ -n "$2" ] || return 0
+  [ -r "$2" ] || { echo "Unreadable TLS $1" >&2; exit 1; }
+  [ -n "$3" ] || { echo "Missing TLS ${1}Password" >&2; exit 1; }
+  write_ssl_property "$1" "$2"
+  write_ssl_property "${1}Password" "$3"
+  write_ssl_property "${1}Type" PKCS12
+}
+if [ "$MQTT_ENCRYPTED" = true ]; then
+  configure_store trustStore "$MQTT_TRUSTSTORE" "$MQTT_TRUSTSTORE_PASSWORD"
+  configure_store keyStore "$MQTT_KEYSTORE" "$MQTT_KEYSTORE_PASSWORD"
 fi
 
-exec java ${JAVA_OPTS} -enableassertions \
+# Temurin on musl otherwise re-execs itself with expanded @argfile values.
+if [ -f /etc/alpine-release ] && [ -n "${JAVA_HOME:-}" ]; then
+  export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:$JAVA_HOME/lib:$JAVA_HOME/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec java "-Xmx${OPENTCS_KERNEL_XMX:-512m}" "@$TLS_ARGS" -enableassertions \
   -Dopentcs.base=. -Dopentcs.home=. \
   -Dopentcs.configuration.provider=gestalt \
   -Dopentcs.configuration.reload.interval=10000 \

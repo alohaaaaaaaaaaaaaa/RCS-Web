@@ -5,16 +5,17 @@
 #   OPENTCS_DIST  kernel 发行版目录（installDist 产物，含 startKernel.sh/lib/config）
 #   KERNEL_HOME   运行目录（默认 $HOME/rcs-web/kernel；首次自动初始化）
 #   KERNEL_PORT   Web API 端口（默认 18080）
-#   SEED_MODEL    首次初始化用的地图 xml（默认 deploy/kernel/seed/Demo-01.xml）
+#   SEED_MODEL    首次初始化用的地图 xml（默认 deploy/kernel/seed/Empty.xml）
 #   BRIDGE_JAR    可选：桥接适配器 jar 路径（放到 lib/openTCS-extensions/）
 set -e
+umask 077
 
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-DIST=${OPENTCS_DIST:-/root/opentcs-src/opentcs-kernel/build/install/opentcs-kernel}
+DIST=${OPENTCS_DIST:-$REPO_ROOT/kernel}
 HOME_DIR=${KERNEL_HOME:-$HOME/rcs-web/kernel}
 PORT=${KERNEL_PORT:-18080}
-SEED=${SEED_MODEL:-$REPO_ROOT/deploy/kernel/seed/Demo-01.xml}
-JAR=${BRIDGE_JAR:-/root/bridge-java/build/libs/opentcs-commadapter-bridge-0.1.0.jar}
+SEED=${SEED_MODEL:-$REPO_ROOT/deploy/kernel/seed/Empty.xml}
+JAR=${BRIDGE_JAR:-}
 
 if [ ! -d "$DIST/lib" ]; then
   echo "ERROR: OPENTCS_DIST 无效: $DIST（需先构建 kernel 发行版）" >&2
@@ -36,8 +37,11 @@ fi
 # 首次初始化运行目录（之后复用，保留 data/model.xml）
 if [ ! -d "$HOME_DIR/lib" ]; then
   echo "[kernel] initializing $HOME_DIR from $DIST"
-  mkdir -p "$HOME_DIR"
-  cp -a "$DIST"/. "$HOME_DIR"/
+  mkdir -p "$HOME_DIR/config"
+  cp -a "$DIST/lib" "$HOME_DIR/"
+  if [ -f "$DIST/config/opentcs-kernel-defaults-baseline.properties" ]; then
+    cp "$DIST/config/opentcs-kernel-defaults-baseline.properties" "$HOME_DIR/config/"
+  fi
 fi
 mkdir -p "$HOME_DIR/data" "$HOME_DIR/lib/openTCS-extensions"
 
@@ -45,11 +49,19 @@ mkdir -p "$HOME_DIR/data" "$HOME_DIR/lib/openTCS-extensions"
 cp "$REPO_ROOT/deploy/kernel/config/opentcs-kernel.properties" "$HOME_DIR/config/"
 cp "$REPO_ROOT/deploy/kernel/config/logging.config" "$HOME_DIR/config/"
 # 端口/版本覆盖（幂等：先删旧行再追加）
-grep -v -E '^servicewebapi\.(bindPort|v8\.enable)=' "$HOME_DIR/config/opentcs-kernel.properties" \
+grep -v -E '^(servicewebapi\.(bindAddress|bindPort|accessKey|v8\.enable)|kernelapp\.autoEnable(Peripheral)?DriversOnStartup|defaultdispatcher\.(park|recharge)IdleVehicles)=' "$HOME_DIR/config/opentcs-kernel.properties" \
   > "$HOME_DIR/config/opentcs-kernel.properties.tmp"
 mv "$HOME_DIR/config/opentcs-kernel.properties.tmp" "$HOME_DIR/config/opentcs-kernel.properties"
 {
+  echo "servicewebapi.bindAddress=127.0.0.1"
   echo "servicewebapi.bindPort=$PORT"
+  if [ -n "${KERNEL_API_KEY:-}" ]; then
+    printf 'servicewebapi.accessKey=%s\n' "$KERNEL_API_KEY"
+  fi
+  echo "kernelapp.autoEnableDriversOnStartup=${OPENTCS_AUTO_ENABLE_DRIVERS:-false}"
+  echo "kernelapp.autoEnablePeripheralDriversOnStartup=${OPENTCS_AUTO_ENABLE_DRIVERS:-false}"
+  echo "defaultdispatcher.parkIdleVehicles=${OPENTCS_AUTO_PARK:-false}"
+  echo "defaultdispatcher.rechargeIdleVehicles=${OPENTCS_AUTO_RECHARGE:-false}"
   echo "servicewebapi.v8.enable=false"
 } >> "$HOME_DIR/config/opentcs-kernel.properties"
 
@@ -77,7 +89,8 @@ echo $! > "$HOME_DIR/kernel.pid"
 i=0
 while [ $i -lt 120 ]; do
   if command -v curl >/dev/null 2>&1; then
-    curl -s -m 2 "http://127.0.0.1:$PORT/v1/kernel/version" >/dev/null 2>&1 && break
+    curl -fsS -m 2 -H "X-Api-Access-Key: ${KERNEL_API_KEY:-}" \
+      "http://127.0.0.1:$PORT/v1/kernel/version" >/dev/null 2>&1 && break
   elif (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     exec 3>&- 3<&-
     break

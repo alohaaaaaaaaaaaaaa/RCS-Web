@@ -2,15 +2,23 @@
 # Generate a local CA and MinIO server certificate (TLS-only overlay).
 # Never commit the generated certs.
 set -eu
+umask 077
 
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-CERTS="$DIR/certs"
-mkdir -p "$CERTS"
-
-# ROTATE=1 re-issues the server cert while keeping the CA. Existing clients
-# continue to trust it because the CA does not change.
-if [ "${ROTATE:-0}" = "1" ]; then
-  rm -f "$CERTS/public.crt" "$CERTS/private.key" "$CERTS/server.csr" "$CERTS/server.ext"
+OUT="$DIR/certs"
+mkdir -p "$OUT"
+CERTS=$(mktemp -d "$OUT/.setup.XXXXXX")
+trap 'rm -rf "$CERTS"' EXIT
+trap 'exit 1' INT TERM
+if [ -f "$OUT/public.crt" ] && { [ ! -f "$OUT/ca.crt" ] || [ ! -f "$OUT/ca.key" ]; }; then
+  echo "Existing server certificate requires its original CA certificate and signing key" >&2
+  exit 1
+fi
+if [ -f "$OUT/ca.crt" ] || [ -f "$OUT/ca.key" ]; then
+  cp "$OUT/ca.crt" "$OUT/ca.key" "$CERTS/"
+fi
+if [ "${ROTATE:-0}" != "1" ] && [ -f "$OUT/public.crt" ]; then
+  cp "$OUT/public.crt" "$OUT/private.key" "$CERTS/"
 fi
 
 if [ ! -f "$CERTS/ca.crt" ]; then
@@ -32,6 +40,10 @@ EXT
     -CAcreateserial -out "$CERTS/public.crt" -days 3650 -sha256 -extfile "$CERTS/server.ext"
 fi
 
-chmod 644 "$CERTS/ca.crt" "$CERTS/public.crt" 2>/dev/null || true
-chmod 600 "$CERTS/private.key" "$CERTS/ca.key" 2>/dev/null || true
-echo "MinIO TLS material ready: $CERTS/{ca.crt,public.crt,private.key}"
+chmod 644 "$CERTS/ca.crt" "$CERTS/public.crt"
+chmod 600 "$CERTS/private.key" "$CERTS/ca.key"
+openssl verify -CAfile "$CERTS/ca.crt" "$CERTS/public.crt" >/dev/null
+for file in ca.crt ca.key public.crt private.key; do
+  mv "$CERTS/$file" "$OUT/$file"
+done
+echo "MinIO TLS material ready: $OUT/{ca.crt,public.crt,private.key}"

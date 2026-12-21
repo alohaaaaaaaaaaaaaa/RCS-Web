@@ -7,18 +7,19 @@ services:
   minio:
     command: server /data --console-address ":9001" --certs-dir /certs
     volumes:
-      - ./minio-tls/certs:/certs:ro
+      - ./minio-tls/certs/public.crt:/certs/public.crt:ro
+      - ./minio-tls/certs/private.key:/certs/private.key:ro
 
   minio-init:
     environment:
       MINIO_SECURE: "true"
       MINIO_CA_CERT: /certs/ca.crt
     volumes:
-      - ./minio-tls/certs:/certs:ro
+      - ./minio-tls/certs/ca.crt:/certs/ca.crt:ro
 
   backend:
     environment:
       MINIO_SECURE: "true"
       MINIO_CA_CERT: /minio-certs/ca.crt
     volumes:
-      - ./minio-tls/certs:/minio-certs:ro
+      - ./minio-tls/certs/ca.crt:/minio-certs/ca.crt:ro

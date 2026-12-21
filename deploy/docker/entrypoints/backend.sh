@@ -32,14 +32,20 @@ EOF
 if [ "${MODE:-site}" = "site" ]; then
   KERNEL_URL="${KERNEL_BASE_URL:-http://kernel:55200/v1}"
   echo "[backend] waiting for kernel at $KERNEL_URL ..."
-  python - <<EOF
+  export KERNEL_URL
+  python - <<'EOF'
+import os
 import sys
 import time
 import urllib.request
 
+headers = {}
+if key := os.environ.get("KERNEL_API_KEY"):
+    headers["X-Api-Access-Key"] = key
+probe = urllib.request.Request(os.environ["KERNEL_URL"] + "/kernel/version", headers=headers)
 for i in range(90):
     try:
-        with urllib.request.urlopen("$KERNEL_URL/kernel/version", timeout=3):
+        with urllib.request.urlopen(probe, timeout=3):
             sys.exit(0)
     except Exception:  # noqa: BLE001
         time.sleep(2)
@@ -55,4 +61,4 @@ cd /app
 alembic upgrade head
 
 # 4) 启动
-exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers --no-access-log

@@ -8,22 +8,26 @@ services:
     volumes:
       - ./mqtt-secure/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - ./mqtt-secure/passwd:/mosquitto/config/passwd:ro
-      - ./mqtt-secure/certs:/mosquitto/certs:ro
-    ports:
-      - "${MQTT_TLS_PORT:-8883}:8883"
+      - ./mqtt-secure/certs/ca.crt:/mosquitto/certs/ca.crt:ro
+      - ./mqtt-secure/certs/server.crt:/mosquitto/certs/server.crt:ro
+      - ./mqtt-secure/certs/server.key:/mosquitto/certs/server.key:ro
+    # Replace the plaintext mapping (requires Docker Compose >= 2.24.4).
+    ports: !override
+      - "${MQTT_TLS_PORT:-127.0.0.1:8883}:8883"
 
   kernel:
     environment:
       OPENTCS_KERNEL_MQTT_PORT: 8883
       OPENTCS_KERNEL_MQTT_USERNAME: ${VDA_MQTT_USERNAME:-rcs}
-      OPENTCS_KERNEL_MQTT_PASSWORD: ${VDA_MQTT_PASSWORD:-change-me}
+      OPENTCS_KERNEL_MQTT_PASSWORD: ${VDA_MQTT_PASSWORD:?Set VDA_MQTT_PASSWORD}
       OPENTCS_KERNEL_MQTT_ENCRYPTED: "true"
       OPENTCS_KERNEL_MQTT_TRUSTSTORE: /opt/opentcs-kernel/mqtt-secure/truststore.p12
-      OPENTCS_KERNEL_MQTT_TRUSTSTORE_PASSWORD: ${VDA_MQTT_TRUSTSTORE_PASSWORD:-changeit}
+      OPENTCS_KERNEL_MQTT_TRUSTSTORE_PASSWORD: ${VDA_MQTT_TRUSTSTORE_PASSWORD:?Set VDA_MQTT_TRUSTSTORE_PASSWORD}
       OPENTCS_KERNEL_MQTT_KEYSTORE: /opt/opentcs-kernel/mqtt-secure/client.p12
-      OPENTCS_KERNEL_MQTT_KEYSTORE_PASSWORD: ${VDA_MQTT_TRUSTSTORE_PASSWORD:-changeit}
+      OPENTCS_KERNEL_MQTT_KEYSTORE_PASSWORD: ${VDA_MQTT_TRUSTSTORE_PASSWORD:?Set VDA_MQTT_TRUSTSTORE_PASSWORD}
     volumes:
-      - ./mqtt-secure/certs:/opt/opentcs-kernel/mqtt-secure:ro
+      - ./mqtt-secure/certs/truststore.p12:/opt/opentcs-kernel/mqtt-secure/truststore.p12:ro
+      - ./mqtt-secure/certs/client.p12:/opt/opentcs-kernel/mqtt-secure/client.p12:ro
 
   backend:
     environment:
@@ -31,21 +35,25 @@ services:
       VDA_MQTT_SECURE: "true"
       # 车辆发现：后端只读旁听车辆上报
       VDA_MQTT_USERNAME: ${VDA_MQTT_USERNAME:-rcs}
-      VDA_MQTT_PASSWORD: ${VDA_MQTT_PASSWORD:-change-me}
+      VDA_MQTT_PASSWORD: ${VDA_MQTT_PASSWORD:?Set VDA_MQTT_PASSWORD}
       VDA_MQTT_CA_CERT: /certs/ca.crt
       VDA_MQTT_CLIENT_CERT: /certs/client.crt
       VDA_MQTT_CLIENT_KEY: /certs/client.key
     volumes:
-      - ./mqtt-secure/certs:/certs:ro
+      - ./mqtt-secure/certs/ca.crt:/certs/ca.crt:ro
+      - ./mqtt-secure/certs/client.crt:/certs/client.crt:ro
+      - ./mqtt-secure/certs/client.key:/certs/client.key:ro
 
   vda-sim:
     environment:
       MQTT_PORT: 8883
       MQTT_USERNAME: ${VDA_MQTT_USERNAME:-rcs}
-      MQTT_PASSWORD: ${VDA_MQTT_PASSWORD:-change-me}
+      MQTT_PASSWORD: ${VDA_MQTT_PASSWORD:?Set VDA_MQTT_PASSWORD}
       MQTT_TLS: "true"
       MQTT_CA_CERT: /certs/ca.crt
       MQTT_CLIENT_CERT: /certs/client.crt
       MQTT_CLIENT_KEY: /certs/client.key
     volumes:
-      - ./mqtt-secure/certs:/certs:ro
+      - ./mqtt-secure/certs/ca.crt:/certs/ca.crt:ro
+      - ./mqtt-secure/certs/client.crt:/certs/client.crt:ro
+      - ./mqtt-secure/certs/client.key:/certs/client.key:ro

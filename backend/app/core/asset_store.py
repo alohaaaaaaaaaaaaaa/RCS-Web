@@ -52,7 +52,9 @@ class AssetStore:
             self._bucket_ready = True
 
     async def ping(self) -> None:
-        await self._ensure_bucket()
+        # Readiness must actually reach the store, without creating a missing bucket.
+        if not await asyncio.to_thread(self._client.bucket_exists, self._bucket):
+            raise AssetStoreError("底图存储桶不存在")
 
     async def put(self, key: str, data: bytes, content_type: str) -> None:
         await self._ensure_bucket()

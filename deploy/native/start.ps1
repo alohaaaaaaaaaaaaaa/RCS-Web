@@ -22,7 +22,7 @@ if (-not (Test-Path $dist)) {
 }
 
 # 2) kernel (WSL) unless skipped
-if (-not $SkipKernel) {
+if ((-not $SkipKernel) -and ($env:MODE -ne "center")) {
   $wsl = Get-Command wsl -ErrorAction SilentlyContinue
   if ($null -eq $wsl) {
     Write-Warning "WSL not found. Start kernel manually or pass -SkipKernel."
@@ -38,11 +38,9 @@ if (-not $SkipKernel) {
 # 3) BFF (serves API + web dist)
 $env:KERNEL_BASE_URL = if ($env:KERNEL_BASE_URL) { $env:KERNEL_BASE_URL } else { "http://127.0.0.1:$KernelPort/v1" }
 $env:DATABASE_URL = if ($env:DATABASE_URL) { $env:DATABASE_URL } else { "sqlite+aiosqlite:///" + ((Join-Path $RepoRoot "backend\data\rcs-web.db") -replace '\\', '/') }
-if (-not $env:SECRET_KEY) {
-  $bytes = New-Object byte[] 32
-  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-  $env:SECRET_KEY = [BitConverter]::ToString($bytes).Replace("-", "").ToLower()
-}
+if (-not $env:BIND) { $env:BIND = "127.0.0.1" }
+if (-not $env:VDA_MQTT_HOST) { $env:VDA_MQTT_HOST = "127.0.0.1" }
+# Persistent credentials are loaded by the backend from environment or backend/.env.
 
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
   throw "uv not found. Install uv first: https://docs.astral.sh/uv/"
@@ -67,9 +65,10 @@ if ($env:DATABASE_URL -like "sqlite*") {
 }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "backend\data") | Out-Null
-Write-Host "[rcs-web] BFF on 0.0.0.0:$Port"
+Write-Host "[rcs-web] BFF on ${env:BIND}:$Port"
 Write-Host "[rcs-web] open http://127.0.0.1:$Port  (first run: create site + admin in the web UI)"
 
 Start-Process -FilePath "uv" -ArgumentList @(
-  "run", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "$Port"
+  "run", "uvicorn", "app.main:app", "--host", $env:BIND, "--port", "$Port",
+  "--no-proxy-headers", "--no-access-log"
 ) -WorkingDirectory $backend -NoNewWindow
