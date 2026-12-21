@@ -356,11 +356,15 @@ test('地图侧栏、发布前检查和发布确认共用路线诊断，可定�
   await page.goto('/editor/shop')
   const tab = page.getByRole('tab', { name: /检查/ })
   await tab.click()
+  const groups = page.locator('.side .issue-category')
+  await expect(groups).toHaveCount(2)
   const rows = page.locator('.side .issue-row')
-  await expect(rows).toHaveCount(2)
+  await groups.filter({ hasText: '孤立点' }).click()
+  await expect(rows.filter({ hasText: 'P1' })).toContainText('没有连接路径')
+  await groups.filter({ hasText: '路径锁定影响通行' }).click()
+  await expect(rows).toHaveCount(1)
   const lock = rows.filter({ hasText: 'Lane' })
   await expect(lock).toContainText('16 个库位')
-  await expect(rows.filter({ hasText: 'P1' })).toContainText('没有连接路径')
   await lock.click()
   await expect(page.locator('.path-ends .chip')).toHaveText(['P1', 'P2'])
   await tab.click()
@@ -392,6 +396,44 @@ test('地图侧栏、发布前检查和发布确认共用路线诊断，可定�
   await expect(confirm).toBeDisabled()
 })
 
+test('百条地图提醒默认按类折叠，优先显示错误，展开后仍可直接查看版本历史', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const points = Array.from({ length: 101 }, (_, i) => point(`Extra-${100 + i}`, 4000 + i * 100))
+  const payload = { ...model, points: [...model.points, ...points] }
+  const draft = { id: 'current', revision: 5, lock_version: 3, payload, editor_meta: {} }
+  const issues = [
+    ...points.map(({ name }) => ({ severity: 'warning', code: 'M4', detail: name, params: { point: name } })),
+    { severity: 'warning', code: 'M7', detail: 'locked', params: { path: 'Lane', n: 16, targets: 4 } },
+    { severity: 'warning', code: 'M8', detail: 'locks', params: { n: 2, targets: 2 } },
+    { severity: 'error', code: 'M1', detail: 'no exit', params: { location: 'Goods out 01', point: 'P1' } },
+  ]
+  await page.route('**/api/maps/shop/draft', (route) => route.fulfill({ json: draft }))
+  await page.route('**/api/maps/shop/draft/publish-check', (route) =>
+    route.fulfill({ json: { issues, errors: 1, warnings: 103 } }))
+  await page.goto('/editor/shop')
+  await page.getByRole('tab', { name: /检查/ }).click()
+  const groups = page.locator('.side .issue-category')
+  const rows = page.locator('.side .issue-row')
+  const isolated = groups.filter({ hasText: '孤立点' })
+  await expect(groups).toHaveCount(3)
+  await expect(groups.first()).toContainText('停靠点没有出口')
+  await expect(groups.filter({ hasText: '路径锁定影响通行' })).toContainText('2')
+  await expect(isolated).toContainText('101')
+  await expect(rows).toHaveCount(0)
+  await expect(isolated).toHaveAttribute('aria-expanded', 'false')
+  await isolated.press('Enter')
+  await expect(isolated).toHaveAttribute('aria-expanded', 'true')
+  await expect(rows).toHaveCount(101)
+  await expect(page.getByRole('button', { name: '运行发布前检查' })).toBeInViewport({ ratio: 1 })
+  await expect(page.getByText('版本历史', { exact: true })).toBeInViewport({ ratio: 1 })
+  await isolated.press('Space')
+  await expect(isolated).toHaveAttribute('aria-expanded', 'false')
+  await expect(rows).toHaveCount(0)
+  await isolated.click()
+  await rows.filter({ hasText: 'Extra-200' }).click()
+  await expect(page.locator('.side .obj-title h3')).toHaveText('Extra-200')
+})
+
 test('地图编辑后自动复检，迟到的旧结果不能覆盖新草稿的提醒', async ({ page }) => {
   const draft = { id: 'current', revision: 5, lock_version: 3, payload: model, editor_meta: {} }
   await page.route('**/api/maps/shop/draft', (route) => route.fulfill({ json: draft }))
@@ -421,6 +463,7 @@ test('地图编辑后自动复检，迟到的旧结果不能覆盖新草稿的�
   await page.keyboard.press('p')
   await page.locator('.editor canvas').click()
   await tab.click()
+  await page.locator('.side .issue-category', { hasText: '孤立点' }).click()
   const rows = page.locator('.side .issue-row')
   await expect(rows).toContainText('Point-0003')
   const lateResponse = page.waitForResponse((response) => response.request() === original)
@@ -444,6 +487,7 @@ test('现场离线仍可检查草稿，问题定位保护锁定的图层', async
   await page.route('**/api/kernel/v1/plantModel', (route) => route.fulfill({ status: 503 }))
   await page.goto('/editor/shop')
   await page.getByRole('tab', { name: /检查/ }).click()
+  await page.locator('.side .issue-category', { hasText: '孤立点' }).click()
   await page.locator('.side .issue-row').click()
   await expect(page.getByText(/显示并解锁/)).toBeVisible()
   await expect(page.locator('.side .obj-title')).toHaveCount(0)

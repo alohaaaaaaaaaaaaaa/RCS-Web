@@ -5,7 +5,6 @@ import {
   ArrowLeftRight,
   ArrowRight,
   ChevronDown,
-  ChevronRight,
   CircleCheck,
   CircleDot,
   CirclePlus,
@@ -33,7 +32,6 @@ import {
   ScanSearch,
   Spline,
   Trash2,
-  TriangleAlert,
   Undo2,
   Upload,
   X,
@@ -44,6 +42,7 @@ import { distanceToSegment } from '../shared/mapPaint'
 import { createViewport, syncCanvasSize } from '../shared/mapViewport'
 import { friendlyError } from '../shared/errors'
 import { HttpError } from '../shared/http'
+import MapIssueList from './MapIssueList.vue'
 import { paintEditor, type Basemap } from './editorRender'
 import { LOCATION_KIND_COLOR, locationKind, locationKindLabel, operationLabel } from '../shared/vehicleStatus'
 
@@ -1897,6 +1896,8 @@ const checkMode = ref<CheckMode | null>(null)
 const publishOpen = computed(() => checkMode.value === 'publish')
 let preview: { map: string; base: DraftRef } | null = null
 const report = shallowRef<MapCheck | null>(null)
+const expandedCategory = ref<string | null>(null)
+watch(mapId, () => { expandedCategory.value = null })
 const checkFailure = ref('')
 let checkTimer: number | undefined
 let checkRequest: AbortController | undefined
@@ -2615,7 +2616,7 @@ watch(
           <button role="tab" :class="{ active: sideTab === 'map' }" @click="sideTab = 'map'">{{ t('editor.tabMap') }}</button>
           <button role="tab" :class="{ active: sideTab === 'check' }" @click="sideTab = 'check'">
             {{ t('editor.tabCheck') }}
-            <span v-if="report?.issues.length" class="tab-alert">{{ report.issues.length }}</span>
+            <span v-if="report?.issues.length" class="tab-alert" :class="{ err: report.errors }">{{ report.issues.length }}</span>
           </button>
         </div>
 
@@ -2894,23 +2895,26 @@ watch(
 
         <div v-else class="pane">
           <section class="group">
-            <div class="group-head"><span>{{ t('editor.needsAttention') }}</span></div>
+            <div class="group-head">
+              <span>{{ t('editor.needsAttention') }}</span>
+              <span v-if="report?.issues.length" class="issue-counts" role="status">
+                <span v-if="report.errors" class="errors">{{ t('editor.issueErrors', { n: report.errors }) }}</span>
+                <span v-if="report.warnings">{{ t('editor.issueWarnings', { n: report.warnings }) }}</span>
+              </span>
+            </div>
             <div v-if="checkFailure" class="callout warn">{{ t('editor.checkFailed', { err: checkFailure }) }}</div>
             <div v-else-if="!report" class="hint">{{ t('editor.checking') }}</div>
             <div v-else-if="!report.issues.length" class="all-good">
               <CircleCheck :size="18" :stroke-width="1.75" />{{ t('editor.structureOk') }}
             </div>
-            <div v-for="group in issueGroups" :key="group.tone">
-              <div class="hint">{{ group.title }}</div>
-              <button
-                v-for="(issue, index) in group.items" :key="issue.code + index"
-                class="issue-row" :class="group.tone" :disabled="!issueTarget(issue)" @click="locateIssue(issue)"
-              >
-                <TriangleAlert :size="16" :stroke-width="1.75" />
-                <span class="grow">{{ issueText(issue) }}</span>
-                <ChevronRight v-if="issueTarget(issue)" :size="16" :stroke-width="1.75" />
-              </button>
-            </div>
+            <MapIssueList
+              v-else
+              v-model:expanded="expandedCategory"
+              :issues="report.issues"
+              :format="issueText"
+              :can-locate="(issue) => !!issueTarget(issue)"
+              @locate="locateIssue"
+            />
             <button class="ghost add-btn" :disabled="busy || !mapId" @click="showCheck('check')"><ScanSearch :size="15" :stroke-width="1.75" />{{ t('editor.runPrecheck') }}</button>
           </section>
           <section class="group">
@@ -3750,36 +3754,17 @@ kbd {
 .more {
   text-align: center;
 }
-.issue-row {
-  width: 100%;
-  height: auto;
-  justify-content: flex-start;
-  gap: 12px;
-  padding: 12px;
-  margin-bottom: 6px;
-  border-color: var(--border);
-  box-shadow: none;
-  text-align: left;
-  font-weight: 400;
-  line-height: 1.4;
+.tab-alert.err {
+  background: var(--err);
 }
-.issue-row > svg:first-child {
-  color: var(--muted);
-}
-.issue-row.warn > svg:first-child {
+.issue-counts {
+  display: flex;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
   color: var(--warn);
 }
-.issue-row.err > svg:first-child {
+.issue-counts .errors {
   color: var(--err);
-}
-.issue-row .grow {
-  white-space: normal;
-  overflow-wrap: anywhere;
-  font-size: 13px;
-}
-.issue-row:disabled {
-  opacity: 1;
-  cursor: default;
 }
 .check-issue {
   overflow-wrap: anywhere;
