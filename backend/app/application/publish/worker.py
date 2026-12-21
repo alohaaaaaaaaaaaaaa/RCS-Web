@@ -303,7 +303,10 @@ async def run_publish_worker(
         async with session_factory() as session:
             gateway = gateway_factory()
             try:
-                n = await recover_stale_jobs(session, gateway, worker_id)
+                from app.core.model_lock import plant_model_write_lock
+
+                async with plant_model_write_lock(session):
+                    n = await recover_stale_jobs(session, gateway, worker_id)
                 if n:
                     logger.warning("recovered %d stale publish job(s)", n)
             finally:

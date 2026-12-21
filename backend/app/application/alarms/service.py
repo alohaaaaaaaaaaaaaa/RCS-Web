@@ -39,7 +39,7 @@ class AlarmService:
             Alarm.code == code,
         )
         if dedup_key:
-            stmt = stmt.where(Alarm.detail["dedup_key"].as_string() == dedup_key)
+            stmt = stmt.where(Alarm.dedup_key == dedup_key)
         # 同一去重键优先取最新一条；已 acked 的告警不要因为下一轮扫描
         # 又新建一条 open（否则 ack 永远压不住告警）。
         stmt = stmt.order_by(Alarm.created_at.desc(), Alarm.id.desc())
@@ -58,6 +58,7 @@ class AlarmService:
                 code=code,
                 title=title,
                 detail={"dedup_key": dedup_key, **(detail or {})},
+                dedup_key=dedup_key,
                 status="open",
             )
             self._session.add(row)
@@ -78,7 +79,7 @@ class AlarmService:
             Alarm.status.in_(("open", "acked")),
         )
         if dedup_key:
-            stmt = stmt.where(Alarm.detail["dedup_key"].as_string() == dedup_key)
+            stmt = stmt.where(Alarm.dedup_key == dedup_key)
         result = await self._session.execute(
             stmt.values(status="resolved", resolved_at=datetime.now(UTC))
         )

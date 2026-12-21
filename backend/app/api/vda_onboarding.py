@@ -31,6 +31,7 @@ from app.application.fleet.service import FleetError, FleetService
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.deps import GatewayDep
+from app.core.model_lock import plant_model_write_lock
 from app.core.rbac import require_permission
 from app.core.security import CurrentUser
 from app.core.site_context import SiteResolutionError, resolve_site
@@ -348,14 +349,15 @@ async def onboard(
             },
         )
     try:
-        vehicle = await FleetService(gateway).onboard(
-            body.name,
-            manufacturer=body.manufacturer,
-            serial=body.serial_number,
-            version=version,
-            interface_name=body.interface_name,
-            map_id=map_id,
-        )
+        async with plant_model_write_lock(session):
+            vehicle = await FleetService(gateway).onboard(
+                body.name,
+                manufacturer=body.manufacturer,
+                serial=body.serial_number,
+                version=version,
+                interface_name=body.interface_name,
+                map_id=map_id,
+            )
         if body.utilize:
             with contextlib.suppress(Exception):
                 await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
@@ -431,7 +433,8 @@ async def remove_vehicle(
     """从内核注销一辆 VDA5050 车。车还在 Broker 上说话的话，会重新出现在待接入里。"""
     audit_row = await _audit(session, "vehicle.remove", name, user)
     try:
-        await FleetService(gateway).remove(name)
+        async with plant_model_write_lock(session):
+            await FleetService(gateway).remove(name)
     except FleetError as e:
         if audit_row is not None:
             audit_row.ok = False

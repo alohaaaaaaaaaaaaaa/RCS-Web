@@ -105,6 +105,13 @@ class PublishService:
         return job
 
     async def execute(self, job_id: uuid.UUID) -> PublishJob:
+        # 与车辆接入/移除（FleetService）共用一把模型写锁：整份读-改-写必须串行
+        from app.core.model_lock import plant_model_write_lock
+
+        async with plant_model_write_lock(self._session):
+            return await self._execute(job_id)
+
+    async def _execute(self, job_id: uuid.UUID) -> PublishJob:
         job = await self._get_job(job_id)
         if job.state not in ("QUEUED", "FAILED", "ROLLED_BACK"):
             raise PublishError(f"job {job_id} 状态 {job.state} 不可执行")

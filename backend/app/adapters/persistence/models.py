@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -263,7 +264,20 @@ class Alarm(Base):
     """告警（M3 告警中心）：kernel/BFF/agent/bridge 各来源统一汇聚。"""
 
     __tablename__ = "alarm"
-    __table_args__ = (Index("ix_alarm_status", "site_id", "status"),)
+    __table_args__ = (
+        Index("ix_alarm_status", "site_id", "status"),
+        Index("ix_alarm_dedup", "site_id", "source", "code", "dedup_key"),
+        Index(
+            "uq_alarm_open_dedup",
+            "site_id",
+            "source",
+            "code",
+            "dedup_key",
+            unique=True,
+            postgresql_where=text("status IN ('open', 'acked')"),
+            sqlite_where=text("status IN ('open', 'acked')"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
@@ -272,6 +286,8 @@ class Alarm(Base):
     code: Mapped[str] = mapped_column(String)
     title: Mapped[str] = mapped_column(String)
     detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    # 去重键独立成列：可索引、可做唯一约束（JSON 里的 key 既扫全表也拦不住并发重复）
+    dedup_key: Mapped[str] = mapped_column(String, default="", server_default="")
     status: Mapped[str] = mapped_column(String, default="open")  # open|acked|resolved
     acked_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
