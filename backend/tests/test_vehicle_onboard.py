@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.application.fleet.discovery import VdaDiscovery, set_discovery
+from app.application.fleet.service import FleetError, FleetService
+from tests.fakes import FakeKernel
 from tests.test_api_smoke import api, seed_user_and_site  # noqa: F401  (fixture 复用)
 
 VDA = "org.opentcs.commadapter.vehicle.vda5050.CommAdapterFactoryImpl"
@@ -74,7 +78,7 @@ async def test_onboard_adds_vehicle_and_keeps_others(api, db) -> None:  # noqa: 
         await seed_user_and_site(s)
     headers = await _login(client)
     kernel.model = _model()
-    kernel.vehicles = [{"name": "V1", "integrationLevel": "TO_BE_UTILIZED"}]
+    kernel.vehicles = [{"name": "V1", "paused": False, "integrationLevel": "TO_BE_UTILIZED"}]
     set_discovery(_discovery())
     try:
         r = await client.post(
@@ -129,14 +133,21 @@ async def test_onboard_restores_model_when_put_fails(api, db) -> None:  # noqa: 
         await seed_user_and_site(s)
     headers = await _login(client)
     kernel.model = _model()
+    kernel.vehicles[0].update(paused=False, integrationLevel="TO_BE_UTILIZED")
     kernel.fail_puts = 1
-    r = await client.post(
-        "/api/integration/vda5050/onboard",
-        headers=headers,
-        json={"name": "AGV-02", "manufacturer": "acme", "serial_number": "2"},
-    )
+    set_discovery(_discovery())
+    try:
+        r = await client.post(
+            "/api/integration/vda5050/onboard",
+            headers=headers,
+            json={"name": "AGV-02", "manufacturer": "acme", "serial_number": "2"},
+        )
+    finally:
+        set_discovery(None)
     assert r.status_code == 409, r.text
+    assert kernel.fail_puts == 0 and kernel.puts == [_model()]
     assert [v["name"] for v in kernel.model["vehicles"]] == ["V1"]
+    assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"
 
 
 async def test_onboard_does_not_wait_for_auto_park_orders(api, db) -> None:  # noqa: F811
@@ -146,6 +157,7 @@ async def test_onboard_does_not_wait_for_auto_park_orders(api, db) -> None:  # n
         await seed_user_and_site(s)
     headers = await _login(client)
     kernel.model = _model()
+    kernel.vehicles[0].update(paused=False, integrationLevel="TO_BE_UTILIZED")
     kernel.orders["Park-1"] = {"name": "Park-1", "state": "BEING_PROCESSED", "type": "Park"}
     set_discovery(_discovery())
     try:
@@ -159,7 +171,8 @@ async def test_onboard_does_not_wait_for_auto_park_orders(api, db) -> None:  # n
     assert r.status_code == 200, r.text
 
 
-async def test_remove_and_test_drive(api, db) -> None:  # noqa: F811
+@pytest.mark.parametrize("lost_response", [None, "create", "trigger"])
+async def test_remove_and_test_drive(api, db, lost_response) -> None:  # noqa: F811
     client, kernel = api
     _, Session = db
     async with Session() as s:
@@ -171,11 +184,27 @@ async def test_remove_and_test_drive(api, db) -> None:  # noqa: F811
     ]
     kernel.model = model
     kernel.vehicles = [
-        {"name": "V1", "currentPosition": "A", "integrationLevel": "TO_BE_UTILIZED"}
+        {"name": "V1", "currentPosition": "A", "paused": False,
+         "integrationLevel": "TO_BE_UTILIZED"}
     ]
+    if lost_response == "create":
+        create = kernel.create_transport_order
+
+        async def lose_create(name, payload):
+            await create(name, payload)
+            raise TimeoutError
+
+        kernel.create_transport_order = lose_create
+    elif lost_response == "trigger":
+        async def lose_trigger():
+            raise TimeoutError
+
+        kernel.trigger_dispatcher = lose_trigger
     r = await client.post("/api/integration/vda5050/vehicles/V1/test-drive", headers=headers)
     assert r.status_code == 200, r.text
     assert r.json()["to"] == "B"
+    assert r.json()["dispatch_pending"] == (lost_response == "trigger")
+    assert len(kernel.orders) == 1
     order = kernel.orders[r.json()["order"]]
     assert order["payload"]["intendedVehicle"] == "V1"
 
@@ -184,9 +213,38 @@ async def test_remove_and_test_drive(api, db) -> None:  # noqa: F811
     assert r.status_code == 409  # 有任务时拒绝
 
     kernel.vehicles[0]["transportOrder"] = None
+    order["state"] = "FINISHED"
     r = await client.delete("/api/integration/vda5050/vehicles/V1", headers=headers)
     assert r.status_code == 200, r.text
     assert kernel.model["vehicles"] == []
+
+
+@pytest.mark.parametrize("offline", [False, True])
+async def test_resync_readback_and_audit(api, db, offline):  # noqa: F811
+    client, kernel = api
+    _, factory = db
+    async with factory() as session:
+        await seed_user_and_site(session)
+    headers = await _login(client)
+    kernel.model = _model()
+    kernel.vehicles[0].update(paused=False, integrationLevel="TO_BE_UTILIZED")
+    reads = 0
+
+    async def read_position(name):
+        nonlocal reads
+        reads += 1
+        if offline:
+            raise TimeoutError("vehicle offline")
+        return {"name": name, "currentPosition": "A" if reads > 1 else None}
+
+    kernel.get_vehicle = read_position
+    r = await client.post("/api/vehicles/V1/resync", headers=headers)
+    assert r.status_code == (502 if offline else 200)
+    if not offline:
+        assert r.json()["position_adopted"] and r.json()["currentPosition"] == "A"
+    assert len(kernel.puts) == 1
+    audit = (await client.get("/api/audit?action=vehicle.resync", headers=headers)).json()
+    assert len(audit) == 1 and audit[0]["ok"] == (not offline)
 
 
 async def test_route_query_maps_locations_to_points(api, db) -> None:  # noqa: F811
@@ -229,3 +287,92 @@ async def test_onboard_rejects_unseen_vehicle(api, db) -> None:  # noqa: F811
     assert r.status_code == 409, r.text
     assert "未在 Broker 上出现" in r.json()["detail"]
     assert kernel.puts == []
+
+
+async def test_fleet_pause_must_be_confirmed_before_put(monkeypatch):
+    monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles = [{"name": "V1", "paused": False, "integrationLevel": "TO_BE_UTILIZED"}]
+
+    async def ignore_pause(name):
+        pass
+
+    kernel.pause_vehicle = ignore_pause
+    with pytest.raises(FleetError, match="暂停"):
+        await FleetService(kernel).resync("V1")
+    assert kernel.puts == []
+
+
+async def test_fleet_resync_restores_operator_paused_state():
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles = [{"name": "V1", "paused": True, "integrationLevel": "TO_BE_UTILIZED"}]
+    original_put = kernel.put_plant_model
+
+    async def reset_pauses(model):
+        await original_put(model)
+        kernel.vehicles[0]["paused"] = False
+
+    kernel.put_plant_model = reset_pauses
+    await FleetService(kernel).resync("V1")
+    assert kernel.vehicles[0]["paused"] is True
+    assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"
+
+
+async def test_fleet_rollback_failure_does_not_reenable_dispatch():
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles = [{"name": "V1", "paused": False, "integrationLevel": "TO_BE_UTILIZED"}]
+    kernel.fail_puts = 2
+    with pytest.raises(FleetError, match="回滚失败"):
+        await FleetService(kernel).resync("V1")
+    assert kernel.vehicles[0]["paused"] is True
+    assert kernel.integration_levels == []
+
+
+@pytest.mark.parametrize("field", ["paused", "integrationLevel"])
+async def test_fleet_missing_vehicle_state_aborts_before_pause(field):
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles[0].update(paused=True, integrationLevel="TO_BE_RESPECTED")
+    del kernel.vehicles[0][field]
+    with pytest.raises(FleetError, match="未知"):
+        await FleetService(kernel).resync("V1")
+    assert kernel.paused == [] and kernel.puts == [] and kernel.integration_levels == []
+
+
+async def test_fleet_waits_for_level_readback_after_request(monkeypatch):
+    monkeypatch.setattr("app.application.fleet.model_state.PAUSE_POLL_S", 0)
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles[0].update(paused=True, integrationLevel="TO_BE_UTILIZED")
+    reads = 0
+
+    async def delayed_read():
+        nonlocal reads
+        if kernel.integration_levels:
+            reads += 1
+            if reads == 1:
+                return [{**kernel.vehicles[0], "integrationLevel": "TO_BE_RESPECTED"}]
+        return list(kernel.vehicles)
+
+    kernel.list_vehicles = delayed_read
+    await FleetService(kernel).resync("V1")
+    assert reads == 2 and kernel.integration_levels == [("V1", "TO_BE_UTILIZED")]
+
+
+async def test_fleet_checks_operator_pause_again_after_level_change(monkeypatch):
+    monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles[0].update(paused=True, integrationLevel="TO_BE_UTILIZED")
+    original = kernel.set_integration_level
+
+    async def reset_pause(name, level):
+        await original(name, level)
+        kernel.vehicles[0]["paused"] = False
+
+    kernel.set_integration_level = reset_pause
+    with pytest.raises(FleetError, match="暂停状态核对失败.*V1"):
+        await FleetService(kernel).resync("V1")

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import RefreshToken, Role, User, UserRole
@@ -42,7 +42,7 @@ class SetStatusBody(BaseModel):
 async def list_users(
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("user:manage"))],
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     users = (await session.execute(select(User))).scalars().all()
     role_map: dict[uuid.UUID, list[str]] = {}
     for ur, role in (
@@ -68,7 +68,7 @@ async def list_users(
 async def list_roles(
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("role:manage"))],
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     roles = (await session.execute(select(Role))).scalars().all()
     return [
         {"id": str(r.id), "code": r.code, "name": r.name, "description": r.description}
@@ -81,7 +81,7 @@ async def create_user(
     body: CreateUserBody,
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("user:manage"))],
-) -> dict:
+) -> dict[str, Any]:
     existing = (
         await session.execute(select(User).where(User.username == body.username))
     ).scalars().first()
@@ -119,7 +119,7 @@ async def set_roles(
     body: SetRolesBody,
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("role:manage"))],
-) -> dict:
+) -> dict[str, Any]:
     user = await session.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -130,7 +130,7 @@ async def set_roles(
     ):
         await _ensure_not_last_admin(session, user_id)
     await session.execute(
-        UserRole.__table__.delete().where(UserRole.user_id == user_id)
+        delete(UserRole).where(UserRole.user_id == user_id)
     )
     await _bind_roles(session, user_id, body.roles)
 
@@ -156,7 +156,7 @@ async def reset_password(
     body: ResetPasswordBody,
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("user:manage"))],
-) -> dict:
+) -> dict[str, Any]:
     user = await session.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -186,7 +186,7 @@ async def set_status(
     body: SetStatusBody,
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("user:manage"))],
-) -> dict:
+) -> dict[str, Any]:
     if body.status not in ("active", "disabled"):
         raise HTTPException(status_code=422, detail="账号状态只能是 active 或 disabled")
     user = await session.get(User, user_id)

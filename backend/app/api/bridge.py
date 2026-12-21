@@ -67,7 +67,7 @@ def _check_token(token: str | None) -> None:
 @router.post("/vehicles/{name}/commands")
 async def receive_command(
     name: str, body: CommandBody, x_bridge_token: str | None = Header(default=None)
-) -> dict:
+) -> dict[str, Any]:
     _check_token(x_bridge_token)
     sim = _get_or_create(name)
     with _LOCK:
@@ -83,7 +83,7 @@ async def receive_command(
 @router.get("/vehicles/{name}/pull")
 async def pull_state(
     name: str, x_bridge_token: str | None = Header(default=None)
-) -> dict:
+) -> dict[str, Any]:
     _check_token(x_bridge_token)
     sim = _get_or_create(name)
     with _LOCK:
@@ -103,6 +103,6 @@ async def pull_state(
 
 
 @router.get("/vehicles")
-async def list_vehicles() -> dict:
+async def list_vehicles() -> dict[str, Any]:
     with _LOCK:
         return {name: len(s.received_commands) for name, s in _STORE.items()}

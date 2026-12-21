@@ -5,7 +5,7 @@ from __future__ import annotations
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
@@ -29,7 +29,7 @@ class HeartbeatBody(BaseModel):
     site_name: str | None = None
     seq: int = 0
     type: str = "heartbeat"
-    payload: dict = {}
+    payload: dict[str, Any] = {}
 
 
 async def _ensure_site(
@@ -68,7 +68,7 @@ async def agent_heartbeat(
     body: HeartbeatBody,
     session: SessionDep,
     x_agent_token: str | None = Header(default=None),
-) -> dict:
+) -> dict[str, Any]:
     settings = get_settings()
     if not x_agent_token or not secrets.compare_digest(
         x_agent_token.encode("utf-8"), settings.agent_token.encode("utf-8")
@@ -121,7 +121,7 @@ async def center_alarms(
     _perm: Annotated[User, Depends(require_permission("alarm:read"))],
     status: str | None = None,
     limit: int = 200,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """中心聚合：各现场上报的告警。"""
     from app.adapters.persistence.models import Alarm, Site
 
@@ -152,7 +152,7 @@ async def center_alarms(
 @router.get("/center/overview")
 async def center_overview(
     session: SessionDep, _user: CurrentUser
-) -> dict:
+) -> dict[str, Any]:
     settings = get_settings()
     now = datetime.now(UTC)
     window = timedelta(seconds=settings.site_online_window_s)

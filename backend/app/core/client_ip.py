@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 
+from starlette.middleware.base import RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -14,7 +15,7 @@ def get_client_ip() -> str | None:
     return _client_ip.get()
 
 
-async def client_ip_middleware(request: Request, call_next) -> Response:
+async def client_ip_middleware(request: Request, call_next: RequestResponseEndpoint) -> Response:
     xff = request.headers.get("x-forwarded-for")
     if xff:
         ip = xff.split(",")[0].strip() or None

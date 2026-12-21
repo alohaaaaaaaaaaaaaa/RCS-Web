@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import OrderTemplate, User
-from app.application.orders.service import OrderLedgerService
+from app.application.orders.service import DuplicateOrderName, OrderLedgerService
 from app.core.db import get_session
 from app.core.deps import GatewayDep
+from app.core.model_lock import order_submission_lock
 from app.core.rbac import require_permission
 from app.core.security import CurrentUser
 from app.core.site_context import SiteResolutionError, resolve_site_id
@@ -31,14 +32,14 @@ async def _site_id(session: AsyncSession) -> uuid.UUID:
 
 class TemplateBody(BaseModel):
     name: str
-    destinations: list[dict]
+    destinations: list[dict[str, Any]]
     intendedVehicle: str | None = None
 
 
 class BatchBody(BaseModel):
     template_id: str | None = None
-    orders: list[dict] = []  # [{intendedVehicle?, destinations[]}]
-    batch_key: str | None = None  # 幂等键：整批只执行一次
+    orders: list[dict[str, Any]] = []  # [{intendedVehicle?, destinations[]}]
+    batch_key: str | None = Field(default=None, min_length=1, max_length=126)
 
 
 @router.get("/order-templates")
@@ -46,7 +47,7 @@ async def list_templates(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:read"))],
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     site_id = await _site_id(session)
     rows = (
         await session.execute(
@@ -68,7 +69,7 @@ async def save_template(
     session: SessionDep,
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:create"))],
-) -> dict:
+) -> dict[str, Any]:
     site_id = await _site_id(session)
     existing = (
         await session.execute(
@@ -97,7 +98,7 @@ async def delete_template(
     template_id: uuid.UUID,
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("order:create"))],
-) -> dict:
+) -> dict[str, Any]:
     row = await session.get(OrderTemplate, template_id)
     if row is None:
         raise HTTPException(status_code=404, detail="模板不存在")
@@ -113,10 +114,15 @@ async def batch_create(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:create"))],
     gateway: GatewayDep,
-) -> dict:
+) -> dict[str, Any]:
     """批量下单：模板套用或显式订单列表；batch_key 保证整批幂等。"""
-    import time
+    async with order_submission_lock(session):
+        return await _batch_create_locked(body, session, user, gateway)
 
+
+async def _batch_create_locked(
+    body: BatchBody, session: AsyncSession, user: User, gateway: GatewayDep
+) -> dict[str, Any]:
     site_id = await _site_id(session)
     orders = body.orders
     if body.template_id:
@@ -125,41 +131,55 @@ async def batch_create(
         except ValueError as e:
             raise HTTPException(status_code=400, detail="template_id 不是合法的 UUID") from e
         tpl = await session.get(OrderTemplate, template_uuid)
-        if tpl is None:
+        if tpl is None or tpl.site_id != site_id:
             raise HTTPException(status_code=404, detail="模板不存在")
         orders = [dict(tpl.payload)]
     if not orders:
         raise HTTPException(status_code=422, detail="没有要下的订单")
 
-    batch_key = body.batch_key or f"batch-{int(time.time() * 1000)}"
+    batch_key = body.batch_key or f"batch-{uuid.uuid4().hex}"
+    if len(f"{batch_key}:{len(orders) - 1}") > 128:
+        raise HTTPException(status_code=422, detail="批次键加订单序号不能超过 128 个字符")
     svc = OrderLedgerService(session, gateway)
     results = []
+    needs_dispatch = False
     for idx, order in enumerate(orders):
         name = f"B-{batch_key}-{idx + 1}"
         destinations = order.get("destinations") or []
-        if not destinations:
-            results.append({"index": idx, "ok": False, "error": "destinations 缺失"})
+        if (
+            not isinstance(destinations, list)
+            or not destinations
+            or not all(isinstance(d, dict) for d in destinations)
+        ):
+            results.append({"index": idx, "ok": False, "error": "destinations 缺失或格式错误"})
             continue
-        payload: dict = {
+        payload: dict[str, Any] = {
             "incompleteName": False,
             "destinations": destinations,
         }
         if order.get("intendedVehicle"):
             payload["intendedVehicle"] = order["intendedVehicle"]
-        ledger, reused = await svc.record_order(
-            site_id, name, payload, created_by=user.id,
-            idempotency_key=f"{batch_key}:{idx}",
-        )
-        if reused:
-            results.append({"index": idx, "ok": True, "name": ledger.kernel_name,
-                            "reused": True})
-            continue
         try:
-            await gateway.create_transport_order(name, payload)
-            results.append({"index": idx, "ok": True, "name": name})
-        except Exception as e:
-            await svc.sync_state(ledger.id, "FAILED")
-            results.append({"index": idx, "ok": False, "name": name, "error": str(e)[:200]})
-    await gateway.trigger_dispatcher()
-    return {"batch_key": batch_key, "count": len(results),
-            "ok_count": sum(1 for r in results if r.get("ok")), "results": results}
+            ledger, reused, error = await svc.submit(
+                site_id, name, payload, user.id, idempotency_key=f"{batch_key}:{idx}"
+            )
+        except DuplicateOrderName as exc:
+            results.append({"index": idx, "ok": False, "name": name, "error": str(exc)})
+            continue
+        results.append({
+            "index": idx,
+            "ok": error is None,
+            "name": ledger.kernel_name,
+            "state": ledger.state,
+            "reused": reused,
+            **({"error": error} if error else {}),
+        })
+        if not error and not reused and ledger.state != "FINISHED":
+            needs_dispatch = True
+    return {
+        "batch_key": batch_key,
+        "count": len(results),
+        "ok_count": sum(1 for r in results if r.get("ok")),
+        "results": results,
+        "dispatch_pending": needs_dispatch and not await svc.trigger_dispatcher(),
+    }

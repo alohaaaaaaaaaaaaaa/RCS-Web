@@ -27,6 +27,7 @@ import type { OrderState, PlantModel, PlantModelLocation, VehicleState } from '.
 import { createRenderer, type MapLayers, type MapSelection } from './render'
 import { session } from '../shared/auth'
 import { bff } from '../shared/bff'
+import { orderFailure, orderNotice } from '../shared/orderSubmission'
 import { vehicleRouteProblem } from '../shared/reachability'
 import { dispatchableLocations, operationsFor } from '../shared/plantModel'
 import { friendlyError } from '../shared/errors'
@@ -508,10 +509,8 @@ watch(
   () => [dest.value, selectedVehicle.value, vehicles.find((x) => x.name === selectedVehicle.value)?.currentPosition] as const,
   async ([d, name, at]) => {
     const seq = ++previewSeq
-    if (!d || !name || !at || !plantModel.value) {
-      dispatchPreview.value = null
-      return
-    }
+    dispatchPreview.value = null
+    if (!d || !name || !at || !plantModel.value) return
     try {
       const r = (await bff.routes(name, [d], at)).routes[0]
       if (seq !== previewSeq) return
@@ -605,7 +604,7 @@ function select(
   } else if (!sel) {
     clearDispatchTarget()
   } else if (sel?.kind === 'location') {
-    if (locations.value.some((l) => l.name === sel.name)) dest.value = sel.name
+    dest.value = locations.value.some((l) => l.name === sel.name) ? sel.name : ''
   } else {
     clearDispatchTarget()
   }
@@ -742,17 +741,19 @@ const yieldChosenOutside = computed(
 
 async function confirmYield() {
   const y = yielding.value
-  if (!y?.chosen || yieldBusy.value) return
+  if (!y?.chosen || yieldBusy.value || connState.value !== 'live') return
   yieldBusy.value = true
   try {
-    await bff.createPointOrder(y.chosen, y.blocker)
-    message.success(t('monitor.yieldMoving', { name: y.blocker, point: y.chosen }))
+    const result = await bff.createPointOrder(y.chosen, y.blocker)
+    const notice = orderNotice(result)
+    if (notice) message.warning(notice)
+    else message.success(t('monitor.yieldMoving', { name: y.blocker, point: y.chosen }))
     cancelYield()
     // 让行动作已经交给车执行；被挡车/让路车的选中态不再代表任何未完成操作。
     clearVehicleSelection([y.blocker, y.victim])
     await refreshOrders()
   } catch (e) {
-    message.error(t('monitor.yieldFail', { err: friendlyError(e) }))
+    message.error(orderFailure(e))
   } finally {
     yieldBusy.value = false
   }
@@ -884,12 +885,16 @@ function previewDest(name: string | null) {
   renderer?.setPreviewDest(name ?? (dest.value || null))
 }
 
+let orderRefreshSeq = 0
+let vehicleRefreshSeq = 0
 async function refreshOrders() {
+  const seq = ++orderRefreshSeq
   try {
     const [os, ledger] = await Promise.all([
       api.orders(),
       bff.orders().catch(() => null),
     ])
+    if (seq !== orderRefreshSeq || connState.value !== 'live') return
     Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
     Object.assign(ledgerStates, ledger?.ledger_states ?? {})
     const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
@@ -929,7 +934,7 @@ function normalizeOrder(raw: SseOrderState): OrderState {
   return { ...raw, state } as OrderState
 }
 
-function handleEvent(e: MessageEvent) {
+function readEvent(e: MessageEvent) {
   let data: { currentObjectState?: SseVehicleState | SseOrderState }
   try {
     data = JSON.parse(e.data)
@@ -938,6 +943,10 @@ function handleEvent(e: MessageEvent) {
   }
   const cur = data.currentObjectState
   if (!cur || typeof cur.name !== 'string') return
+  return cur
+}
+
+function applyEvent(cur: SseVehicleState | SseOrderState) {
   if ('procState' in cur) {
     const vehicle = normalizeVehicle(cur)
     renderer?.upsertVehicle(vehicle)
@@ -953,14 +962,22 @@ function handleEvent(e: MessageEvent) {
   }
 }
 
-let resyncTimers: number[] = []
+const resyncTimers = new Set<number>()
 function scheduleVehicleResync() {
   for (const delay of [3000, 10000, 30000]) {
-    resyncTimers.push(window.setTimeout(() => void reloadVehicles().catch(() => undefined), delay))
+    const timer = window.setTimeout(() => {
+      resyncTimers.delete(timer)
+      void reloadVehicles().catch(() => undefined)
+    }, delay)
+    resyncTimers.add(timer)
   }
 }
 
 function closeRealtime() {
+  ++orderRefreshSeq
+  ++vehicleRefreshSeq
+  for (const timer of resyncTimers) window.clearTimeout(timer)
+  resyncTimers.clear()
   if (sseRetryTimer !== null) {
     window.clearTimeout(sseRetryTimer)
     sseRetryTimer = null
@@ -1005,32 +1022,49 @@ async function connectSse() {
     return
   }
   es = source
-  source.onmessage = handleEvent
-  source.addEventListener('vehicles', (e) => handleEvent(e as MessageEvent))
-  source.addEventListener('/events/vehicles', (e) => handleEvent(e as MessageEvent))
-  source.addEventListener('transportOrders', (e) => handleEvent(e as MessageEvent))
-  source.addEventListener('/events/transportOrders', (e) => handleEvent(e as MessageEvent))
-  source.onopen = () => {
-    if (es === source) {
-      sseRetryDelay = 1500 // 连上了就重置退避
-      connState.value = 'live'
-      connDetail.value = ''
-    }
+  // 先订阅，再取完整快照。加载期间暂存增量，防止 REST 响应覆盖更新的车位。
+  // currentObjectState 是完整对象，按类型与名称仅保留最新帧，避免慢快照累积重复事件。
+  const pending = new Map<string, SseVehicleState | SseOrderState>()
+  function receive(event: Event) {
+    if (es !== source) return
+    const state = readEvent(event as MessageEvent)
+    if (!state) return
+    if (connState.value === 'live') applyEvent(state)
+    else pending.set(('procState' in state ? 'vehicle:' : 'order:') + state.name, state)
   }
-  source.onerror = () => {
-    if (es !== source) {
-      source.close()
-      return
-    }
-    connState.value = 'offline'
-    connDetail.value = ''
-    source.close()
-    es = null
+  function disconnect(error?: unknown) {
+    if (es !== source) return
+    pending.clear()
+    closeRealtime()
+    clearSelection()
+    connState.value = error ? 'error' : 'offline'
+    connDetail.value = error ? t('monitor.loadFailed', { err: friendlyError(error) }) : ''
     scheduleSseReconnect()
+  }
+  source.onmessage = receive
+  for (const name of ['vehicles', '/events/vehicles', 'transportOrders', '/events/transportOrders']) {
+    source.addEventListener(name, receive)
+  }
+  source.addEventListener('proxy-error', () => disconnect())
+  source.onerror = () => disconnect()
+  source.onopen = async () => {
+    if (es !== source) return
+    connState.value = 'loading'
+    connDetail.value = ''
+    try {
+      await loadSnapshot(source)
+      if (es !== source) return
+      connState.value = 'live'
+      for (const state of pending.values()) applyEvent(state)
+      pending.clear()
+      sseRetryDelay = 1500
+    } catch (error) {
+      disconnect(error)
+    }
   }
 }
 
-async function loadSnapshot() {
+async function loadSnapshot(source: EventSource) {
   const [ver, model, vs, os, ledger] = await Promise.all([
     api.version().catch(() => null),
     api.plantModel(),
@@ -1038,9 +1072,10 @@ async function loadSnapshot() {
     api.orders(),
     bff.orders().catch(() => null),
   ])
+  if (es !== source) return
+  clearSelection() // 离线时操作的仍是旧地图，必须在新快照上重新选目标
   if (ver) kernelVer.value = ver.baselineVersion
   plantModel.value = model
-  // 订单固定用 NOP；过滤掉 Fire door 这类不支持 NOP 的库位
   locations.value = dispatchableLocations(model.locations, model.locationTypes)
   renderer?.setModel(model)
   renderer?.setVehicles(vs)
@@ -1050,12 +1085,12 @@ async function loadSnapshot() {
   const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
   orders.splice(0, orders.length, ...normalized)
   renderer?.setOrders(normalized)
-  connState.value = 'live'
-  connDetail.value = ''
 }
 
 async function reloadVehicles() {
+  const seq = ++vehicleRefreshSeq
   const vs = await api.vehicles()
+  if (seq !== vehicleRefreshSeq || connState.value !== 'live') return
   vehicles.splice(0, vehicles.length, ...vs)
   renderer?.setVehicles(vs)
 }
@@ -1109,7 +1144,11 @@ async function setVehicleLevel(name: string, online: boolean) {
 }
 
 async function placeOrder() {
-  if (!dest.value || busy.value) return
+  if (busy.value || connState.value !== 'live') return
+  const destination = dest.value
+  const location = locations.value.find((l) => l.name === destination)
+  const op = operation.value
+  if (!location || !operationsFor(location.typeName, plantModel.value?.locationTypes).includes(op)) return
   // 手动指定车辆 → 原样提交；未指定 → 交给服务端自动选车（空闲优先/避让占路/剩余路程）
   const explicit = selectedVehicle.value
   const autoVehicle = explicit || dispatchVehicles.value.find((v) => canDispatch(v) && v.currentPosition)?.name
@@ -1118,32 +1157,34 @@ async function placeOrder() {
     return
   }
   const target = vehicles.find((v) => v.name === autoVehicle)
+  if (explicit && !target) return
   if (explicit && target && !canDispatch(target)) {
     message.warning(t('monitor.cannotDispatchStatus', { name: target.name, status: statusLabel(vehicleStatus(target)) }))
     return
   }
   busy.value = true
   try {
-    const op = operationsFor(locations.value.find((l) => l.name === dest.value)?.typeName ?? '', plantModel.value?.locationTypes).includes(operation.value)
-      ? operation.value
-      : 'NOP'
-    const created = await bff.createOrder(dest.value, explicit, op)
-    const chosen = created?.intendedVehicle
-    message.success(
+    const created = await bff.createOrder(destination, explicit, op)
+    const notice = orderNotice(created)
+    const chosen = created.intendedVehicle
+    if (notice) message.warning(notice)
+    else message.success(
       op === 'NOP'
-        ? (chosen ? t('monitor.dispatchedToVehicle', { name: dest.value, vehicle: chosen }) : t('monitor.dispatchedTo', { name: dest.value }))
-        : (chosen ? t('monitor.dispatchedWithOpVehicle', { name: dest.value, op: operationLabel(op), vehicle: chosen }) : t('monitor.dispatchedWithOp', { name: dest.value, op: operationLabel(op) })),
+        ? (chosen ? t('monitor.dispatchedToVehicle', { name: destination, vehicle: chosen }) : t('monitor.dispatchedTo', { name: destination }))
+        : (chosen ? t('monitor.dispatchedWithOpVehicle', { name: destination, op: operationLabel(op), vehicle: chosen }) : t('monitor.dispatchedWithOp', { name: destination, op: operationLabel(op) })),
     )
-    selection.value = null
-    renderer?.setSelection(null)
-    clearDispatchTarget()
+    if (dest.value === destination && selectedVehicle.value === explicit && operation.value === op) {
+      selection.value = null
+      renderer?.setSelection(null)
+      clearDispatchTarget()
+    }
     await refreshOrders()
     sideTab.value = 'orders'
     orderFilter.value = 'active'
     highlightOrder.value = created?.name ?? null
     window.setTimeout(() => (highlightOrder.value = null), 2400)
   } catch (e) {
-    message.error(t('monitor.dispatchFail', { err: friendlyError(e) }))
+    message.error(orderFailure(e))
   } finally {
     busy.value = false
   }
@@ -1246,10 +1287,8 @@ function clearActiveOrders() {
 
 async function startRealtime() {
   leavingPage = false
-  await loadSnapshot().catch((e) => {
-    connState.value = 'error'
-    connDetail.value = t('monitor.loadFailed', { err: friendlyError(e) })
-  })
+  connState.value = 'loading'
+  clearSelection()
   await connectSse()
 }
 
@@ -1307,8 +1346,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   leavingPage = true
   if (clockTimer !== null) window.clearInterval(clockTimer)
-  resyncTimers.forEach((t) => window.clearTimeout(t))
-  resyncTimers = []
   window.removeEventListener('pagehide', handlePageHide)
   window.removeEventListener('beforeunload', handlePageHide)
   window.removeEventListener('pageshow', handlePageShow)
@@ -1329,7 +1366,7 @@ onBeforeUnmount(() => {
             {{ connState === 'live' ? t('monitor.live') : connState === 'offline' ? t('monitor.disconnected') : connState === 'error' ? (connDetail || t('monitor.loading')) : t('monitor.loading') }}
           </span>
         </template>
-        {{ connState === 'live' ? t('monitor.connectedKernel', { ver: kernelVer }) : connState === 'error' ? (connDetail || t('monitor.reconnecting')) : t('monitor.reconnecting') }}
+        {{ connState === 'live' ? t('monitor.connectedKernel', { ver: kernelVer }) : connState === 'loading' ? t('monitor.loading') : (connDetail || t('monitor.reconnecting')) }}
       </NTooltip>
       <div class="actions">
         <DispatchBar
@@ -1340,7 +1377,7 @@ onBeforeUnmount(() => {
           :locations="locations"
           :location-types="plantModel?.locationTypes"
           :vehicles="dispatchVehicles"
-          :busy="busy"
+          :busy="busy || connState !== 'live'"
           :distance="dispatchDistance"
           @place="placeOrder"
           @preview="previewDest"
@@ -1398,7 +1435,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="yb-actions">
             <button class="ghost" @click="cancelYield">{{ t('monitor.yieldCancel') }}</button>
-            <button class="primary" :disabled="!yielding.chosen || yieldBusy" @click="confirmYield">{{ t('monitor.yieldConfirm') }}</button>
+            <button class="primary" :disabled="!yielding.chosen || yieldBusy || connState !== 'live'" @click="confirmYield">{{ t('monitor.yieldConfirm') }}</button>
           </div>
           </div>
         </div>
@@ -1800,13 +1837,16 @@ onBeforeUnmount(() => {
   height: 100%;
 }
 .topbar {
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
 }
 .conn {
   display: inline-flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 7px;
-  height: 24px;
+  min-height: 24px;
   padding: 0 9px;
   border-radius: var(--radius-xs);
   background: var(--ok-soft);
@@ -1821,6 +1861,7 @@ onBeforeUnmount(() => {
 }
 .actions {
   margin-left: auto;
+  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2862,6 +2903,12 @@ button.small {
   }
   .side {
     width: 320px;
+  }
+}
+@media (max-width: 1150px) {
+  .topbar {
+    padding-inline: 14px;
+    gap: 8px;
   }
 }
 </style>

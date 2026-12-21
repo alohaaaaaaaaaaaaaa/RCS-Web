@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { bff, getToken } from './api'
+import { bff, getToken, type DraftRef } from './api'
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -42,6 +42,7 @@ import { useI18n } from '../i18n'
 import { NInputNumber, NPopover, NSelect, NSlider, NSwitch, NTooltip, useDialog, useMessage } from 'naive-ui'
 import { createViewport, syncCanvasSize } from '../shared/mapViewport'
 import { friendlyError } from '../shared/errors'
+import { HttpError } from '../shared/http'
 import { paintEditor, type Basemap } from './editorRender'
 import { LOCATION_KIND_COLOR, locationKind, locationKindLabel, operationLabel } from '../shared/vehicleStatus'
 
@@ -119,7 +120,18 @@ let saveInFlight: Promise<boolean> | null = null
 
 const mapId = ref('')
 const revision = ref(0)
-const lockVersion = ref(0)
+// 保存与提交始终携带同一个基准，避免提交后下一份草稿的锁版本从 0 开始引发误覆盖。
+let draftBase: DraftRef | null = null
+function setDraftBase(draft: { id: string; revision: number; lock_version: number }) {
+  revision.value = draft.revision
+  draftBase = { draft_id: draft.id, expected_lock_version: draft.lock_version }
+}
+
+function showConflict() {
+  saveConflict.value = true
+  saveError.value = t('editor.draftStale')
+  message.error(t('editor.saveConflictMsg'))
+}
 const selected = ref<string | null>(null)
 const selectedPath = ref<string | null>(null)
 const selectedLoc = ref<string | null>(null)
@@ -1475,7 +1487,7 @@ async function openMapFromList(m: { id: string; is_template?: boolean }) {
     newMapOpen.value = true
     return
   }
-  if (m.id === mapId.value && model.value) {
+  if (m.id === mapId.value && model.value && !saveConflict.value) {
     mapManagerOpen.value = false
     return
   }
@@ -1523,6 +1535,7 @@ async function createNewMap() {
     return
   }
   newMapError.value = ''
+  if (saveInFlight) await saveInFlight
   clearAutoSave()
   busy.value = true
   msg.value = ''
@@ -1531,6 +1544,7 @@ async function createNewMap() {
     if (!sites.length) throw new Error(t('editor.noSitesHint'))
     siteId.value = sites[0].id
     const m = await bff.createMap(sites[0].id, `MAP-${Date.now()}`, name)
+    draftBase = null
     mapId.value = m.id
     mapSel.value = m.id
     basemap.value = null
@@ -1573,10 +1587,8 @@ async function createNewMap() {
     }
     syncLayers()
     resetHistory()
-    await bff.saveDraft(mapId.value, model.value, meta)
-    const draft = await bff.getDraft(mapId.value)
-    revision.value = draft.revision
-    lockVersion.value = draft.lock_version
+    const draft = await bff.saveDraft(mapId.value, model.value, meta)
+    setDraftBase(draft)
     if (basemap.value) void restoreBasemapImage(basemap.value)
     draw()
     markClean(Date.now())
@@ -1615,7 +1627,7 @@ async function doRemoveMap(m: { id: string; name: string; code: string }) {
       versions.value = []
       layers.value = []
       revision.value = 0
-      lockVersion.value = 0
+      draftBase = null
       selected.value = null
       selectedPath.value = null
       selectedLoc.value = null
@@ -1660,8 +1672,7 @@ async function openMap() {
     const d = await bff.getDraft(mapSel.value)
     resetHistory()
     mapId.value = mapSel.value
-    revision.value = d.revision
-    lockVersion.value = d.lock_version
+    setDraftBase(d)
     const payload = d.payload as MModel | Record<string, never>
     if (!payload || !('points' in payload)) {
       // 不要保留上一张地图的 model，否则下一次编辑/自动保存会把它写进新地图。
@@ -1703,8 +1714,28 @@ async function openMap() {
   }
 }
 
+function localDraft() {
+  return {
+    payload: model.value,
+    editor_meta: {
+      layers: { current: currentLayer.value, items: layers.value },
+      ...(basemap.value ? { basemap: basemap.value } : {}),
+    },
+  }
+}
+
+function downloadDraft() {
+  const data = JSON.stringify(localDraft(), null, 2)
+  const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `map-${mapId.value}-rev${revision.value}-local.json`
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 function editorSnapshot(): string {
-  return JSON.stringify({ model: model.value, basemap: basemap.value, layers: layers.value, currentLayer: currentLayer.value })
+  return JSON.stringify(localDraft())
 }
 
 function clearAutoSave() {
@@ -1724,7 +1755,7 @@ function markClean(lastSaved: number | null = null) {
 }
 
 function scheduleAutoSave() {
-  if (!mapId.value || !model.value) return
+  if (!mapId.value || !model.value || !draftBase) return
   clearAutoSave()
   autoSaveTimer = window.setTimeout(() => {
     autoSaveTimer = null
@@ -1738,13 +1769,14 @@ async function persistDraft(auto: boolean): Promise<boolean> {
     if (!auto) message.warning(t('editor.templateReadonlyHint'))
     return false
   }
-  if (saveConflict.value) return false
+  if (saveConflict.value || !draftBase) return false
   if (saveInFlight) {
     await saveInFlight
     if (!auto && dirty.value) return persistDraft(false)
     return !dirty.value
   }
   clearAutoSave()
+  const base = draftBase
   const snapshotBefore = editorSnapshot()
   saving.value = true
   saveError.value = ''
@@ -1752,35 +1784,22 @@ async function persistDraft(auto: boolean): Promise<boolean> {
 
   const promise = (async () => {
     try {
-      const meta: Record<string, unknown> = {
-        layers: { current: currentLayer.value, items: layers.value },
-      }
-      if (basemap.value) meta.basemap = basemap.value
-      const d = await bff.saveDraft(mapId.value, model.value!, meta, lockVersion.value)
-      revision.value = d.revision
-      lockVersion.value = d.lock_version
+      const { payload, editor_meta } = localDraft()
+      const d = await bff.saveDraft(mapId.value, payload, editor_meta, base)
+      if (draftBase !== base) return false
+      setDraftBase(d)
       lastSavedAt.value = Date.now()
-      if (auto) {
-        if (editorSnapshot() === snapshotBefore) {
-          savedSnapshot = snapshotBefore
-          dirty.value = false
-        } else {
-          dirty.value = true
-          scheduleAutoSave()
-        }
-        msg.value = ''
-      } else {
-        savedSnapshot = snapshotBefore
-        dirty.value = false
-        msg.value = ''
+      savedSnapshot = snapshotBefore
+      dirty.value = editorSnapshot() !== snapshotBefore
+      if (dirty.value) {
+        scheduleAutoSave()
+        if (!auto) message.warning(t('editor.previewChanged'))
       }
-      return true
+      msg.value = ''
+      return !dirty.value
     } catch (e) {
-      const detail = String(e)
-      if (detail.includes('409')) {
-        saveConflict.value = true
-        saveError.value = t('editor.draftStale')
-        message.error(t('editor.saveConflictMsg'))
+      if (e instanceof HttpError && e.status === 409) {
+        showConflict()
       } else {
         saveError.value = friendlyError(e)
       }
@@ -1803,34 +1822,42 @@ async function saveDraft(): Promise<boolean> {
   return persistDraft(false)
 }
 
-async function adoptDraftAfterVersion() {
-  if (!mapId.value || !model.value) return
+async function createVersion(map: string, base: DraftRef) {
+  // 提交时由服务端原子核对预览所用的草稿 ID 和锁版本。
+  const version = await bff.submit(map, base)
+  if (map !== mapId.value || base !== draftBase) return version
+  draftBase = null
+  clearAutoSave()
   try {
-    const d = await bff.getDraft(mapId.value)
-    revision.value = d.revision
-    lockVersion.value = d.lock_version
-    savedSnapshot = editorSnapshot()
-    dirty.value = false
-    saveConflict.value = false
-    saveError.value = ''
-    lastSavedAt.value = Date.now()
-    clearAutoSave()
-  } catch (e) {
-    saveError.value = friendlyError(e)
+    const next = await bff.getDraft(map)
+    if (map !== mapId.value) return version
+    if (next.revision !== version.revision + 1 || next.lock_version !== 0) {
+      // 另一位编辑者已经写入下一版，不能让旧模型沿用他人的最新锁版本。
+      showConflict()
+    } else {
+      setDraftBase(next)
+      dirty.value = editorSnapshot() !== savedSnapshot
+      if (dirty.value) scheduleAutoSave()
+    }
+  } catch (error) {
+    saveError.value = friendlyError(error)
+    saveConflict.value = true
+    message.error(t('editor.nextDraftFailed'))
   }
+  return version
 }
 
 async function submitVersion() {
   if (!mapId.value) return
-  if (!(await saveDraft())) return
+  if (!(await saveDraft()) || !draftBase) return
   busy.value = true
   try {
-    const v = await bff.submit(mapId.value)
-    await adoptDraftAfterVersion()
+    const v = await createVersion(mapId.value, draftBase)
     done(t('editor.versionCreated', { rev: v.revision }))
     await loadVersions()
   } catch (e) {
-    fail(t('editor.versionFailed'), e)
+    if (e instanceof HttpError && e.status === 409) showConflict()
+    else fail(t('editor.versionFailed'), e)
   } finally {
     busy.value = false
   }
@@ -1861,26 +1888,11 @@ function issueText(issue: CheckIssue): string {
 const routeErrors = ref(0)
 const routeWarnings = ref(0)
 const publishOpen = ref(false)
+let preview: { map: string; base: DraftRef } | null = null
 const diffOpen = ref(false)
 
-async function refreshDiff(): Promise<{
-  removed: number
-  total: number
-  errors: number
-  warnings: number
-}> {
-  if (!mapId.value || !model.value) {
-    diffLines.value = []
-    diffCount.value = 0
-    diffRemoved.value = 0
-    precheckIssues.value = []
-    precheckErrors.value = 0
-    precheckWarnings.value = 0
-    routeIssues.value = []
-    routeErrors.value = 0
-    routeWarnings.value = 0
-    return { removed: 0, total: 0, errors: 0, warnings: 0 }
-  }
+async function refreshDiff(): Promise<boolean> {
+  if (!mapId.value || !model.value) return false
   try {
     const [km, pc, rc] = await Promise.all([
       bff.kernelModel() as Promise<MModel>,
@@ -1932,17 +1944,17 @@ async function refreshDiff(): Promise<{
     diffLines.value = lines
     diffCount.value = total
     diffRemoved.value = removed
-    return { removed, total, errors: pc.errors, warnings: pc.warnings }
+    return true
   } catch (e) {
-    diffLines.value = [t('editor.diffFailed', { err: String(e) })]
-    return { removed: 0, total: 0, errors: 0, warnings: 0 }
+    message.error(t('editor.diffFailed', { err: friendlyError(e) }))
+    return false
   }
 }
 
 async function compareKernel() {
   if (!mapId.value || !model.value) return
-  await refreshDiff()
-  diffOpen.value = true
+  if (!(await saveDraft())) return
+  diffOpen.value = await refreshDiff()
 }
 
 function publishModelError(): string | null {
@@ -1959,24 +1971,49 @@ function publishModelError(): string | null {
 
 async function publishNow() {
   if (!mapId.value || !model.value) return
-  if (!(await saveDraft())) return
+  if (!(await saveDraft()) || !draftBase) return
   const localError = publishModelError()
   if (localError) {
     message.warning(localError)
     return
   }
-  const diff = await refreshDiff()
-  if (diff.errors) {
-    msg.value = ''
+  const candidate = { map: mapId.value, base: draftBase }
+  busy.value = true
+  try {
+    if (!(await refreshDiff())) return
+    if (candidate.map !== mapId.value || candidate.base !== draftBase || dirty.value || saving.value) {
+      message.warning(t('editor.previewChanged'))
+      return
+    }
+    preview = candidate
+    publishOpen.value = true
+  } finally {
+    busy.value = false
   }
-  publishOpen.value = true
 }
 
 async function waitForPublish(jobId: string, revisionNo: number) {
   publishJob.value = jobId
-  for (let i = 0; i < 60; i++) {
+  // 等待窗口覆盖后端 120 秒静默期。查询中断时只重查原任务，不重复发布。
+  const deadline = Date.now() + 150_000
+  let missed = 0
+  while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1000))
-    const st = await bff.publishState(jobId)
+    if (publishJob.value !== jobId) return
+    const st = await bff.publishState(jobId).catch(() => null)
+    if (publishJob.value !== jobId) return
+    if (!st) {
+      msg.value = t('editor.publishRetry')
+      if (++missed >= 5) break
+      continue
+    }
+    missed = 0
+    if (st.state === 'SUPERSEDED') {
+      msg.value = ''
+      message.info(t('editor.publishSuperseded', { rev: revisionNo }))
+      await loadVersions()
+      return
+    }
     if (st.state === 'ACTIVE') {
       msg.value = ''
       done(t('editor.publishedOk', { rev: revisionNo }))
@@ -1985,22 +2022,28 @@ async function waitForPublish(jobId: string, revisionNo: number) {
     }
     if (st.state === 'ROLLED_BACK' || st.state === 'FAILED') {
       msg.value = ''
-      message.error(t('editor.publishRolledBack') + (st.error ? `${colon.value}${st.error}` : ''))
+      const label = st.state === 'ROLLED_BACK' ? t('editor.publishRolledBack') : t('editor.publishUnverified')
+      message.error(label + (st.error ? `${colon.value}${st.error}` : ''), { duration: 10000 })
       await loadVersions()
       return
     }
-    msg.value = t('editor.publishInProgress')
+    msg.value = st.state === 'ROLLING_BACK' ? t('editor.rollingBack') : st.error || t('editor.publishInProgress')
   }
-  msg.value = t('editor.publishStillRunning')
+  msg.value = t('editor.publishStillRunning', { id: jobId })
+  message.warning(msg.value, { duration: 10000 })
 }
 
 async function confirmPublish() {
-  if (!mapId.value) return
+  const candidate = preview
+  preview = null
   publishOpen.value = false
+  if (!candidate || candidate.map !== mapId.value || candidate.base !== draftBase || dirty.value || saving.value) {
+    message.warning(t('editor.previewChanged'))
+    return
+  }
   busy.value = true
   try {
-    const v = await bff.submit(mapId.value)
-    await adoptDraftAfterVersion()
+    const v = await createVersion(candidate.map, candidate.base)
     const res = await bff.publish(v.id)
     if (res.approval_id) {
       message.info(t('editor.publishNeedsApproval'))
@@ -2013,7 +2056,8 @@ async function confirmPublish() {
     await waitForPublish(res.id, v.revision)
   } catch (e) {
     msg.value = ''
-    fail(t('editor.publishFailed'), e)
+    if (candidate.base === draftBase && e instanceof HttpError && e.status === 409) showConflict()
+    else fail(t('editor.publishFailed'), e)
   } finally {
     busy.value = false
   }
@@ -2197,6 +2241,7 @@ onActivated(() => {
 })
 
 onBeforeUnmount(() => {
+  publishJob.value = ''
   window.removeEventListener('beforeunload', onBeforeUnload)
   ro?.disconnect()
   window.removeEventListener('keydown', onKey)
@@ -2241,7 +2286,8 @@ watch(
       <span v-if="saveState.text" class="save-state" :class="saveState.tone">
         <span class="dot" :class="{ ok: saveState.tone === 'ok', warn: saveState.tone === 'warn', err: saveState.tone === 'err', accent: saveState.tone === 'busy' }" />
         {{ saveState.text }}
-        <button v-if="saveState.tone === 'err' && !saveConflict" class="link-btn" @click="saveDraft">{{ t('editor.retry') }}</button>
+        <button v-if="saveConflict" class="link-btn" @click="downloadDraft">{{ t('editor.downloadLocal') }}</button>
+        <button v-else-if="saveState.tone === 'err'" class="link-btn" @click="saveDraft">{{ t('editor.retry') }}</button>
       </span>
       <span class="spacer" />
       <div class="segmented mode-switch" :aria-label="t('editor.editMode')">
@@ -2814,6 +2860,7 @@ watch(
   height: 100%;
 }
 .top {
+  flex-wrap: wrap;
   gap: 10px;
 }
 .spacer {

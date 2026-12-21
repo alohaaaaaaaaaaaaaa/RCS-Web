@@ -1,110 +1,125 @@
-"""M1 集成验证：BFF 全链路（引导→登录→建图→草稿→提交→发布→内核核验）。
+"""本机隔离环境集成验证。脚本会创建地图并发布一次当前模型，有在途订单时退出。
 
-仅标准库。运行（Windows 侧）: python scripts/integration.py
+仅用标准库。运行 python scripts/integration.py，默认访问 http://127.0.0.1:8000/api。
+通过 RCS_INTEGRATION_URL 可指定本机 Docker 的 HTTP 入口，例如 http://127.0.0.1:8090/api。
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 
-BFF = "http://127.0.0.1:8000/api"
-KERNEL = "http://127.0.0.1:18080/v1"
-
-
-def call(base: str, method: str, path: str, body=None, headers=None) -> tuple[int, object]:
-    data = json.dumps(body).encode() if body is not None else None
-    h = {"Content-Type": "application/json"}
-    if headers:
-        h.update(headers)
-    req = urllib.request.Request(base + path, data=data, method=method, headers=h)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            raw = r.read()
-            return r.status, json.loads(raw) if raw else None
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read()) if e.read else None
+BFF = os.getenv("RCS_INTEGRATION_URL", "http://127.0.0.1:8000/api").rstrip("/")
 
 
-def main() -> int:
-    # 首次安装：bootstrap 创建管理员；已初始化则返回 403（视为正常）
-    code, boot = call(BFF, "POST", "/auth/bootstrap", {
-        "site_code": "site-001",
-        "admin_username": "admin",
-        "admin_password": "admin123",
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+# 不使用系统代理或跟随重定向，确保认证和写操作都留在指定的本机入口。
+http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def main() -> None:
+    if not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?/api", BFF):
+        raise ValueError("RCS_INTEGRATION_URL 必须指向本机回环地址的 /api")
+
+    headers = {"Content-Type": "application/json"}
+
+    def call(method: str, path: str, body=None, *, expected=(200,)) -> Any:
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(BFF + path, data=data, method=method, headers=headers)
+        try:
+            with http.open(req, timeout=30) as response:
+                code, raw = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            code, raw = error.code, error.read()
+        print(f"{method} {path} -> {code}")
+        if code not in expected:
+            detail = raw[:500].decode(errors="replace") if not path.startswith("/auth/") else ""
+            raise RuntimeError(f"{method} {path} 预期 {expected}，收到 {code} {detail}")
+        return json.loads(raw) if raw and code == 200 else None
+
+    def require_idle() -> None:
+        orders = call("GET", "/kernel/v1/transportOrders")
+        terminal = {"FINISHED", "FAILED", "WITHDRAWN", "UNROUTABLE"}
+        busy = [o["name"] for o in orders if o.get("state") not in terminal]
+        if busy:
+            raise RuntimeError(f"存在在途或状态未知的订单，停止验证，未撤单：{busy}")
+
+    def fleet() -> dict[str, tuple[bool, str]]:
+        states = {}
+        for v in call("GET", "/kernel/v1/vehicles"):
+            name, paused, level = v["name"], v["paused"], v["integrationLevel"]
+            if not name or name in states or not isinstance(paused, bool) or not level:
+                raise RuntimeError(f"车辆状态缺失或名称重复：{name!r}")
+            states[name] = (paused, level)
+        return states
+
+    # 已初始化的现场拒绝再次引导，继续使用原演示账号登录。
+    call("POST", "/auth/bootstrap", {
+        "site_code": "site-001", "admin_username": "admin", "admin_password": "admin123",
+    }, expected=(200, 403))
+    token = call("POST", "/auth/login", {"username": "admin", "password": "admin123"})
+    headers["Authorization"] = f"Bearer {token['access_token']}"
+
+    require_idle()
+    sites = call("GET", "/sites")
+    if not sites:
+        raise RuntimeError("没有可用现场")
+    model = call("GET", "/kernel/v1/plantModel")
+    created = call("POST", "/maps", {
+        "site_id": sites[0]["id"], "code": f"INT-{time.time_ns()}", "name": "Integration Map",
     })
-    print(f"[1] bootstrap -> {code} (403=系统已初始化)")
-    if code not in (200, 403):
-        return 1
+    path = f"/maps/{created['id']}/draft"
+    draft = call("GET", path)
+    old = {"draft_id": draft["id"], "expected_lock_version": draft["lock_version"]}
+    saved = call("PUT", path, {**old, "payload": model, "editor_meta": {}})
+    if saved["id"] != draft["id"] or saved["lock_version"] <= draft["lock_version"]:
+        raise RuntimeError("保存未推进同一草稿的锁版本")
 
-    code, tok = call(BFF, "POST", "/auth/login", {"username": "admin", "password": "admin123"})
-    print(f"[2] login -> {code}")
-    if code != 200:
-        return 1
-    auth = {"Authorization": f"Bearer {tok['access_token']}"}
+    call("POST", path + "/submit", old, expected=(409,))
+    version = call("POST", path + "/submit", {
+        "draft_id": saved["id"], "expected_lock_version": saved["lock_version"],
+    })
 
-    code, sites = call(BFF, "GET", "/sites", None, auth)
-    if code != 200 or not sites:
-        print(f"[2.1] sites -> {code} {sites}")
-        return 1
-    site_id = sites[0]["id"]
+    previous = fleet()
+    require_idle()  # 建图期间可能又有订单进入内核
+    job = call("POST", f"/versions/{version['id']}/publish", {"strategy": "static_window"})
+    if job.get("approval_id"):
+        raise RuntimeError(f"本次发布需要人工审批：{job['approval_id']}")
 
-    code, model = call(KERNEL, "GET", "/plantModel")
-    print(f"[3] kernel model -> {code} {model['points'].__len__()} points / "
-          f"{len(model['paths'])} paths")
-
-    # 3.5) 清理在途订单：遗留的 DISPATCHABLE/BEING_PROCESSED 会阻塞发布静默窗口
-    code, orders = call(KERNEL, "GET", "/transportOrders")
-    stale = [o["name"] for o in orders if o.get("state") in ("DISPATCHABLE", "BEING_PROCESSED")]
-    for name in stale:
-        call(KERNEL, "POST", f"/transportOrders/{name}/withdrawal")
-    if stale:
-        print(f"[3.5] withdrew {len(stale)} stale order(s)")
-
-    code, m = call(BFF, "POST", "/maps", {
-        "site_id": site_id, "code": f"INT-{int(time.time())}", "name": "Integration Map",
-    }, auth)
-    print(f"[4] create map -> {code} {m}")
-    map_id = m["id"]
-
-    code, draft = call(BFF, "PUT", f"/maps/{map_id}/draft",
-                       {"payload": model, "editor_meta": {}}, auth)
-    print(f"[5] save draft -> {code} rev={draft.get('revision')}")
-
-    code, ver = call(BFF, "POST", f"/maps/{map_id}/draft/submit", None, auth)
-    print(f"[6] submit -> {code} {ver}")
-    version_id = ver["id"]
-
-    code, pub = call(BFF, "POST", f"/versions/{version_id}/publish",
-                     {"strategy": "static_window"}, auth)
-    print(f"[7] publish -> {code} {pub}")
-    job_id = pub["id"]
-
-    final = None
     for _ in range(60):
         time.sleep(2)
-        code, st = call(BFF, "GET", f"/publishes/{job_id}", None, auth)
-        if st.get("state") in ("ACTIVE", "ROLLED_BACK", "FAILED"):
-            final = st
+        result = call("GET", f"/publishes/{job['id']}")
+        if result["state"] in ("ACTIVE", "ROLLED_BACK", "FAILED"):
             break
-        print(f"    ... {st.get('state')}")
-    if final is None:
-        print("TIMEOUT waiting publish")
-        return 1
-    print(f"[8] publish final -> {final['state']} error={final.get('error')}")
-    if final["state"] != "ACTIVE":
-        return 1
+    else:
+        raise RuntimeError(f"等待发布超时，请核对任务 {job['id']}，未重复发布")
+    if result["state"] != "ACTIVE" or (result.get("verify_result") or {}).get("ok") is not True:
+        raise RuntimeError(f"发布或回读校验未通过：{result}")
+    print("ACTIVE, verify_result.ok=true")
 
-    code, now = call(KERNEL, "GET", "/plantModel")
-    same = len(now["points"]) == len(model["points"]) and len(now["paths"]) == len(model["paths"])
-    print(f"[9] kernel model after publish -> {len(now['points'])} points / "
-          f"{len(now['paths'])} paths, consistent={same}")
-    print("INTEGRATION PASS" if same else "INTEGRATION FAIL")
-    return 0 if same else 1
+    current = fleet()
+    if current != previous:
+        raise RuntimeError(f"车辆暂停状态或集成等级变化：{previous} -> {current}")
+    live = call("GET", "/kernel/v1/plantModel")
+    for key in ("points", "paths"):
+        if sorted(o["name"] for o in model[key]) != sorted(o["name"] for o in live[key]):
+            raise RuntimeError(f"发布前后 {key} 不一致")
+    print(f"{len(live['points'])} points / {len(live['paths'])} paths / {len(current)} vehicles")
+    print("INTEGRATION PASS")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"INTEGRATION FAIL: {exc}")

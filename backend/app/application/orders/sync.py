@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import OrderEvent, OrderLedger
 from app.application.orders.service import OrderLedgerService
+from app.core.site_context import SiteResolutionError, resolve_site
 
 logger = logging.getLogger("rcsweb.order_sync")
 
@@ -28,11 +32,10 @@ STALL_STATES = ("BEING_PROCESSED", "TRAVELLING")
 
 
 async def scan_stalled_orders(
-    session: AsyncSession, gateway, threshold_s: int, auto_withdraw: bool
-) -> list[dict]:
+    session: AsyncSession, gateway: KernelGateway, threshold_s: int, auto_withdraw: bool
+) -> list[dict[str, Any]]:
     """扫描 kernel 侧滞留订单：记录告警 + 账本事件 + 审计；可选自动撤单。"""
     from app.application.audit.service import AuditService
-    from app.core.site_context import SiteResolutionError, resolve_site
 
     # 站点解析（无账本记录时审计也要能落库）
     try:
@@ -41,7 +44,7 @@ async def scan_stalled_orders(
         site = None
 
     settings_now = datetime.now(UTC)
-    found: list[dict] = []
+    found: list[dict[str, Any]] = []
     orders = await gateway.list_transport_orders()
     for order in orders:
         if order.get("state") not in STALL_STATES:
@@ -54,6 +57,8 @@ async def scan_stalled_orders(
         except ValueError:
             continue
         name = order.get("name")
+        if not isinstance(name, str) or not name:
+            continue
         ledger = (
             await session.execute(
                 select(OrderLedger).where(OrderLedger.kernel_name == name)
@@ -81,7 +86,7 @@ async def scan_stalled_orders(
 
         if ledger is not None and ledger.state not in ("WITHDRAWN", "FAILED", "FINISHED"):
             # 账本标记滞留（append 事件）
-            ledger_svc = OrderLedgerService(session, gateway=None)  # type: ignore[arg-type]
+            ledger_svc = OrderLedgerService(session)
             await ledger_svc._append_event(ledger, "stalled", {"kernel_state": order.get("state")})
         if auto_withdraw:
             try:
@@ -159,7 +164,8 @@ async def scan_stalled_orders(
 
 
 async def run_order_watchdog(
-    session_factory, gateway_factory, stop: asyncio.Event, interval_s: int,
+    session_factory: Callable[[], AsyncSession], gateway_factory: Callable[[], KernelGateway],
+    stop: asyncio.Event, interval_s: int,
     threshold_s: int, auto_withdraw: bool,
 ) -> None:
     """常驻任务：周期扫描滞留订单（断连演练实证需求）。"""
@@ -180,7 +186,7 @@ async def run_order_watchdog(
         await asyncio.sleep(interval_s)
 
 
-async def handle_order_event(session: AsyncSession, data: dict) -> bool:
+async def handle_order_event(session: AsyncSession, data: dict[str, Any]) -> bool:
     """把一条 kernel 订单事件同步进账本；返回是否有账本被更新。
 
     kernel SSE 的 transportOrders 事件形状：
@@ -200,27 +206,22 @@ async def handle_order_event(session: AsyncSession, data: dict) -> bool:
     ).scalars().first()
     if ledger is None:
         return False
-    svc = OrderLedgerService(session, gateway=None)  # type: ignore[arg-type]
+    svc = OrderLedgerService(session)
     await svc.sync_state(ledger.id, state)
     return True
 
 
 async def run_periodic_reconcile(
-    session_factory, gateway_factory, stop: asyncio.Event, interval_s: int, auto_apply: bool
+    session_factory: Callable[[], AsyncSession], gateway_factory: Callable[[], KernelGateway],
+    stop: asyncio.Event, interval_s: int, auto_apply: bool
 ) -> None:
     """周期对账：发现账本与内核差异；auto_apply=True 时自动修复。"""
     await asyncio.sleep(min(interval_s, 10))  # 启动后稍等，避开启动期
     while not stop.is_set():
         gateway = gateway_factory()
         try:
-            from app.application.orders.service import OrderLedgerService
-            from app.core.site_context import SiteResolutionError, resolve_site
-
             async with session_factory() as session:
-                try:
-                    site = await resolve_site(session)
-                except SiteResolutionError:
-                    continue
+                site = await resolve_site(session)
                 svc = OrderLedgerService(session, gateway)
                 result = await svc.reconcile(site.id)
                 diffs = result.get("diffs", [])
@@ -229,6 +230,9 @@ async def run_periodic_reconcile(
                     if auto_apply:
                         applied = await svc.apply_reconcile(site.id)
                         logger.info("reconcile applied: %s", applied.get("count"))
+        except SiteResolutionError:
+            # 尚未初始化站点，也要等待正常轮询间隔。
+            logger.debug("order reconciliation skipped until a site is configured")
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -239,7 +243,8 @@ async def run_periodic_reconcile(
 
 
 async def run_order_sync(
-    session_factory, gateway_factory, stop: asyncio.Event
+    session_factory: Callable[[], AsyncSession], gateway_factory: Callable[[], KernelGateway],
+    stop: asyncio.Event
 ) -> None:
     """长期运行的同步循环（由 lifespan 启动/停止）：订阅 kernel SSE 收敛账本。"""
     backoff = 1.0

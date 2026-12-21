@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
@@ -22,6 +22,6 @@ async def list_sites(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     sites = (await session.execute(select(Site))).scalars().all()
     return [{"id": str(s.id), "code": s.code, "name": s.name} for s in sites]

@@ -1,14 +1,15 @@
 """发布事务（蓝图 §6.1）。
 
 状态机：QUEUED → QUIESCING → PUBLISHING → VERIFYING → ACTIVE
-        任意中间态 → FAILED → ROLLING_BACK → ROLLED_BACK
+        写入前失败 → FAILED（绝不回写模型）
+        已尝试写入 → ROLLING_BACK → ROLLED_BACK
         新版本生效后旧 ACTIVE → SUPERSEDED
 
 S2 实测依据：kernel 运行中 PUT /plantModel 会静默抹除在途订单并把车辆复位，
 删除车辆所在点会让车辆位置变 null。因此：
   - static_window 策略为默认且唯一推荐：发布前必须等在途订单清空
-  - 动态预检：车辆当前所在点必须存在于新模型（硬校验）
-  - 失败回滚：PUT 上一 ACTIVE 版本快照
+  - 先持久化车辆状态，再暂停并回读，确认订单仍为空才写入
+  - 回滚优先使用写入前的现场快照，兼容无快照的旧任务
 
 S4 实测依据：kernel 不持久化订单 → 回滚只针对模型，订单恢复由账本负责（M3）。
 """
@@ -16,28 +17,62 @@ S4 实测依据：kernel 不持久化订单 → 回滚只针对模型，订单�
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
 import logging
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import MapVersion, PublishJob
+from app.application.audit.service import AuditService
+from app.application.fleet.model_state import (
+    IN_FLIGHT_ORDER_STATES,
+    VehicleState,
+    capture_states,
+    model_for_put,
+    pause_and_verify,
+    restore_states,
+)
 from app.application.plant_model.precheck import compile_model, precheck_model
 from app.application.plant_model.reachability import analyze_map
 
 logger = logging.getLogger("rcsweb.publish")
 
-IN_FLIGHT_ORDER_STATES = ("DISPATCHABLE", "BEING_PROCESSED")
+
+def _snapshot(job: PublishJob) -> tuple[dict[str, Any], dict[str, VehicleState]]:
+    # Compatible with older jobs which stored just the kernel model here.
+    saved = job.pre_publish_model or {}
+    if "vehicle_states" in saved:
+        return saved["model"], saved["vehicle_states"]
+    return saved, {}
 
 
 class PublishError(RuntimeError):
     """发布失败（携带可读原因，回滚已由服务执行）。"""
+
+
+async def record_publish_result(session: AsyncSession, job: PublishJob) -> None:
+    """Commit the outcome with the terminal state, including after worker recovery."""
+    rollback_id = job.rollback_to_version_id
+    await AuditService(session).record(
+        job.site_id,
+        f"publish.{job.state.lower()}",
+        "publish_job",
+        str(job.id),
+        actor=job.approved_by or job.requested_by,
+        after={
+            "version_id": str(job.map_version_id),
+            "state": job.state,
+            "rollback_to_version_id": str(rollback_id) if rollback_id else None,
+        },
+        reason=job.error or "",
+        ok=job.state == "ACTIVE",
+    )
 
 
 class PublishService:
@@ -53,7 +88,6 @@ class PublishService:
         self._quiesce_timeout = quiesce_timeout_s
         self._quiesce_poll = quiesce_poll_s
 
-
     async def create_job(
         self,
         version_id: uuid.UUID,
@@ -61,6 +95,7 @@ class PublishService:
         strategy: str = "static_window",
         requested_by: uuid.UUID,
         approved_by: uuid.UUID | None = None,
+        commit: bool = True,
     ) -> PublishJob:
         version = await self._get_version(version_id)
         if strategy != "static_window":
@@ -100,218 +135,116 @@ class PublishService:
             approved_by=approved_by,
         )
         self._session.add(job)
-        await self._session.commit()
+        if commit:
+            await self._session.commit()
+        else:
+            await self._session.flush()
         logger.info("publish job %s QUEUED (version rev=%s)", job.id, version.revision)
         return job
 
-    async def execute(self, job_id: uuid.UUID) -> PublishJob:
-        # 与车辆接入/移除（FleetService）共用一把模型写锁：整份读-改-写必须串行
+    async def execute(self, job_id: uuid.UUID, *, worker_id: str | None = None) -> PublishJob:
         from app.core.model_lock import plant_model_write_lock
 
         async with plant_model_write_lock(self._session):
-            return await self._execute(job_id)
+            job = await self._get_job(job_id)
+            if worker_id is not None and job.lease_owner != worker_id:
+                raise PublishError(f"job {job_id} 租约已转移")
+            if job.state != "QUEUED":
+                raise PublishError(f"job {job_id} 状态 {job.state} 不可执行")
+            return await self._execute(job)
 
-    async def _execute(self, job_id: uuid.UUID) -> PublishJob:
-        job = await self._get_job(job_id)
-        if job.state not in ("QUEUED", "FAILED", "ROLLED_BACK"):
-            raise PublishError(f"job {job_id} 状态 {job.state} 不可执行")
-
-        version = await self._get_version(job.map_version_id)
-        compiled = compile_model(version.payload)
-        # 车辆不归地图管：发布时沿用内核里现有的车辆，地图版本里的车辆字段被忽略
-        compiled["vehicles"] = await self._current_vehicles(compiled["vehicles"])
-        paused_vehicles: list[str] = []
-        # 发布 PUT model 会让 openTCS 重置车辆集成等级 → 先记录，成功后恢复
-        integration_levels: dict[str, str] = {}
-
+    async def _execute(self, job: PublishJob) -> PublishJob:
+        job.quiesce_started_at = datetime.now(UTC)
+        await self._set_state(job, "QUIESCING")
+        attempted = False
         try:
-            # 1) QUIESCING：等在途订单清空 + 动态预检 + 暂停车辆
-            await self._set_state(job, "QUIESCING")
-            job.quiesce_started_at = datetime.now(UTC)
-            await self._session.commit()
-
+            version = await self._get_version(job.map_version_id)
+            compiled = compile_model(version.payload)
             await self._wait_for_idle_orders(job)
-            # 首次发布没有上一 ACTIVE 版本；先把 PUT 前的内核模型留档，
-            # 这样即使 PUT 成功、VERIFYING 失败，也能恢复现场。
-            job.pre_publish_model = await self._capture_pre_publish_model()
-            await self._session.commit()
-            integration_levels = await self._capture_integration_levels()
-            paused_vehicles = await self._pause_all_vehicles()
 
-            # 2) PUBLISHING
+            # 一次读取同时作为车辆定义来源和回滚快照。读取失败不能当成空现场。
+            model = model_for_put(await self._gateway.get_plant_model())
+            if model.get("vehicles"):
+                compiled["vehicles"] = model["vehicles"]
+            states = await capture_states(self._gateway)
+            job.pre_publish_model = {"model": model, "vehicle_states": states}
+            await self._session.commit()
+            await pause_and_verify(self._gateway, states)
+            await self._require_idle()
+
+            # 先提交状态再请求内核。崩溃后 QUIESCING 绝不可能已经写图。
             await self._set_state(job, "PUBLISHING")
+            attempted = True
             await self._gateway.put_plant_model(compiled)
             await self._gateway.topology_update([])
             job.kernel_put_at = datetime.now(UTC)
-            await self._session.commit()
-
-            # 3) VERIFYING
             await self._set_state(job, "VERIFYING")
-            logger.info("publish job %s: fetching kernel model for verify...", job.id)
-            fetched = await self._gateway.get_plant_model()
-            logger.info(
-                "publish job %s: kernel model fetched: %s points",
-                job.id,
-                len(fetched.get("points", [])),
-            )
-            result = self._verify(compiled, fetched)
+            result = self._verify(compiled, await self._gateway.get_plant_model())
             job.verify_result = result
-            await self._session.commit()
             if not result["ok"]:
                 raise PublishError(f"校验失败: {result['detail']}")
+        except Exception as exc:
+            logger.warning("publish job %s failed: %s", job.id, exc)
+            job.error = str(exc)[:2000]
+            if attempted:
+                await self._rollback(job)
+            else:
+                await self._abort_before_put(job)
+            raise PublishError(str(exc)) from exc
 
-            # 4) ACTIVE
-            await self._set_state(job, "ACTIVE")
-            await self._supersede_previous_active(job)
-            await self._resume_vehicles(paused_vehicles)
-            # 恢复操作员发布前的车辆上线状态（openTCS PUT model 会重置）
-            await self._restore_integration_levels(integration_levels)
-            # 成功后不再需要回滚快照，避免每个发布任务都长期存一份大模型
-            job.pre_publish_model = None
-            await self._session.commit()
-            logger.info("publish job %s ACTIVE", job.id)
-            return job
-
-        except Exception as e:
-            logger.warning("publish job %s failed: %s", job.id, e)
-            await self._resume_vehicles(paused_vehicles)
-            try:
-                await self._rollback(job, e)
-            finally:
-                # 回滚也会 PUT model；无论回滚成功与否都尽量恢复车辆等级
-                await self._restore_integration_levels(integration_levels)
-            raise PublishError(str(e)) from e
-
+        # 恢复车辆失败时保留 VERIFYING 和快照，交由恢复流程重试，不覆写已验证的图。
+        await self._activate(job)
+        return job
 
     async def _set_state(self, job: PublishJob, state: str) -> None:
         job.state = state
         job.updated_at = datetime.now(UTC)
-        await self._session.flush()
+        if state in ("ACTIVE", "FAILED", "ROLLED_BACK"):
+            await record_publish_result(self._session, job)
+        await self._session.commit()
         logger.info("publish job %s -> %s", job.id, state)
 
-    async def _capture_pre_publish_model(self) -> dict | None:
-        """Read the model currently running in the kernel before changing it.
+    async def _abort_before_put(self, job: PublishJob) -> None:
+        _, states = _snapshot(job)
+        await restore_states(self._gateway, states, restore_levels=False)
+        job.pre_publish_model = None
+        await self._set_state(job, "FAILED")
 
-        The raw GET payload contains read-only/computed fields; only vehicles
-        need the same ``None`` cleanup that fleet onboarding already uses.
-        Failure is non-fatal: the normal previous-ACTIVE rollback still works,
-        but a first publish would not have a fallback snapshot.
-        """
+    async def _activate(self, job: PublishJob) -> None:
+        _, states = _snapshot(job)
         try:
-            model = await self._gateway.get_plant_model()
-        except Exception:
-            logger.warning("publish: read pre-publish model failed", exc_info=True)
-            return None
-        if not isinstance(model, dict) or not model:
-            return None
-        snapshot = copy.deepcopy(model)
-        for vehicle in snapshot.get("vehicles") or []:
-            if not isinstance(vehicle, dict):
-                continue
-            for key in [k for k, value in vehicle.items() if value is None]:
-                vehicle.pop(key)
-        return snapshot
+            await restore_states(self._gateway, states)
+        except Exception as exc:
+            job.error = f"等待恢复车辆状态：{exc}"[:2000]
+            await self._session.commit()
+            raise PublishError(job.error) from exc
+        job.error = None
+        await self._supersede_previous_active(job)
+        job.pre_publish_model = None
+        await self._set_state(job, "ACTIVE")
+
+    async def _busy_orders(self) -> list[str]:
+        return [
+            str(o.get("name"))
+            for o in await self._gateway.list_transport_orders()
+            if o.get("state") in IN_FLIGHT_ORDER_STATES
+        ]
+
+    async def _require_idle(self) -> None:
+        if busy := await self._busy_orders():
+            raise PublishError(f"仍有在途订单，已中止写入：{busy}")
 
     async def _wait_for_idle_orders(self, job: PublishJob) -> None:
-        """static_window：等待 kernel 侧在途订单清空（S2：运行中换图抹单）。"""
-        deadline = asyncio.get_event_loop().time() + self._quiesce_timeout
-        while True:
-            orders = await self._gateway.list_transport_orders()
-            in_flight = [o for o in orders if o.get("state") in IN_FLIGHT_ORDER_STATES]
-            if not in_flight:
-                logger.info("publish job %s: no in-flight orders, quiesce done", job.id)
-                return
-            if asyncio.get_event_loop().time() > deadline:
-                names = [o.get("name") for o in in_flight]
-                raise PublishError(f"静默窗口超时，仍有在途订单: {names}")
-            logger.info(
-                "publish job %s: waiting for %d in-flight orders...", job.id, len(in_flight)
-            )
-            await asyncio.sleep(self._quiesce_poll)
-
-    async def _current_vehicles(self, fallback: list[dict]) -> list[dict]:
-        """读取内核当前模型里的车辆定义（含 VDA5050 / 适配器属性）。
-
-        内核里还没有车辆时（首次部署）才用地图版本里的车辆，避免空列表把车清空。
-        """
-        try:
-            current = await self._gateway.get_plant_model()
-        except Exception:
-            logger.warning("read kernel vehicles before publish failed", exc_info=True)
-            return fallback
-        vehicles = (current or {}).get("vehicles") or []
-        if not vehicles:
-            return fallback
-        keep = ("name", "maxVelocity", "maxReverseVelocity", "properties", "envelopeKey", "layout")
-        return [{k: v[k] for k in keep if k in v and v[k] not in (None, "")} for v in vehicles]
-
-    async def _pause_all_vehicles(self) -> list[str]:
-        paused: list[str] = []
-        for v in await self._gateway.list_vehicles():
-            name = v.get("name")
-            if not name:
-                continue
-            try:
-                await self._gateway.pause_vehicle(name)
-                paused.append(name)
-            except Exception:
-                logger.warning("pause vehicle %s failed", name, exc_info=True)
-        return paused
-
-    async def _resume_vehicles(self, names: list[str]) -> None:
-        for name in names:
-            try:
-                await self._gateway.resume_vehicle(name)
-            except Exception:
-                logger.warning("resume vehicle %s failed", name, exc_info=True)
-
-    async def _capture_integration_levels(self) -> dict[str, str]:
-        """记录发布前的车辆集成等级（例如 TO_BE_UTILIZED）。"""
-        try:
-            vehicles = await self._gateway.list_vehicles()
-        except Exception:
-            logger.warning("capture integration levels failed", exc_info=True)
-            return {}
-        levels: dict[str, str] = {}
-        for vehicle in vehicles:
-            name = vehicle.get("name")
-            level = vehicle.get("integrationLevel")
-            if name and level:
-                levels[str(name)] = str(level)
-        return levels
-
-    async def _restore_integration_levels(self, levels: dict[str, str]) -> None:
-        """发布/回滚后恢复车辆集成等级；单台失败只告警，不阻断发布事务。"""
-        if not levels:
-            return
-        try:
-            current = {
-                str(v.get("name")): v.get("integrationLevel")
-                for v in await self._gateway.list_vehicles()
-            }
-        except Exception:
-            logger.warning("list vehicles before integration restore failed", exc_info=True)
-            current = {}
-
-        restored = 0
-        for name, level in levels.items():
-            if current.get(name) == level:
-                continue
-            try:
-                await self._gateway.set_integration_level(name, level)
-                restored += 1
-            except Exception as e:
-                logger.warning(
-                    "restore integration level %s=%s failed: %s", name, level, e
-                )
-        logger.info(
-            "publish restored integration levels for %d/%d vehicle(s)",
-            restored,
-            len(levels),
-        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._quiesce_timeout
+        while busy := await self._busy_orders():
+            if loop.time() >= deadline:
+                raise PublishError(f"静默窗口超时，仍有在途订单: {busy}")
+            logger.info("publish job %s: waiting for %d in-flight orders...", job.id, len(busy))
+            await asyncio.sleep(min(self._quiesce_poll, max(0, deadline - loop.time())))
 
     @staticmethod
-    def _verify(compiled: dict, fetched: dict) -> dict:
+    def _verify(compiled: dict[str, Any], fetched: dict[str, Any]) -> dict[str, Any]:
         """发布后核对：名字集 + 关键语义字段（坐标/端点/限速）都要一致。
 
         kernel 会补计算字段（如 path.length 可能被重算），所以不做整模比较；
@@ -319,11 +252,11 @@ class PublishService:
         """
         keys = ("points", "paths", "locations", "locationTypes", "blocks", "vehicles")
 
-        def name_set(model: dict, key: str) -> set[str]:
+        def name_set(model: dict[str, Any], key: str) -> set[str]:
             return {str(i.get("name")) for i in (model.get(key) or []) if i.get("name")}
 
-        def semantic(model: dict, key: str) -> dict[str, str]:
-            out: dict[str, str] = {}
+        def semantic(model: dict[str, Any], key: str) -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
             for item in model.get(key) or []:
                 name = str(item.get("name"))
                 if key == "points":
@@ -339,22 +272,31 @@ class PublishService:
                     payload = {
                         "position": item.get("position"),
                         "typeName": item.get("typeName"),
-                        "links": item.get("links"),
+                        # v1 回读会补空 allowedOperations，操作和 link 顺序无语义。
+                        "links": sorted(
+                            (link["pointName"], sorted(link.get("allowedOperations") or []))
+                            for link in item.get("links") or []
+                        ),
                     }
+                elif key == "locationTypes":
+                    payload = {"allowedOperations": sorted(item.get("allowedOperations") or [])}
                 else:
                     continue
-                out[name] = json.dumps(payload, sort_keys=True, default=str)
+                # 用数值比较保留精度差异，同时接受 kernel 将 31000.0 原样回读成 31000。
+                out[name] = payload
             return out
 
         diffs = []
+        if compiled.get("name") != fetched.get("name"):
+            diffs.append("模型名称不一致")
         for key in keys:
             a, b = name_set(compiled, key), name_set(fetched, key)
             if a != b:
                 diffs.append(
                     f"{key}: 提交{len(a)}/实际{len(b)} "
-                    f"(missing={sorted(b - a)}, extra={sorted(a - b)})"
+                    f"(missing={sorted(a - b)}, extra={sorted(b - a)})"
                 )
-            elif key in ("points", "paths", "locations"):
+            elif key in ("points", "paths", "locations", "locationTypes"):
                 sa, sb = semantic(compiled, key), semantic(fetched, key)
                 changed = [n for n in sa if sa[n] != sb.get(n)]
                 if changed:
@@ -363,81 +305,116 @@ class PublishService:
 
     async def _supersede_previous_active(self, job: PublishJob) -> None:
         rows = (
-            await self._session.execute(
-                select(PublishJob)
-                .where(
-                    PublishJob.state == "ACTIVE",
-                    PublishJob.id != job.id,
-                    PublishJob.site_id == job.site_id,
+            (
+                await self._session.execute(
+                    select(PublishJob)
+                    .where(
+                        PublishJob.state == "ACTIVE",
+                        PublishJob.id != job.id,
+                        PublishJob.site_id == job.site_id,
+                    )
+                    .order_by(PublishJob.created_at.desc())
                 )
-                .order_by(PublishJob.created_at.desc())
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         for old in rows:
             old.state = "SUPERSEDED"
         await self._session.flush()
 
-    async def _rollback(self, job: PublishJob, cause: Exception) -> None:
-        await self._set_state(job, "FAILED")
-        job.error = str(cause)[:2000]
-        await self._session.commit()
-
-        # 找上一 ACTIVE 版本（同 map），PUT 回去
-        previous = (
-            await self._session.execute(
-                select(PublishJob)
-                .where(
-                    PublishJob.state == "ACTIVE",
-                    PublishJob.id != job.id,
-                    PublishJob.site_id == job.site_id,
-                )
-                .order_by(PublishJob.created_at.desc())
-                .limit(1)
-            )
-        ).scalars().first()
-        if previous is None:
-            # 首次发布：没有上一 ACTIVE 版本，用发布前从内核读到的快照回滚。
-            snapshot = job.pre_publish_model
-            if not snapshot:
-                logger.error(
-                    "publish job %s: no previous ACTIVE version and no pre-publish snapshot",
-                    job.id,
-                )
-                return
+    async def _rollback(self, job: PublishJob) -> None:
+        """Only for an attempted PUT. Keep the order gate closed until rollback finishes."""
+        recovering = job.state == "ROLLING_BACK"
+        if not recovering:
             await self._set_state(job, "ROLLING_BACK")
-            await self._session.commit()
-            try:
-                await self._gateway.put_plant_model(snapshot)
-                await self._gateway.topology_update([])
-            except Exception as rb_e:
-                job.state = "FAILED"
-                job.error = f"{job.error} | 首次发布回滚失败: {rb_e}"
-                await self._session.commit()
-                raise PublishError(f"回滚失败: {rb_e}") from rb_e
-            await self._set_state(job, "ROLLED_BACK")
-            job.error = f"{job.error} | rolled back to pre-publish kernel model"
-            await self._session.commit()
-            logger.info("publish job %s ROLLED_BACK to pre-publish model", job.id)
+        previous = (
+            (
+                await self._session.execute(
+                    select(PublishJob)
+                    .where(
+                        PublishJob.state == "ACTIVE",
+                        PublishJob.id != job.id,
+                        PublishJob.site_id == job.site_id,
+                    )
+                    .order_by(PublishJob.created_at.desc())
+                    .limit(1)
+                )
+            )
+            .scalars()
+            .first()
+        )
+        target, saved_states = _snapshot(job)
+        if previous:
+            job.rollback_to_version_id = previous.map_version_id
+        if not target and not previous:
+            # A first publish against an empty kernel may have no previous model.
+            # Restore any operator pauses before declaring it failed.
+            await restore_states(self._gateway, saved_states, restore_levels=False)
+            job.error = f"{job.error or ''} | 无可回滚版本或现场快照"
+            await self._set_state(job, "FAILED")
             return
 
-        job.rollback_to_version_id = previous.map_version_id
-        await self._set_state(job, "ROLLING_BACK")
-        await self._session.commit()
-        prev_version = await self._get_version(previous.map_version_id)
-        try:
-            prev = compile_model(prev_version.payload)
-            prev["vehicles"] = await self._current_vehicles(prev["vehicles"])
-            await self._gateway.put_plant_model(prev)
+        live = await self._gateway.get_plant_model()
+        if not target:
+            # 旧任务没有发布前快照。回放旧版本时保留内核车辆。
+            assert previous is not None
+            version = await self._get_version(previous.map_version_id)
+            target = compile_model(version.payload)
+            target["vehicles"] = model_for_put(live).get("vehicles") or []
+        if not self._verify(target, live)["ok"]:
+            # 内核可能已重置车辆或有新订单；每次补偿写也必须重新静默。
+            await self._require_idle()
+            current = await capture_states(self._gateway)
+            if not saved_states:
+                saved_states = current
+                job.pre_publish_model = {"model": target, "vehicle_states": saved_states}
+                await self._session.commit()
+            try:
+                await pause_and_verify(self._gateway, current)
+                await self._require_idle()
+            except Exception:
+                await restore_states(self._gateway, current, restore_levels=False)
+                raise
+            await self._gateway.put_plant_model(target)
             await self._gateway.topology_update([])
-        except Exception as rb_e:
-            job.state = "FAILED"
-            job.error = f"{job.error} | 回滚失败: {rb_e}"
-            await self._session.commit()
-            raise PublishError(f"回滚失败: {rb_e}") from rb_e
+            check = self._verify(target, await self._gateway.get_plant_model())
+            if not check["ok"]:
+                raise PublishError(f"回滚校验失败: {check['detail']}")
+        elif recovering:
+            # A crash may have landed between the rollback PUT and topology refresh.
+            await self._gateway.topology_update([])
+        await restore_states(self._gateway, saved_states)
+        job.pre_publish_model = None
         await self._set_state(job, "ROLLED_BACK")
-        await self._session.commit()
-        logger.info("publish job %s ROLLED_BACK to version %s", job.id, previous.map_version_id)
 
+    async def recover(self, job: PublishJob) -> None:
+        """Called under the same plant-model lock as execution, after lease expiry."""
+        if job.state == "QUIESCING":
+            job.error = "恢复：写入前中断，发布已取消"
+            await self._abort_before_put(job)
+        elif job.state == "ROLLING_BACK":
+            await self._rollback(job)
+        elif job.state in ("PUBLISHING", "VERIFYING"):
+            version = await self._get_version(job.map_version_id)
+            compiled = compile_model(version.payload)
+            live = await self._gateway.get_plant_model()
+            snapshot, _ = _snapshot(job)
+            if snapshot.get("vehicles"):
+                compiled["vehicles"] = snapshot["vehicles"]
+            elif not job.pre_publish_model and live.get("vehicles"):
+                compiled["vehicles"] = live["vehicles"]
+            result = self._verify(compiled, live)
+            job.verify_result = result
+            if result["ok"]:
+                if job.state == "PUBLISHING":
+                    await self._gateway.topology_update([])
+                    job.kernel_put_at = datetime.now(UTC)
+                    await self._set_state(job, "VERIFYING")
+                await self._activate(job)
+            else:
+                job.error = f"恢复：校验失败: {result['detail']}"
+                await self._rollback(job)
 
     async def _get_version(self, version_id: uuid.UUID) -> MapVersion:
         version = await self._session.get(MapVersion, version_id)
@@ -446,7 +423,9 @@ class PublishService:
         return version
 
     async def _get_job(self, job_id: uuid.UUID) -> PublishJob:
-        job = await self._session.get(PublishJob, job_id)
+        job = await self._session.get(
+            PublishJob, job_id, with_for_update=True, populate_existing=True
+        )
         if job is None:
             raise PublishError(f"job {job_id} 不存在")
         return job
@@ -460,6 +439,6 @@ class PublishService:
         return row
 
     @staticmethod
-    def canonical_sha256(payload: dict) -> str:
+    def canonical_sha256(payload: dict[str, Any]) -> str:
         data = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
         return hashlib.sha256(data).hexdigest()

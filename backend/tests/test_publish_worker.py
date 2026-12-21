@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import Map, MapVersion, PublishJob, Site, User
 from app.application.plant_model.precheck import compile_model
+from app.application.publish.service import PublishService
 from app.application.publish.worker import (
     claim_job,
     process_one,
@@ -43,7 +46,10 @@ class FakeKernel:
     def __init__(self) -> None:
         self.model: dict | None = None
         self.orders: list[dict] = []
-        self.vehicles: list[dict] = [{"name": "V1", "currentPosition": "A"}]
+        self.vehicles: list[dict] = [
+            {"name": "V1", "currentPosition": "A", "paused": False,
+             "integrationLevel": "TO_BE_UTILIZED"}
+        ]
         self.puts: list[dict] = []
 
     async def list_transport_orders(self):
@@ -63,10 +69,10 @@ class FakeKernel:
         return None
 
     async def pause_vehicle(self, name):
-        return None
+        next(v for v in self.vehicles if v["name"] == name)["paused"] = True
 
     async def resume_vehicle(self, name):
-        return None
+        next(v for v in self.vehicles if v["name"] == name)["paused"] = False
 
     async def aclose(self):
         return None
@@ -186,3 +192,131 @@ async def test_recover_first_publish_without_previous_uses_pre_snapshot(
     row = await session.get(PublishJob, job.id)
     assert row.state == "ROLLED_BACK"
     assert kernel.model["name"] == "OLD-SEED"
+
+
+async def test_worker_recovers_lease_that_expires_after_startup(session_factory, monkeypatch):
+    from app.application.publish import worker
+
+    async with session_factory() as session:
+        _, version, job = await seed(session)
+        job.state = "VERIFYING"
+        job.lease_owner = "crashed"
+        job.lease_expires_at = datetime.now(UTC) + timedelta(minutes=10)
+        await session.commit()
+        job_id = job.id
+    kernel = FakeKernel()
+    kernel.model = compile_model(version.payload)
+    stop, wake = asyncio.Event(), asyncio.Event()
+    polls = 0
+
+    async def on_poll(*args):
+        nonlocal polls
+        polls += 1
+        async with session_factory() as session:
+            current = await session.get(PublishJob, job_id)
+            if polls == 1:
+                assert current.state == "VERIFYING"
+                current.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+                await session.commit()
+                wake.set()
+            else:
+                stop.set()
+                wake.set()
+        return False
+
+    monkeypatch.setattr(worker, "process_one", on_poll)
+    await asyncio.wait_for(
+        worker.run_publish_worker(session_factory, lambda: kernel, stop, wake, poll_s=0.01),
+        timeout=2,
+    )
+    async with session_factory() as session:
+        row = await session.get(PublishJob, job_id)
+        assert row.state == "ACTIVE" and row.lease_owner is None
+    assert polls == 2 and kernel.puts == []
+
+
+async def test_interrupted_quiesce_only_restores_pauses_and_blocks_queue(session):
+    _, version, job = await seed(session)
+    kernel = FakeKernel()
+    kernel.vehicles[0]["paused"] = True
+    kernel.orders = [{"name": "Busy", "state": "BEING_PROCESSED"}]
+    job.pre_publish_model = {
+        "model": payload("Old"),
+        "vehicle_states": {"V1": {"paused": False, "level": None}},
+    }
+    job.state = "QUIESCING"
+    queued = PublishJob(
+        site_id=job.site_id, map_version_id=version.id, requested_by=job.requested_by
+    )
+    session.add(queued)
+    await session.commit()
+    assert await claim_job(session, "w2") is None
+    assert await recover_stale_jobs(session, kernel, "w2") == 1
+    assert job.state == "FAILED" and kernel.puts == []
+    assert not kernel.vehicles[0]["paused"]
+    assert (await claim_job(session, "w2")).id == queued.id
+
+
+async def test_crash_during_put_recovers_persisted_vehicle_state(session_factory):
+    kernel = FakeKernel()
+    kernel.model = payload("Old")
+    kernel.vehicles[0]["paused"] = True
+    original_put = kernel.put_plant_model
+
+    async with session_factory() as session:
+        _, _, job = await seed(session)
+        job_id = job.id
+
+        async def crash_after_apply(model):
+            async with session_factory() as check:
+                persisted = await check.get(PublishJob, job_id)
+                assert persisted.state == "PUBLISHING"
+                assert persisted.pre_publish_model["vehicle_states"]["V1"]["paused"] is True
+            await original_put(model)
+            kernel.vehicles[0]["paused"] = False
+            raise asyncio.CancelledError
+
+        kernel.put_plant_model = crash_after_apply
+        with pytest.raises(asyncio.CancelledError):
+            await PublishService(session, kernel).execute(job_id)
+
+    async with session_factory() as session:
+        assert await recover_stale_jobs(session, kernel, "w2") == 1
+        assert (await session.get(PublishJob, job_id)).state == "ACTIVE"
+    assert kernel.vehicles[0]["paused"] and len(kernel.puts) == 1
+
+
+async def test_recover_rollback_never_promotes_new_model_or_writes_while_busy(session):
+    _, version, job = await seed(session)
+    kernel = FakeKernel()
+    kernel.model = compile_model(version.payload)
+    kernel.orders = [{"name": "Busy", "state": "BEING_PROCESSED"}]
+    job.state = "ROLLING_BACK"
+    job.pre_publish_model = payload("Old")
+    job_id = job.id
+    await session.commit()
+    assert await recover_stale_jobs(session, kernel, "w2") == 0
+    assert (await session.get(PublishJob, job_id)).state == "ROLLING_BACK"
+    assert kernel.puts == []
+    kernel.orders.clear()
+    assert await recover_stale_jobs(session, kernel, "w2") == 1
+    assert (await session.get(PublishJob, job_id)).state == "ROLLED_BACK"
+    assert kernel.model["name"] == "Old" and len(kernel.puts) == 1
+
+
+async def test_blocked_claim_does_not_consume_attempt(session_factory, monkeypatch):
+    from app.core.model_lock import ModelBusyError
+
+    async with session_factory() as session:
+        _, _, job = await seed(session)
+        job_id = job.id
+
+    async def busy(*args, **kwargs):
+        raise ModelBusyError()
+
+    monkeypatch.setattr(PublishService, "execute", busy)
+    assert not await process_one(session_factory, FakeKernel, "w2")
+    async with session_factory() as session:
+        row = await session.get(PublishJob, job_id)
+        assert row.state == "QUEUED" and row.attempts == 0
+        assert row.lease_owner is None and row.lease_expires_at is None

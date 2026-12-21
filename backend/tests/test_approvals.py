@@ -70,3 +70,34 @@ async def test_list_pending(session: AsyncSession) -> None:
     await svc.approve(r1.id, u2.id)
     pending = await svc.list_pending(site.id)
     assert len(pending) == 1
+
+
+async def test_failed_job_and_decision_are_rolled_back_together(db):
+    from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from app.adapters.persistence.models import AuditLog, PublishJob
+    from app.api.approval_routes import DecisionBody, approve
+    from app.application.maps.service import MapService
+    from tests.fakes import FakeKernel
+
+    _, factory = db
+    async with factory() as session:
+        site, author, reviewer = await setup(session)
+        maps = MapService(session)
+        m = await maps.create_map(site.id, "draft", "Empty model")
+        draft = await maps.get_or_create_draft(m.id)
+        version = await maps.submit_draft(draft.id, author.id)
+        req = await ApprovalService(session).request(
+            site.id, "map.publish", "map_version", version.id, author.id
+        )
+
+    async with factory() as session:
+        with pytest.raises(HTTPException) as invalid:
+            await approve(req.id, DecisionBody(), session, reviewer, reviewer, FakeKernel())
+        assert invalid.value.status_code == 422
+
+    async with factory() as session:
+        assert (await session.get(ApprovalRequest, req.id)).status == "pending"
+        assert await session.scalar(select(AuditLog)) is None
+        assert await session.scalar(select(PublishJob)) is None

@@ -67,13 +67,19 @@ async function authenticatedFetch(
   return res
 }
 
+export class HttpError extends Error {
+  constructor(readonly status: number, body: string, readonly headers: Headers) {
+    super(`${status} ${body}`)
+  }
+}
+
 export async function request<T>(
   path: string,
   init: RequestInit = {},
   retry = true,
 ): Promise<T> {
   const res = await authenticatedFetch(path, init, retry)
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
+  if (!res.ok) throw new HttpError(res.status, await res.text(), res.headers)
   if (res.status === 204) return undefined as T
   const raw = await res.text()
   return (raw ? JSON.parse(raw) : undefined) as T
@@ -86,7 +92,7 @@ export async function requestBlob(
   retry = true,
 ): Promise<Blob> {
   const res = await authenticatedFetch(path, init, retry)
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
+  if (!res.ok) throw new HttpError(res.status, await res.text(), res.headers)
   return res.blob()
 }
 

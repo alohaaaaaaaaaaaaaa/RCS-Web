@@ -1,5 +1,6 @@
 // 共享 BFF 客户端（订单/审批/中心/审计等业务 API，统一走 shared/http）
 import { request } from './http'
+import { submitOrder } from './orderSubmission'
 import type { OrderState } from '../monitor/api'
 
 export interface OrderRow {
@@ -130,7 +131,7 @@ export interface OrderStop {
 export interface OrderRow {
   id: string
   name: string
-  /** 账本状态：CREATED | DISPATCHABLE | DISPATCHED | FINISHED | WITHDRAWN | FAILED | RECONCILING；LOST = 账本开着但内核里没有（重启丢失） */
+  /** 账本状态：CREATED | DISPATCHABLE | DISPATCHED | FINISHED | WITHDRAWN | FAILED | RECONCILING；LOST = 账本开着但内核里没有（原因待核实） */
   state: string
   kernel_state: string | null
   vehicle: string | null
@@ -157,13 +158,7 @@ export const bff = {
     }>('/orders'),
 
   createOrder: (dest: string, intendedVehicle?: string, operation = 'NOP') =>
-    request<{ id: string; name: string; intendedVehicle?: string }>('/orders', {
-      method: 'POST',
-      body: JSON.stringify({
-        destinations: [{ locationName: dest, operation }],
-        ...(intendedVehicle ? { intendedVehicle } : {}),
-      }),
-    }),
+    submitOrder([{ locationName: dest, operation }], intendedVehicle),
 
   /** 调度内核算出的路线（和真正派单同一个路由器），只算不派 */
   routes: (vehicle: string, destinations: string[], source?: string) =>
@@ -174,14 +169,7 @@ export const bff = {
 
   /** 开到一个点（让行等场景），不经过库位 */
   createPointOrder: (point: string, intendedVehicle: string) =>
-    request<{ id: string; name: string }>('/orders', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: `Yield-${intendedVehicle}-${Date.now()}`,
-        destinations: [{ locationName: point, operation: 'MOVE' }],
-        intendedVehicle,
-      }),
-    }),
+    submitOrder([{ locationName: point, operation: 'MOVE' }], intendedVehicle, true),
 
   reconcile: () =>
     request<{ diffs: { order: string; issue: string; action: string }[] }>(
@@ -189,17 +177,15 @@ export const bff = {
       { method: 'POST' },
     ),
 
-  /** 内核重启后丢失的订单不再下发，在账本里关闭 */
-  reconcileDiscard: () =>
-    request<{ closed: string[]; count: number }>('/orders/reconcile/discard', { method: 'POST' }),
+  reconcileDiscard: (orders: string[]) =>
+    request<{ closed: string[]; count: number }>('/orders/reconcile/discard', {
+      method: 'POST', body: JSON.stringify({ orders }),
+    }),
 
-  reconcileApply: (orders?: string[]) =>
-    request<{ applied: { order: string; result: string }[]; count: number }>(
+  reconcileApply: (orders: string[]) =>
+    request<{ count: number; replayed_count: number; failed_count: number; dispatch_pending: boolean }>(
       '/orders/reconcile/apply',
-      {
-        method: 'POST',
-        body: JSON.stringify(orders?.length ? { orders } : {}),
-      },
+      { method: 'POST', body: JSON.stringify({ orders }) },
     ),
 
   approvals: (status = 'pending') => request<ApprovalRow[]>(`/approvals?status=${status}`),
@@ -313,8 +299,13 @@ export const bff = {
     request<{ ok: boolean }>('/integration/vda5050/onboard', { method: 'POST', body: JSON.stringify(body) }),
   vdaRemove: (name: string) =>
     request<{ ok: boolean }>(`/integration/vda5050/vehicles/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  resyncPosition: (name: string) =>
+    request<{ name: string; currentPosition: string | null }>(
+      `/vehicles/${encodeURIComponent(name)}/resync`,
+      { method: 'POST' },
+    ),
   vdaTestDrive: (name: string) =>
-    request<{ order: string; from: string; to: string }>(
+    request<{ order: string; from: string; to: string; dispatch_pending?: boolean }>(
       `/integration/vda5050/vehicles/${encodeURIComponent(name)}/test-drive`,
       { method: 'POST' },
     ),
@@ -360,7 +351,7 @@ export const bff = {
     request<{ id: string; status: string }>(`/alarms/${id}/ack`, { method: 'POST' }),
 
   /** 订单列表（账本为准，内核重启不丢） */
-  orderList: (params: { status?: string; q?: string; limit?: number; before?: string }) => {
+  orderList: (params: { status?: string; q?: string; limit?: number; before?: string; before_name?: string }) => {
     const qs = new URLSearchParams()
     for (const [k, v] of Object.entries(params)) if (v) qs.set(k, String(v))
     return request<{ items: OrderRow[]; more: boolean; counts: Record<'active' | 'finished' | 'failed' | 'withdrawn', number> }>(
@@ -371,11 +362,7 @@ export const bff = {
   orderDetail: (name: string) => request<OrderDetail>(`/orders/${encodeURIComponent(name)}/detail`),
 
   /** 多站任务：依次到每个目的地并执行对应操作 */
-  createTask: (stops: { locationName: string; operation: string }[], intendedVehicle?: string) =>
-    request<{ id: string; name: string }>('/orders', {
-      method: 'POST',
-      body: JSON.stringify({ destinations: stops, ...(intendedVehicle ? { intendedVehicle } : {}) }),
-    }),
+  createTask: submitOrder,
 
   templates: () =>
     request<{ id: string; name: string; payload: { destinations: unknown[] }; created_at: string }[]>(

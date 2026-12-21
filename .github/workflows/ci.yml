@@ -31,10 +31,14 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv sync
+      - run: uv sync --locked
       - name: Lint
         run: uv run ruff check app tests
+      - name: Type-check
+        run: uv run mypy app
       - name: Tests
+        env:
+          RCS_TEST_POSTGRES_URL: postgresql+asyncpg://opentcs:opentcs@127.0.0.1:5432/opentcs
         run: uv run pytest -q
       - name: Alembic migrations (PostgreSQL)
         env:
@@ -65,3 +69,13 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Type-check + build
         run: pnpm build
+      - name: Browser regression tests (mock API)
+        env:
+          E2E_BASE_URL: http://127.0.0.1:4173
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm exec vite preview --host 127.0.0.1 --port 4173 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl --fail --retry 15 --retry-connrefused --retry-delay 1 "$E2E_BASE_URL/" > /dev/null
+          pnpm exec playwright test tests/reliability.spec.ts

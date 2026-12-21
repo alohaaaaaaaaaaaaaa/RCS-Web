@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -54,7 +55,7 @@ async def proxy_get(
 
 
 @router.post("/realtime/ticket")
-async def realtime_ticket(user: CurrentUser) -> dict:
+async def realtime_ticket(user: CurrentUser) -> dict[str, Any]:
     return {"ticket": issue_realtime_ticket(user.id), "ttl_s": 30}
 
 
@@ -72,7 +73,7 @@ async def events(
 
     settings = get_settings()
 
-    async def gen():
+    async def gen() -> AsyncIterator[dict[str, str]]:
         headers = {"Accept": "text/event-stream"}
         if settings.kernel_api_key:
             headers["X-Api-Access-Key"] = settings.kernel_api_key

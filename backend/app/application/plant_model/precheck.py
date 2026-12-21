@@ -200,7 +200,7 @@ def compile_model(draft_payload: dict[str, Any]) -> dict[str, Any]:
     另外：path/point/location 的 layout（layerId 等）与包络（key/vertices）按 v1 形状保留。
     """
 
-    def _triple(pos: dict | None) -> dict[str, float]:
+    def _triple(pos: dict[str, Any] | None) -> dict[str, float]:
         pos = pos or {}
         return {
             "x": float(pos.get("x", 0)),
@@ -219,8 +219,8 @@ def compile_model(draft_payload: dict[str, Any]) -> dict[str, Any]:
             out.append({"name": str(name), "value": str(it["value"])})
         return out
 
-    def _envelopes(items: Any) -> list[dict]:
-        out: list[dict] = []
+    def _envelopes(items: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
         for env in items or []:
             if not isinstance(env, dict):
                 continue
@@ -308,7 +308,13 @@ def compile_model(draft_payload: dict[str, Any]) -> dict[str, Any]:
             "locked": bool(loc.get("locked", False)),
             "properties": _props(loc.get("properties")),
             "links": [
-                {"pointName": ln["pointName"]}
+                {
+                    "pointName": ln["pointName"],
+                    **(
+                        {"allowedOperations": [str(op) for op in ln["allowedOperations"]]}
+                        if ln.get("allowedOperations") else {}
+                    ),
+                }
                 for ln in loc.get("links") or []
                 if isinstance(ln, dict) and ln.get("pointName")
             ],

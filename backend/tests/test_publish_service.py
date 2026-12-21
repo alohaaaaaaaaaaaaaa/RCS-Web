@@ -6,9 +6,10 @@ import copy
 import uuid
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.persistence.models import Map, MapVersion, Site, User
+from app.adapters.persistence.models import AuditLog, Map, MapVersion, Site, User
 from app.application.publish.service import PublishError, PublishService
 
 
@@ -44,7 +45,10 @@ class FakeKernel:
         self.model: dict | None = None
         self.orders: list[dict] = []
         self.vehicles: list[dict] = [
-            {"name": "V1", "currentPosition": "A", "integrationLevel": "TO_BE_UTILIZED"}
+            {
+                "name": "V1", "currentPosition": "A", "paused": False,
+                "integrationLevel": "TO_BE_UTILIZED",
+            }
         ]
         self.paused: list[str] = []
         self.resumed: list[str] = []
@@ -76,9 +80,11 @@ class FakeKernel:
 
     async def pause_vehicle(self, name):
         self.paused.append(name)
+        next(v for v in self.vehicles if v["name"] == name)["paused"] = True
 
     async def resume_vehicle(self, name):
         self.resumed.append(name)
+        next(v for v in self.vehicles if v["name"] == name)["paused"] = False
 
     async def set_integration_level(self, name, level):
         self.integration_levels.append((name, level))
@@ -126,7 +132,7 @@ async def make_job(session, fake, version, **kw):
     return svc, job
 
 
-async def test_happy_path(session, ):
+async def test_happy_path(session):
     fake = FakeKernel()
     m = await setup_map(session)
     v = await add_version(session, m, 1, payload())
@@ -134,6 +140,9 @@ async def test_happy_path(session, ):
     await svc.execute(job.id)
     await session.refresh(job)
     assert job.state == "ACTIVE"
+    audit = await session.scalar(select(AuditLog).where(AuditLog.target_id == str(job.id)))
+    assert audit.ok and audit.action == "publish.active"
+    assert audit.after["version_id"] == str(v.id)
     assert fake.model is not None
     assert {p["name"] for p in fake.model["points"]} == {"A", "B"}
     assert fake.paused == ["V1"]
@@ -185,7 +194,7 @@ async def test_quiesce_timeout(session):
 
 async def test_vehicle_position_missing_does_not_block_map_publish(session):
     fake = FakeKernel()
-    fake.vehicles = [{"name": "V1", "currentPosition": "GhostPoint"}]
+    fake.vehicles[0]["currentPosition"] = "GhostPoint"
     m = await setup_map(session)
     v = await add_version(session, m, 1, payload())
     # 地图和车辆解耦：地图可以发布，车辆就位是发布后的独立事项。
@@ -215,7 +224,8 @@ async def test_verify_failure_rolls_back(session):
 
     async def tampered_get():
         got = copy.deepcopy(fake.model)
-        got["points"] = got["points"][:1]
+        if len(fake.puts) == 2:
+            got["points"] = got["points"][:1]
         return got
 
     fake.get_plant_model = tampered_get  # type: ignore[assignment]
@@ -225,6 +235,9 @@ async def test_verify_failure_rolls_back(session):
     await session.refresh(job2)
     assert job2.state == "ROLLED_BACK"
     # 内核模型应回滚到 v1 的完整两点
+    audit = await session.scalar(select(AuditLog).where(AuditLog.target_id == str(job2.id)))
+    assert not audit.ok and audit.action == "publish.rolled_back"
+    assert audit.after["rollback_to_version_id"] == str(v1.id)
     assert {p["name"] for p in fake.model["points"]} == {"A", "B"}
 
 
@@ -351,14 +364,10 @@ async def test_first_publish_verify_failure_restores_pre_publish_model(session):
     svc, job = await make_job(session, fake, v)
 
     original_get = fake.get_plant_model
-    calls = 0
 
     async def tampered_get():
-        nonlocal calls
-        calls += 1
         got = await original_get()
-        # call 1: _current_vehicles; call 2: pre-publish snapshot; call 3: verify
-        if calls >= 3:
+        if len(fake.puts) == 1:
             got["points"] = got["points"][:1]
         return got
 
@@ -372,3 +381,148 @@ async def test_first_publish_verify_failure_restores_pre_publish_model(session):
     assert fake.model is not None
     assert fake.model["name"] == "Seed"
     assert {p["name"] for p in fake.model["points"]} == {"A", "B"}
+
+
+async def test_timeout_with_active_version_never_rewrites_model(session):
+    fake = FakeKernel()
+    m = await setup_map(session)
+    v1 = await add_version(session, m, 1, payload())
+    svc, live = await make_job(session, fake, v1)
+    await svc.execute(live.id)
+    v2 = await add_version(session, m, 2, {**payload(), "name": "New"})
+    svc, job = await make_job(session, fake, v2, timeout=0)
+    fake.orders = [{"name": "O1", "state": "BEING_PROCESSED"}]
+    with pytest.raises(PublishError, match="静默窗口"):
+        await svc.execute(job.id)
+    assert live.state == "ACTIVE" and job.state == "FAILED"
+    audit = await session.scalar(select(AuditLog).where(AuditLog.target_id == str(job.id)))
+    assert not audit.ok and audit.action == "publish.failed" and "静默窗口" in audit.reason
+    assert len(fake.puts) == 1
+    assert fake.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"
+
+
+@pytest.mark.parametrize("mode", ["rejected", "not_applied"])
+async def test_pause_failure_aborts_before_put_and_restores_partial_pause(
+    session, monkeypatch, mode
+):
+    monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
+    fake = FakeKernel()
+    fake.model = payload()
+    fake.vehicles.extend([
+        {"name": "V2", "paused": False, "integrationLevel": "TO_BE_RESPECTED"},
+        {"name": "V3", "paused": True, "integrationLevel": "TO_BE_RESPECTED"},
+    ])
+    m = await setup_map(session)
+    version = await add_version(session, m, 1, payload())
+    svc, job = await make_job(session, fake, version)
+    original_pause = fake.pause_vehicle
+
+    async def fail_second(name):
+        if name == "V2":
+            if mode == "rejected":
+                raise RuntimeError("pause rejected")
+            return
+        await original_pause(name)
+
+    fake.pause_vehicle = fail_second
+    with pytest.raises(PublishError, match="暂停"):
+        await svc.execute(job.id)
+    assert fake.puts == [] and job.state == "FAILED"
+    assert fake.resumed == ["V1"]
+    assert [v["paused"] for v in fake.vehicles] == [False, False, True]
+
+
+async def test_operator_pauses_survive_kernel_reset(session):
+    fake = FakeKernel()
+    fake.vehicles[0]["paused"] = True
+    original_put = fake.put_plant_model
+
+    async def reset_pauses(model):
+        await original_put(model)
+        fake.vehicles[0]["paused"] = False
+
+    fake.put_plant_model = reset_pauses
+    m = await setup_map(session)
+    v = await add_version(session, m, 1, payload())
+    svc, job = await make_job(session, fake, v)
+    await svc.execute(job.id)
+    assert job.state == "ACTIVE"
+    assert fake.vehicles[0]["paused"] is True
+    assert fake.resumed == [] and fake.paused == ["V1"]
+    assert fake.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"
+
+
+async def test_new_order_during_pause_cancels_before_put(session):
+    fake = FakeKernel()
+    fake.model = payload()
+    original = fake.pause_vehicle
+
+    async def add_order(name):
+        await original(name)
+        fake.orders.append({"name": "O2", "state": "ACTIVE"})
+
+    fake.pause_vehicle = add_order
+    m = await setup_map(session)
+    version = await add_version(session, m, 1, payload())
+    svc, job = await make_job(session, fake, version)
+    with pytest.raises(PublishError, match="在途订单"):
+        await svc.execute(job.id)
+    assert fake.puts == [] and fake.resumed == ["V1"]
+    assert job.state == "FAILED"
+
+
+def test_verify_handles_kernel_numeric_types_and_operation_sets():
+    expected = payload()
+    expected["points"][0]["position"]["x"] = 31000.0
+    expected["locations"][0]["position"]["x"] = 31000.0
+    actual = copy.deepcopy(expected)
+    actual["points"][0]["position"]["x"] = 31000
+    actual["locations"][0]["position"]["x"] = 31000
+    actual["locations"][0]["links"][0]["allowedOperations"] = []
+    assert PublishService._verify(expected, actual)["ok"]
+    actual["locations"][0]["links"][0]["allowedOperations"] = ["LOAD", "UNLOAD"]
+    assert not PublishService._verify(expected, actual)["ok"]
+    expected["locations"][0]["links"][0]["allowedOperations"] = ["UNLOAD", "LOAD"]
+    assert PublishService._verify(expected, actual)["ok"]
+    actual["points"][0]["position"]["x"] += 1
+    assert not PublishService._verify(expected, actual)["ok"]
+
+
+async def test_create_job_without_commit_can_roll_back(session):
+    from app.adapters.persistence.models import PublishJob
+
+    m = await setup_map(session)
+    version = await add_version(session, m, 1, payload())
+    _, job = await make_job(session, FakeKernel(), version, commit=False)
+    job_id = job.id
+    assert job_id is not None
+    await session.rollback()
+    assert await session.get(PublishJob, job_id) is None
+
+
+async def test_ignored_level_restore_keeps_job_recoverable_without_republishing(
+    session, monkeypatch
+):
+    from app.application.publish.worker import recover_stale_jobs
+
+    monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
+    kernel = FakeKernel()
+    m = await setup_map(session)
+    version = await add_version(session, m, 1, payload())
+    svc, job = await make_job(session, kernel, version)
+    original = kernel.set_integration_level
+
+    async def ignored(name, level):
+        pass
+
+    kernel.set_integration_level = ignored
+    with pytest.raises(PublishError, match="集成等级核对失败.*V1"):
+        await svc.execute(job.id)
+    await session.refresh(job)
+    assert job.state == "VERIFYING" and job.pre_publish_model
+    assert "V1" in job.error
+    kernel.set_integration_level = original
+    assert await recover_stale_jobs(session, kernel, "w2") == 1
+    assert job.state == "ACTIVE" and job.error is None
+    assert len(kernel.puts) == 1
+    assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"

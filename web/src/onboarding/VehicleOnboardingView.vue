@@ -172,6 +172,7 @@ function summary(v: VdaVehicleInfo): { tone: Tone; label: string; text: string }
   if (kernel.tone === 'busy' || kernel.tone === 'muted') return { tone: 'busy', label: tr('vehicles.summary.connecting'), text: kernel.text }
   if (kernel.tone === 'warn') return { tone: 'warn', label: tr('vehicles.summary.notDispatch'), text: kernel.text }
   if (align.tone === 'err') return { tone: 'warn', label: tr('vehicles.summary.notAligned'), text: align.text }
+  if (!v.current_position) return { tone: 'warn', label: tr('vehicles.positionUnknown'), text: route.text }
   if (route.tone === 'err') return { tone: 'warn', label: tr('vehicles.summary.notAligned'), text: route.text }
   const where = v.current_position ? tr('vehicles.atPoint', { point: v.current_position }) : tr('vehicles.positionUnknown')
   if (v.transport_order) return { tone: 'ok', label: tr('vehicles.summary.executing'), text: tr('vehicles.executingText', { where }) }
@@ -210,6 +211,36 @@ async function copy(text: string) {
   }
 }
 
+const resyncing = ref(false)
+function confirmResync(name: string) {
+  if (resyncing.value) return
+  confirm.warning({
+    title: tr('vehicles.resyncTitle', { name }),
+    content: tr('vehicles.resyncWarning'),
+    positiveText: tr('vehicles.resyncConfirm'),
+    negativeText: tr('common.cancel'),
+    onPositiveClick: async () => {
+      if (resyncing.value) return
+      const current = fleet.value.find((v) => v.name === name)
+      if (!current || current.current_position || current.transport_order) {
+        message.warning(tr('vehicles.resyncChanged'))
+        return
+      }
+      resyncing.value = true
+      try {
+        const result = await bff.resyncPosition(name)
+        if (result.currentPosition) message.success(tr('vehicles.resyncDone', { name, point: result.currentPosition }))
+        else message.warning(tr('vehicles.resyncPending', { name }))
+      } catch (error) {
+        message.error(friendlyError(error))
+      } finally {
+        await refresh()
+        resyncing.value = false
+      }
+    },
+  })
+}
+
 function removeVehicle(v: VdaVehicleInfo) {
   const stillTalking = alive(heardOf(v))
   confirm.warning({
@@ -244,14 +275,20 @@ interface DriveRun {
 }
 const drives = ref<Record<string, DriveRun>>({})
 const driveTimers: Record<string, number> = {}
+const startingDrives = ref(new Set<string>())
 
 async function testDrive(v: VdaVehicleInfo) {
+  if (startingDrives.value.has(v.name) || drives.value[v.name]?.state === 'running') return
+  startingDrives.value.add(v.name)
   try {
     const r = await bff.vdaTestDrive(v.name)
+    if (r.dispatch_pending) message.warning(tr('vehicles.drivePending', { order: r.order }))
     drives.value[v.name] = { state: 'running', order: r.order, from: r.from, to: r.to, startedAt: Date.now() }
     pollDrive(v.name)
   } catch (e) {
     message.error(friendlyError(e))
+  } finally {
+    startingDrives.value.delete(v.name)
   }
 }
 
@@ -553,10 +590,18 @@ onBeforeUnmount(() => {
               {{ tr('vehicles.detail.participate') }}
             </button>
             <button
+              v-if="c.key === 'align' && !opened.current_position"
+              class="sm"
+              :disabled="resyncing || !!opened.transport_order"
+              @click="confirmResync(opened.name)"
+            >
+              {{ tr('vehicles.resync') }}
+            </button>
+            <button
               v-if="c.key === 'drive' && c.tone !== 'busy'"
               class="sm"
               :class="{ primary: c.tone === 'muted' }"
-              :disabled="summary(opened).label !== tr('vehicles.summary.ready')"
+              :disabled="startingDrives.has(opened.name) || summary(opened).label !== tr('vehicles.summary.ready')"
               :title="summary(opened).label !== tr('vehicles.summary.ready') ? tr('vehicles.detail.readyOnly') : ''"
               @click="testDrive(opened)"
             >

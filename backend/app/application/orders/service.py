@@ -4,7 +4,8 @@ M3 骨架：
   - record_order：下单时写账本 + 事件
   - sync_state：把 kernel 侧状态映射为账本状态，追加事件
   - reconcile：kernel 重启后按对账矩阵处理（S4 结论）
-    * 账本未完成 & kernel 无 → 重放（需要调用方 recreate）
+    * 已确认建单，账本未完成 & kernel 无 → 允许重放
+    * 建单结果待核实 & kernel 无 → 只提示核实，禁止重放
     * 账本 FINISHED & kernel 在跑 → 撤回 kernel
     * 账本未完成 & kernel 已终态 → 以 kernel 为准 + 告警事件
     * 无账本 & kernel 有 → 异常记录
@@ -12,16 +13,29 @@ M3 骨架：
 
 from __future__ import annotations
 
-import contextlib
+import logging
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime
+from typing import Any, NamedTuple
 
-from sqlalchemy import select
+from sqlalchemy import JSON, ColumnElement, String, any_, false, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import OrderEvent, OrderLedger
+from app.application.audit.service import AuditService
 from app.application.orders.notify import dispatch as dispatch_webhook
+from app.core.model_lock import order_submission_lock
+
+logger = logging.getLogger("rcsweb.orders")
+
+
+class DuplicateOrderName(ValueError):
+    """订单名属于另一份请求。"""
+
 
 # kernel 状态 → 账本状态
 _KERNEL_TO_LEDGER = {
@@ -36,6 +50,24 @@ _KERNEL_TO_LEDGER = {
 }
 
 _FINAL = ("FINISHED", "WITHDRAWN", "FAILED")
+OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING")
+
+
+class LedgerStatus(NamedTuple):
+    id: uuid.UUID
+    state: str
+
+
+def kernel_name_filter(session: AsyncSession, names: Collection[str]) -> ColumnElement[bool]:
+    """内核订单快照可能超过驱动的参数上限。大名单只绑定一个数组或 JSON 参数。"""
+    if not names:
+        return false()
+    if len(names) <= 400:  # 同一页可同时筛选活跃订单和匹配车辆，兼容 SQLite 999 参数
+        return OrderLedger.kernel_name.in_(names)
+    if session.get_bind().dialect.name == "postgresql":
+        return OrderLedger.kernel_name == any_(literal(list(names), type_=ARRAY(String())))
+    values = func.json_each(literal(list(names), type_=JSON())).table_valued("value")
+    return OrderLedger.kernel_name.in_(select(values.c.value))
 
 
 def _iso(dt: object) -> str:
@@ -48,9 +80,15 @@ def _iso(dt: object) -> str:
 
 
 class OrderLedgerService:
-    def __init__(self, session: AsyncSession, gateway: KernelGateway) -> None:
+    def __init__(self, session: AsyncSession, gateway: KernelGateway | None = None) -> None:
         self._session = session
-        self._gateway = gateway
+        self._client = gateway
+
+    @property
+    def _gateway(self) -> KernelGateway:
+        if self._client is None:
+            raise RuntimeError("操作内核需要提供 KernelGateway")
+        return self._client
 
     async def find_by_idempotency(
         self, site_id: uuid.UUID, idempotency_key: str
@@ -69,9 +107,11 @@ class OrderLedgerService:
         self,
         site_id: uuid.UUID,
         name: str,
-        payload: dict,
+        payload: dict[str, Any],
         created_by: uuid.UUID | None = None,
         idempotency_key: str | None = None,
+        *,
+        commit: bool = True,
     ) -> tuple[OrderLedger, bool]:
         """记账；幂等键重复时返回已有记录（reused=True，不重复下单）。"""
         if idempotency_key:
@@ -87,11 +127,114 @@ class OrderLedgerService:
             created_by=created_by,
             idempotency_key=idempotency_key,
         )
-        self._session.add(ledger)
-        await self._session.flush()
+        try:
+            # 并发请求可能一起查不到记录。由数据库唯一索引决定哪一个获得下发权。
+            async with self._session.begin_nested():
+                self._session.add(ledger)
+                await self._session.flush()
+        except IntegrityError:
+            if idempotency_key:
+                existing = await self.find_by_idempotency(site_id, idempotency_key)
+                if existing is not None:
+                    return existing, True
+            if await self._session.scalar(
+                select(OrderLedger.id).where(OrderLedger.kernel_name == name)
+            ):
+                raise DuplicateOrderName(f"订单名 {name} 已存在") from None
+            raise
         await self._append_event(ledger, "created", {"payload": payload})
-        await self._session.commit()
+        if commit:
+            await self._session.commit()
         return ledger, False
+
+    async def submit(
+        self,
+        site_id: uuid.UUID,
+        name: str,
+        payload: dict[str, Any],
+        created_by: uuid.UUID,
+        idempotency_key: str | None,
+    ) -> tuple[OrderLedger, bool, str | None]:
+        """单笔和批量共用。调用方持有模型读锁，确认建单后再单独触发调度。"""
+        ledger, reused = await self.record_order(
+            site_id, name, payload, created_by, idempotency_key, commit=False
+        )
+        if reused:
+            return ledger, True, await self.check_reuse(ledger)
+
+        # 先持久化待确认状态，避免进程在 POST 前后退出时被对账误判为可重放。
+        ledger.state = "RECONCILING"
+        audit = await AuditService(self._session).record(
+            site_id, "order.created", "order", name, actor=created_by, ok=False,
+            reason="等待内核确认建单",
+        )
+        await self._session.commit()
+        error = await self._submit_reserved(ledger)
+        audit.ok = error is None
+        audit.reason = error or ""
+        await self._session.commit()
+        return ledger, False, error
+
+    async def _read_kernel_state(self, name: str) -> str | None:
+        try:
+            order = await self._gateway.get_transport_order(name)
+        except Exception as exc:
+            logger.warning("cannot confirm order %s: %s", name, exc)
+            return None
+        if not order or order.get("name") != name:
+            return None
+        return order.get("state")
+
+    async def create_and_confirm(self, name: str, payload: dict[str, Any]) -> str | None:
+        """同一订单名只发一次 POST。超时、断连和 5xx 无法证明建单失败。"""
+        try:
+            response = await self._gateway.create_transport_order(name, payload)
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            logger.warning("create order %s failed: %s", name, exc)
+            if status is not None and 400 <= status < 500 and status not in (408, 409):
+                return "FAILED"
+            return await self._read_kernel_state(name)
+        return (response or {}).get("state") or "ACTIVE"
+
+    async def _submit_reserved(self, ledger: OrderLedger) -> str | None:
+        state = await self.create_and_confirm(ledger.kernel_name, ledger.payload)
+        # SSE 可能先于 POST 返回，不能用迟到的结果覆盖已推进的账本状态。
+        await self._session.refresh(ledger, with_for_update=True)
+        if ledger.state == "RECONCILING" and state and state in _KERNEL_TO_LEDGER:
+            if _KERNEL_TO_LEDGER[state] == "CREATED":
+                # 保持既有事件流约定，普通建单只有 created，无多余状态通知。
+                ledger.state = "CREATED"
+            else:
+                await self._transition(ledger, _KERNEL_TO_LEDGER[state], state)
+        await self._session.commit()
+        return self._submission_error(ledger)
+
+    @staticmethod
+    def _submission_error(ledger: OrderLedger) -> str | None:
+        if ledger.state == "RECONCILING":
+            return f"订单 {ledger.kernel_name} 建单结果待核实，请勿重复下单"
+        if ledger.state in ("FAILED", "WITHDRAWN"):
+            return f"订单 {ledger.kernel_name} 状态为 {ledger.state}，未重新下发"
+        return None
+
+    async def check_reuse(self, ledger: OrderLedger) -> str | None:
+        """重试仅核实已有订单，不能把失败、丢失或待确认的任务返回成成功。"""
+        if ledger.state not in _FINAL:
+            state = await self._read_kernel_state(ledger.kernel_name)
+            if not state or state not in _KERNEL_TO_LEDGER:
+                return f"订单 {ledger.kernel_name} 建单结果待核实，请勿重复下单"
+            await self.sync_state(ledger.id, state)
+        return self._submission_error(ledger)
+
+    async def trigger_dispatcher(self) -> bool:
+        """返回是否已触发。内核已接单，调度请求失败不能将账本置为终态。"""
+        try:
+            await self._gateway.trigger_dispatcher()
+        except Exception as exc:
+            logger.warning("orders accepted, dispatcher trigger failed: %s", exc)
+            return False
+        return True
 
     async def sync_state(
         self, order_id: uuid.UUID, kernel_state: str, *, operator: bool = False
@@ -154,45 +297,40 @@ class OrderLedgerService:
             },
         )
 
-    async def list_open(self, site_id: uuid.UUID) -> list[OrderLedger]:
-        return list(
-            (
-                await self._session.execute(
-                    select(OrderLedger).where(
-                        OrderLedger.site_id == site_id,
-                        OrderLedger.state.notin_(_FINAL),
-                    )
-                )
-            ).scalars()
+    async def current_states(
+        self, site_id: uuid.UUID, kernel_names: Collection[str]
+    ) -> dict[str, LedgerStatus]:
+        """监控和对账只关心未结订单，以及内核仍保留的终态订单。"""
+        rows = await self._session.execute(
+            select(OrderLedger.id, OrderLedger.kernel_name, OrderLedger.state).where(
+                OrderLedger.site_id == site_id,
+                or_(
+                    OrderLedger.state.in_(OPEN_STATES),
+                    kernel_name_filter(self._session, kernel_names),
+                ),
+            )
         )
+        return {name: LedgerStatus(order_id, state) for order_id, name, state in rows}
 
-    async def reconcile(self, site_id: uuid.UUID) -> dict:
+    async def reconcile(self, site_id: uuid.UUID) -> dict[str, Any]:
         """对账（S4）：返回差异清单与建议动作。不自动重放（需人工/上层确认）。"""
         kernel_orders = {
-            o.get("name"): o.get("state")
+            str(o["name"]): o.get("state")
             for o in await self._gateway.list_transport_orders()
             # 内核自己生成的停车 / 充电单不属于账本，不算差异
-            if str(o.get("type", "")).lower() not in ("park", "charge")
+            if o.get("name") and str(o.get("type", "")).lower() not in ("park", "charge")
             and not str(o.get("name", "")).startswith(("Park-", "Recharge-"))
         }
-        ledger_orders = {
-            o.kernel_name: o
-            for o in (
-                await self._session.execute(
-                    select(OrderLedger).where(OrderLedger.site_id == site_id)
-                )
-            ).scalars()
-        }
+        ledger_orders = await self.current_states(site_id, kernel_orders.keys())
+        ledger_count = await self._session.scalar(
+            select(func.count()).select_from(OrderLedger).where(OrderLedger.site_id == site_id)
+        )
 
-        diffs: list[dict] = []
+        diffs: list[dict[str, Any]] = []
         for name, ledger in ledger_orders.items():
             kernel_state = kernel_orders.get(name)
             if ledger.state in _FINAL:
-                if kernel_state is not None and kernel_state not in (
-                    "FINISHED",
-                    "WITHDRAWN",
-                    "FAILED",
-                ):
+                if kernel_state is not None and _KERNEL_TO_LEDGER.get(kernel_state) not in _FINAL:
                     diffs.append(
                         {
                             "order": name,
@@ -201,7 +339,10 @@ class OrderLedgerService:
                         }
                     )
                 continue
-            if kernel_state is None:
+            if ledger.state == "RECONCILING" and kernel_state is None:
+                diffs.append({"order": name, "issue": "submission_unconfirmed",
+                              "action": "verify", "kernel_state": None})
+            elif kernel_state is None:
                 diffs.append({"order": name, "issue": "ledger_open_kernel_missing",
                               "action": "replay", "kernel_state": None})
             elif _KERNEL_TO_LEDGER.get(kernel_state) in _FINAL:
@@ -217,40 +358,61 @@ class OrderLedgerService:
                               "action": "adopt_with_alert", "kernel_state": kernel_state})
         return {
             "diffs": diffs,
-            "ledger_count": len(ledger_orders),
+            "ledger_count": ledger_count,
             "kernel_count": len(kernel_orders),
         }
 
     async def apply_reconcile(
         self, site_id: uuid.UUID, only_orders: set[str] | None = None
-    ) -> dict:
+    ) -> dict[str, Any]:
         """执行对账动作（S4 结论落地）：重放 / 撤回 / 采纳。
 
         ``only_orders`` 用于 UI 的“重新下发丢失订单”：只处理指定订单的差异，
         不要把其它对账差异（撤回、采纳内核独有单）一并执行。
         """
+        async with order_submission_lock(self._session):
+            return await self._apply_locked(site_id, only_orders)
+
+    async def _apply_locked(
+        self, site_id: uuid.UUID, only_orders: set[str] | None
+    ) -> dict[str, Any]:
         result = await self.reconcile(site_id)
-        applied: list[dict] = []
-        replayed = False
+        applied: list[dict[str, Any]] = []
+        replayed = failed = 0
         for diff in result["diffs"]:
             name = diff["order"]
             if only_orders is not None and name not in only_orders:
                 continue
             action = diff["action"]
             try:
+                if action == "verify":
+                    # POST 结果不明，没有新的内核证据前不得再次 POST。
+                    continue
                 if action == "replay":
                     ledger = (
                         await self._session.execute(
                             select(OrderLedger).where(
                                 OrderLedger.kernel_name == name,
                                 OrderLedger.site_id == site_id,
-                            )
+                            ).with_for_update().execution_options(populate_existing=True)
                         )
                     ).scalars().first()
-                    if ledger is None:
+                    if ledger is None or ledger.state in (*_FINAL, "RECONCILING"):
                         continue
-                    await self._gateway.create_transport_order(name, ledger.payload)
-                    replayed = True
+                    # 对账快照可能已过时，例如另一名操作员已经重放了同一订单。
+                    try:
+                        await self._gateway.get_transport_order(name)
+                    except Exception as exc:
+                        if getattr(exc, "status", None) != 404:
+                            raise
+                    else:
+                        continue
+                    ledger.state = "RECONCILING"
+                    await self._session.commit()
+                    error = await self._submit_reserved(ledger)
+                    if error:
+                        raise RuntimeError(error)
+                    replayed += 1
                     applied.append({**diff, "result": "replayed"})
                 elif action == "withdraw_kernel_order":
                     await self._gateway.withdraw_order(name)
@@ -283,11 +445,15 @@ class OrderLedgerService:
                     await self._append_adopted(site_id, name, diff.get("kernel_state") or "CREATED")
                     applied.append({**diff, "result": "adopted_with_alert"})
             except Exception as e:
+                failed += 1
                 applied.append({**diff, "result": f"error: {e}"})
-        if replayed:
-            with contextlib.suppress(Exception):
-                await self._gateway.trigger_dispatcher()
-        return {"applied": applied, "count": len(applied)}
+        return {
+            "applied": applied,
+            "count": len(applied) - failed,
+            "failed_count": failed,
+            "replayed_count": replayed,
+            "dispatch_pending": replayed > 0 and not await self.trigger_dispatcher(),
+        }
 
     async def _append_adopted(self, site_id: uuid.UUID, name: str, kernel_state: str) -> None:
         ledger = OrderLedger(
@@ -318,7 +484,7 @@ class OrderLedgerService:
         )
 
     async def _append_event(
-        self, ledger: OrderLedger, event_type: str, payload: dict
+        self, ledger: OrderLedger, event_type: str, payload: dict[str, Any]
     ) -> OrderEvent:
         seq = (
             await self._session.execute(

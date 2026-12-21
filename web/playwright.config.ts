@@ -10,6 +10,7 @@ export default defineConfig({
     '**/map-template.spec.ts',
     '**/ops-tabs.spec.ts',
     '**/e2e.spec.ts',
+    '**/reliability.spec.ts',
   ],
   timeout: 90_000,
   expect: { timeout: 15_000 },

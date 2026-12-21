@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from starlette.datastructures import MutableHeaders
+from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 HEADER = "X-Request-ID"
@@ -43,5 +44,5 @@ class RequestContextMiddleware:
         await self.app(scope, receive, send_wrapper)
 
 
-def get_request_id(request) -> str:
+def get_request_id(request: Request) -> str:
     return getattr(request.state, "request_id", "") or "-"

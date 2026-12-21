@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,7 +36,7 @@ async def list_alarms(
     _perm: Annotated[User, Depends(require_permission("alarm:read"))],
     status: str | None = None,
     limit: int = 200,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     site_id = await _site_id(session)
     rows = await AlarmService(session).list(site_id, status=status, limit=min(limit, 500))
     return [
@@ -61,7 +61,7 @@ async def ack_alarm(
     session: SessionDep,
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("alarm:ack"))],
-) -> dict:
+) -> dict[str, Any]:
     row = await AlarmService(session).ack(alarm_id, user.id)
     if row is None:
         raise HTTPException(status_code=409, detail="告警不存在或已处理")

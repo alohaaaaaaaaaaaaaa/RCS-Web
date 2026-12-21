@@ -6,6 +6,11 @@ import {
   login as sharedLogin,
 } from '../shared/auth'
 
+export interface DraftRef {
+  draft_id: string
+  expected_lock_version: number
+}
+
 export interface BasemapAsset {
   asset_id: string
   sha256: string
@@ -84,7 +89,7 @@ export const bff = {
     mapId: string,
     payload: unknown,
     editor_meta: Record<string, unknown> = {},
-    expectedLockVersion?: number,
+    base?: DraftRef,
   ) =>
     request<{ id: string; revision: number; state: string; lock_version: number }>(
       `/maps/${mapId}/draft`,
@@ -93,7 +98,7 @@ export const bff = {
         body: JSON.stringify({
           payload,
           editor_meta,
-          ...(expectedLockVersion !== undefined ? { expected_lock_version: expectedLockVersion } : {}),
+          ...base,
         }),
       },
     ),
@@ -121,9 +126,10 @@ export const bff = {
       warnings: number
     }>(`/maps/${mapId}/route-check`, { method: 'POST' }),
 
-  submit: (mapId: string) =>
+  submit: (mapId: string, base: DraftRef) =>
     request<{ id: string; revision: number; sha256: string }>(`/maps/${mapId}/draft/submit`, {
       method: 'POST',
+      body: JSON.stringify(base),
     }),
 
   versions: (mapId: string) =>

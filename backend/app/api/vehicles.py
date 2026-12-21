@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+import asyncio
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -15,7 +16,7 @@ from app.adapters.persistence.models import User
 from app.application.audit.service import AuditService
 from app.core.db import get_session
 from app.core.deps import GatewayDep
-from app.core.model_lock import plant_model_write_lock
+from app.core.model_lock import ModelBusyError, order_submission_lock, plant_model_write_lock
 from app.core.rbac import require_permission
 from app.core.security import CurrentUser
 from app.core.site_context import SiteResolutionError, resolve_site
@@ -37,7 +38,7 @@ async def set_integration_level(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
     gateway: GatewayDep,
-) -> dict:
+) -> dict[str, Any]:
     """设置车辆集成等级（例如 loopback 演示车上线）。"""
     try:
         site = await resolve_site(session)
@@ -57,7 +58,10 @@ async def set_integration_level(
         )
 
     try:
-        await gateway.set_integration_level(name, body.level)
+        async with order_submission_lock(session):
+            await gateway.set_integration_level(name, body.level)
+    except ModelBusyError:
+        raise
     except Exception as e:
         if audit_row is not None:
             audit_row.ok = False
@@ -85,7 +89,7 @@ async def compute_routes(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("vehicle:read"))],
     gateway: GatewayDep,
-) -> dict:
+) -> dict[str, Any]:
     """让调度内核算出车辆到各目的地的路线（和真正派单时用同一个路由器），只算不派。"""
     model = await gateway.get_plant_model()
     links = {
@@ -103,7 +107,7 @@ async def compute_routes(
         routes = await gateway.compute_routes(name, points, body.source)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"调度内核算路线失败: {str(e)[:200]}") from e
-    best: dict[str, dict] = {}
+    best: dict[str, dict[str, Any]] = {}
     for r in routes:
         steps = r.get("steps") or []
         dest = owner.get(str(r.get("destinationPoint")), str(r.get("destinationPoint")))
@@ -127,14 +131,37 @@ async def resync_vehicle_position(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
     gateway: GatewayDep,
-) -> dict:
+) -> dict[str, Any]:
     """修复“位置不明”：点已释放但适配器不重报同一位置时，重 PUT 当前模型让车重新上报。"""
     from app.application.fleet.service import FleetError, FleetService
 
+    site = await resolve_site(session)
+    audit = await AuditService(session).record(
+        site.id, "vehicle.resync", "vehicle", name, actor=user.id
+    )
     try:
         async with plant_model_write_lock(session):
             await FleetService(gateway).resync(name)
-    except FleetError as e:
+            state = await gateway.get_vehicle(name)
+            # The VDA adapter may take a few reports to adopt the position after a PUT.
+            for _ in range(5):
+                if state.get("currentPosition"):
+                    break
+                await asyncio.sleep(0.4)
+                state = await gateway.get_vehicle(name)
+    except (FleetError, ModelBusyError) as e:
+        audit.ok = False
+        audit.reason = str(e)[:500]
+        await session.commit()
         raise HTTPException(status_code=409, detail=str(e)) from e
-    state = next((v for v in await gateway.list_vehicles() if v.get("name") == name), {})
-    return {"ok": True, "name": name, "currentPosition": state.get("currentPosition")}
+    except Exception as e:
+        audit.ok = False
+        audit.reason = str(e)[:500]
+        await session.commit()
+        raise HTTPException(status_code=502, detail="内核未能确认重同步结果，请核对现场") from e
+    position = state.get("currentPosition")
+    audit.after = {"currentPosition": position, "position_adopted": bool(position)}
+    if not position:
+        audit.reason = "已重新加载模型，车辆位置待确认"
+    await session.commit()
+    return {"ok": True, "name": name, **audit.after}

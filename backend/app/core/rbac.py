@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Annotated
 
 from fastapi import Depends, HTTPException
@@ -113,7 +114,7 @@ async def user_permissions(session: AsyncSession, user: User) -> set[str]:
     return set(rows)
 
 
-def require_permission(code: str):
+def require_permission(code: str) -> Callable[[User, AsyncSession], Awaitable[User]]:
     """FastAPI 依赖工厂：校验当前用户拥有指定权限点。"""
 
     async def _dep(

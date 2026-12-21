@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
+import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -47,7 +48,7 @@ def _dummy_hash() -> str:
 
 
 async def _audit_login(
-    session: AsyncSession, action: str, username: str, user_id, reason: str = ""
+    session: AsyncSession, action: str, username: str, user_id: uuid.UUID | None, reason: str = ""
 ) -> None:
     from app.application.audit.service import AuditService
     from app.core.site_context import resolve_site_or_none
@@ -120,7 +121,7 @@ class PreferencesBody(BaseModel):
 
 
 @router.get("/status")
-async def auth_status(session: Annotated[AsyncSession, Depends(get_session)]) -> dict:
+async def auth_status(session: Annotated[AsyncSession, Depends(get_session)]) -> dict[str, Any]:
     """未鉴权可查：系统是否已初始化（前端据此展示"初始化"或"登录"表单）。"""
     from sqlalchemy import func
 
@@ -134,7 +135,7 @@ async def login(
     request: Request,
     response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
-):
+) -> TokenResponse:
     key = _login_key(request, body.username)
     now = time.monotonic()
     if len(_login_fails) > 5000:  # 内存限速表封顶：清掉已过窗口的键
@@ -179,7 +180,7 @@ async def refresh(
     response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
     body: RefreshBody | None = None,
-):
+) -> TokenResponse:
     plain = (body.refresh_token if body else "") or request.cookies.get(REFRESH_COOKIE) or ""
     if not plain:
         raise HTTPException(status_code=401, detail="缺少刷新令牌")
@@ -203,7 +204,7 @@ async def logout(
     response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
     body: RefreshBody | None = None,
-) -> dict:
+) -> dict[str, Any]:
     plain = (body.refresh_token if body else "") or request.cookies.get(REFRESH_COOKIE) or ""
     if plain:
         await revoke(session, plain)
@@ -212,7 +213,7 @@ async def logout(
 
 
 @router.get("/me")
-async def me(user: CurrentUser) -> dict:
+async def me(user: CurrentUser) -> dict[str, Any]:
     return {
         "id": str(user.id),
         "username": user.username,
@@ -222,7 +223,7 @@ async def me(user: CurrentUser) -> dict:
 
 
 @router.get("/me/preferences")
-async def get_preferences(user: CurrentUser) -> dict:
+async def get_preferences(user: CurrentUser) -> dict[str, Any]:
     return {"editor_mode": user.editor_mode or "simple"}
 
 
@@ -231,7 +232,7 @@ async def update_preferences(
     body: PreferencesBody,
     user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_session)],
-) -> dict:
+) -> dict[str, Any]:
     user.editor_mode = body.editor_mode
     await session.commit()
     return {"editor_mode": user.editor_mode}
@@ -249,7 +250,7 @@ class BootstrapBody(BaseModel):
 @router.post("/bootstrap")
 async def bootstrap(
     body: BootstrapBody, session: Annotated[AsyncSession, Depends(get_session)]
-):
+) -> dict[str, Any]:
     """首次初始化：系统内还没有任何用户时创建站点 + 管理员 + RBAC。
 
     安全约束：

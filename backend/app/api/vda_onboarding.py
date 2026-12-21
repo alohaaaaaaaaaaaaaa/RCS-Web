@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-import time
+import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -24,14 +24,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.persistence.models import User
+from app.adapters.persistence.models import AuditLog, User
 from app.application.audit.service import AuditService
 from app.application.fleet.discovery import get_discovery
 from app.application.fleet.service import FleetError, FleetService
+from app.application.orders.service import OrderLedgerService
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.deps import GatewayDep
-from app.core.model_lock import plant_model_write_lock
+from app.core.model_lock import order_submission_lock, plant_model_write_lock
 from app.core.rbac import require_permission
 from app.core.security import CurrentUser
 from app.core.site_context import SiteResolutionError, resolve_site
@@ -56,7 +57,7 @@ class VdaVehicleInfo(BaseModel):
     proc_state: str
     integration_level: str
     current_position: str | None
-    precise_position: dict | None
+    precise_position: dict[str, Any] | None
     orientation_angle: float | str | None
     energy_level: int | float | None
     transport_order: str | None
@@ -92,6 +93,7 @@ def _vda_info(vehicle: dict[str, Any]) -> VdaVehicleInfo | None:
     version = props.get("vda5050:version", "2.0")
     interface = props.get("vda5050:interfaceName", "uagv")
     map_id = props.get("vda5050:mapId", "map")
+    angle = vehicle.get("orientationAngle")
     return VdaVehicleInfo(
         name=vehicle.get("name", ""),
         manufacturer=manufacturer,
@@ -106,9 +108,7 @@ def _vda_info(vehicle: dict[str, Any]) -> VdaVehicleInfo | None:
         current_position=vehicle.get("currentPosition"),
         precise_position=vehicle.get("precisePosition"),
         orientation_angle=(
-            vehicle.get("orientationAngle")
-            if isinstance(vehicle.get("orientationAngle"), (int, float))
-            and math.isfinite(vehicle.get("orientationAngle"))
+            angle if isinstance(angle, (int, float)) and math.isfinite(angle)
             else None
         ),
         energy_level=vehicle.get("energyLevel"),
@@ -316,10 +316,11 @@ async def onboard(
         site = await resolve_site(session)
     except SiteResolutionError:
         site = None
+    discovery = get_discovery()
     seen = next(
         (
             v
-            for v in (get_discovery().vehicles() if get_discovery() else [])
+            for v in (discovery.vehicles() if discovery else [])
             if v["manufacturer"] == body.manufacturer and v["serial_number"] == body.serial_number
         ),
         None,
@@ -358,9 +359,9 @@ async def onboard(
                 interface_name=body.interface_name,
                 map_id=map_id,
             )
-        if body.utilize:
-            with contextlib.suppress(Exception):
-                await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
+            if body.utilize:
+                with contextlib.suppress(Exception):
+                    await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
     except FleetError as e:
         if audit_row is not None:
             audit_row.ok = False
@@ -382,12 +383,13 @@ async def onboard(
             if state.get("currentPosition"):
                 position_adopted = True
                 break
-        if not position_adopted:
+        if not position_adopted and body.utilize:
             # 再强制重挂一次通讯适配器，然后给内核一点时间采纳
             with contextlib.suppress(Exception):
-                await gateway.set_integration_level(body.name, "TO_BE_RESPECTED")
-                await asyncio.sleep(0.4)
-                await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
+                async with order_submission_lock(session):
+                    await gateway.set_integration_level(body.name, "TO_BE_RESPECTED")
+                    await asyncio.sleep(0.4)
+                    await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
             for _ in range(4):
                 await asyncio.sleep(0.4)
                 state = next(
@@ -411,8 +413,8 @@ async def onboard(
 
 
 async def _audit(
-    session: AsyncSession, action: str, name: str, user: User, after: dict | None = None
-):
+    session: AsyncSession, action: str, name: str, user: User, after: dict[str, Any] | None = None
+) -> AuditLog | None:
     try:
         site = await resolve_site(session)
     except SiteResolutionError:
@@ -455,6 +457,13 @@ async def test_drive(
     gateway: GatewayDep,
 ) -> dict[str, Any]:
     """让车开到相邻的一个点，验证"派得出去、车收得到、走得过去、报得回来"整条链路。"""
+    async with order_submission_lock(session):
+        return await _dispatch_test_drive(name, session, user, gateway)
+
+
+async def _dispatch_test_drive(
+    name: str, session: AsyncSession, user: User, gateway: GatewayDep
+) -> dict[str, Any]:
     state = next((v for v in await gateway.list_vehicles() if v.get("name") == name), None)
     if state is None:
         raise HTTPException(status_code=404, detail=f"车辆 {name} 不存在")
@@ -475,25 +484,31 @@ async def test_drive(
     target = next((t for t in targets if t not in occupied), None)
     if target is None:
         raise HTTPException(status_code=409, detail=f"{here} 周围没有空着的点可以试走")
-    order = f"TestDrive-{name}-{int(time.time())}"
+    order = f"TestDrive-{name}-{uuid.uuid4().hex}"
     audit_row = await _audit(
-        session, "vehicle.test_drive", name, user, {"from": here, "to": target}
+        session, "vehicle.test_drive", name, user, {"order": order, "from": here, "to": target}
     )
-    try:
-        await gateway.create_transport_order(
-            order,
-            {
-                "intendedVehicle": name,
-                "destinations": [{"locationName": target, "operation": "MOVE"}],
-            },
-        )
-        await gateway.trigger_dispatcher()
-    except Exception as e:
+    svc = OrderLedgerService(session, gateway)
+    order_state = await svc.create_and_confirm(
+        order,
+        {
+            "incompleteName": False,
+            "intendedVehicle": name,
+            "destinations": [{"locationName": target, "operation": "MOVE"}],
+        },
+    )
+    if order_state in ("FAILED", "WITHDRAWN", "UNROUTABLE"):
+        reason = f"试走任务 {order} 未执行成功：{order_state}"
         if audit_row is not None:
             audit_row.ok = False
-            audit_row.reason = str(e)[:500]
+            audit_row.reason = reason
             await session.commit()
-        raise HTTPException(status_code=502, detail=f"派发试走任务失败：{str(e)[:200]}") from e
+        raise HTTPException(status_code=502, detail=reason)
+    # Poll the same order even if either response was lost. Never create a second drive.
+    pending = not order_state or (order_state != "FINISHED" and not await svc.trigger_dispatcher())
     if audit_row is not None:
+        if pending:
+            audit_row.reason = "等待核实试走任务状态"
+            audit_row.ok = False
         await session.commit()
-    return {"order": order, "from": here, "to": target}
+    return {"order": order, "from": here, "to": target, "dispatch_pending": pending}

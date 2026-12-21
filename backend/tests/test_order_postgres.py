@@ -1,0 +1,106 @@
+"""需要 RCS_TEST_POSTGRES_URL 的订单回归，所有写入位于独立测试 schema。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+from sqlalchemy import func, select
+
+from app.adapters.persistence.models import AuditLog, OrderEvent, OrderLedger, Site, User
+from app.api.orders import list_order_history
+from app.application.orders.service import OrderLedgerService
+from app.core.model_lock import order_submission_lock
+from tests.fakes import FakeKernel
+
+
+async def test_postgres_location_and_vehicle_search_before_limit(pg_session_factory):
+    kernel = FakeKernel()
+    async with pg_session_factory() as session:
+        site = Site(code="site-001", name="Test")
+        user = User(username="tester", password_hash="unused")
+        session.add_all([site, user])
+        await session.flush()
+        now = datetime.now(UTC)
+        for i in range(20):
+            session.add(OrderLedger(
+                site_id=site.id, kernel_name=f"Order-{i}", kind="transport",
+                state="FINISHED", created_at=now - timedelta(minutes=i),
+                payload={
+                    "intendedVehicle": f"V-{i}",
+                    "destinations": [
+                        {"locationName": "A"},
+                        {"locationName": f"北区-Dock-{i}%"},
+                    ],
+                },
+            ))
+        await session.commit()
+        for query in ("北区-dock-19%", "v-19"):
+            page = await list_order_history(session, user, user, kernel, limit=1, q=query)
+            assert [r["name"] for r in page["items"]] == ["Order-19"]
+            assert not page["more"]
+
+
+async def test_postgres_concurrent_idempotent_submission(pg_session_factory, monkeypatch):
+    async with pg_session_factory() as session:
+        site = Site(code="site-001", name="Test")
+        user = User(username="tester", password_hash="unused")
+        session.add_all([site, user])
+        await session.flush()
+        site_id, actor = site.id, user.id
+        await session.commit()
+
+    kernel = FakeKernel()
+    kernel.create_transport_order = AsyncMock(wraps=kernel.create_transport_order)
+    gate = asyncio.Barrier(2)
+    find = OrderLedgerService.find_by_idempotency
+
+    async def synchronized_lookup(self, site, key):
+        # 强制两个独立事务在任一个 INSERT 执行前均读到空结果。
+        row = await find(self, site, key)
+        if row is None:
+            await gate.wait()
+        return row
+
+    monkeypatch.setattr(OrderLedgerService, "find_by_idempotency", synchronized_lookup)
+
+    async def submit(name):
+        async with pg_session_factory() as session, order_submission_lock(session):
+            svc = OrderLedgerService(session, kernel)
+            ledger, reused, error = await svc.submit(
+                site_id, name, {"destinations": [{"locationName": "L1"}]}, actor, "same-key"
+            )
+            return ledger.id, reused, error
+
+    async with asyncio.timeout(10):
+        results = await asyncio.gather(submit("Order-A"), submit("Order-B"))
+    assert results[0][0] == results[1][0]
+    assert sorted(reused for _, reused, _ in results) == [False, True]
+    assert all(error is None for _, reused, error in results if not reused)
+    kernel.create_transport_order.assert_awaited_once()
+    async with pg_session_factory() as session:
+        ledger = (await session.scalars(select(OrderLedger))).one()
+        assert ledger.state == "CREATED" and ledger.kernel_name in kernel.orders
+        assert await session.scalar(
+            select(func.count()).select_from(OrderEvent).where(OrderEvent.event_type == "created")
+        ) == 1
+        audit = (await session.scalars(select(AuditLog))).one()
+        assert audit.ok and audit.target_id == ledger.kernel_name
+
+
+async def test_postgres_large_kernel_snapshot_uses_one_array_parameter(pg_session_factory):
+    """asyncpg 单条语句最多 32767 个参数，内核快照可能更大。"""
+    async with pg_session_factory() as session:
+        site = Site(code="site-001", name="Test")
+        session.add(site)
+        await session.flush()
+        for name in ("Old", "T-32999"):
+            session.add(OrderLedger(
+                site_id=site.id, kernel_name=name, state="FINISHED", kind="transport", payload={}
+            ))
+        await session.commit()
+        result = await OrderLedgerService(session).current_states(
+            site.id, [f"T-{i}" for i in range(33000)]
+        )
+        assert list(result) == ["T-32999"]

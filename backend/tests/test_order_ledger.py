@@ -6,6 +6,7 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.kernel_client.http import KernelApiError
 from app.adapters.persistence.models import OrderLedger, Site
 from app.application.orders.service import OrderLedgerService
 
@@ -19,6 +20,12 @@ class FakeKernel:
 
     async def list_transport_orders(self):
         return list(self.orders)
+
+    async def get_transport_order(self, name):
+        for order in self.orders:
+            if order["name"] == name:
+                return order
+        raise KernelApiError("GET", f"/transportOrders/{name}", 404, "not found")
 
     async def create_transport_order(self, name, payload):
         self.created.append((name, payload))

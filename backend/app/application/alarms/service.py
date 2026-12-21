@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +29,7 @@ class AlarmService:
         code: str,
         title: str,
         severity: str = "warning",
-        detail: dict | None = None,
+        detail: dict[str, Any] | None = None,
         dedup_key: str = "",
         commit: bool = False,
     ) -> Alarm:
@@ -81,11 +82,11 @@ class AlarmService:
         if dedup_key:
             stmt = stmt.where(Alarm.dedup_key == dedup_key)
         result = await self._session.execute(
-            stmt.values(status="resolved", resolved_at=datetime.now(UTC))
+            stmt.values(status="resolved", resolved_at=datetime.now(UTC)).returning(Alarm.id)
         )
         if commit:
             await self._session.commit()
-        return result.rowcount
+        return len(result.scalars().all())
 
     async def ack(self, alarm_id: uuid.UUID, user_id: uuid.UUID) -> Alarm | None:
         row = await self._session.get(Alarm, alarm_id)

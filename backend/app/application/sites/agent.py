@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 from sqlalchemy import select
@@ -21,7 +23,7 @@ logger = logging.getLogger("rcsweb.agent")
 
 
 async def enqueue_outbox(
-    session: AsyncSession, site_id, type_: str, payload: dict
+    session: AsyncSession, site_id: uuid.UUID, type_: str, payload: dict[str, Any]
 ) -> SyncOutbox:
     """把一条待发事件写入 outbox（心跳/告警共用；断网不丢）。"""
     checkpoint = (
@@ -44,7 +46,7 @@ class SiteAgent:
     def __init__(
         self,
         session: AsyncSession,
-        site_id,
+        site_id: uuid.UUID,
         center_url: str,
         token: str,
         *,
@@ -76,7 +78,7 @@ class SiteAgent:
             timeout=10.0, verify=self._tls_ca if self._tls_ca else True
         )
 
-    async def enqueue(self, type_: str, payload: dict) -> SyncOutbox:
+    async def enqueue(self, type_: str, payload: dict[str, Any]) -> SyncOutbox:
         return await enqueue_outbox(self._session, self._site_id, type_, payload)
 
     async def pending(self, limit: int = 100) -> list[SyncOutbox]:
@@ -119,12 +121,12 @@ class SiteAgent:
         await self._session.commit()
         return sent
 
-    async def heartbeat(self, status: str, stats: dict | None = None) -> int:
+    async def heartbeat(self, status: str, stats: dict[str, Any] | None = None) -> int:
         await self.enqueue("heartbeat", {"status": status, "stats": stats or {}})
         return await self.send_pending()
 
 
-async def mark_center_seen(session: AsyncSession, site_id, status: str) -> None:
+async def mark_center_seen(session: AsyncSession, site_id: uuid.UUID, status: str) -> None:
     """中心侧：更新站点 last_seen_at（控制面）。"""
     site = await session.get(Site, site_id)
     if site is None:

@@ -8,6 +8,7 @@ import { api } from '../monitor/api'
 import type { VehicleState } from '../monitor/api'
 import { bff, type OrderDetail, type OrderRow } from '../shared/bff'
 import { friendlyError } from '../shared/errors'
+import { orderFailure, orderNotice } from '../shared/orderSubmission'
 import { dispatchableLocations, type LocationTypeLike } from '../shared/plantModel'
 import { operationLabel } from '../shared/vehicleStatus'
 import { autoOrderLabel } from '../shared/orderInsights'
@@ -38,27 +39,34 @@ const more = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 
+let listRequest = 0
 async function loadOrders() {
+  const seq = ++listRequest
   loading.value = true
   try {
     const r = await bff.orderList({ status: filter.value, q: query.value.trim(), limit: 50 })
+    if (seq !== listRequest) return
     rows.value = r.items
     counts.value = r.counts
     more.value = r.more
   } catch (e) {
     message.error(tr('orders.loadFail', { err: friendlyError(e) }))
   } finally {
-    loading.value = false
+    if (seq === listRequest) loading.value = false
   }
 }
 async function loadMore() {
   const last = rows.value.at(-1)
-  if (!last || loadingMore.value) return
+  if (!last || loadingMore.value || loading.value) return
+  const seq = listRequest
   loadingMore.value = true
   try {
-    const r = await bff.orderList({ status: filter.value, q: query.value.trim(), limit: 50, before: String(last.created_at) })
+    const r = await bff.orderList({ status: filter.value, q: query.value.trim(), limit: 50, before: last.created_at, before_name: last.name })
+    if (seq !== listRequest) return
     rows.value = [...rows.value, ...r.items.filter((i) => !rows.value.some((x) => x.name === i.name))]
     more.value = r.more
+  } catch (e) {
+    message.error(tr('orders.loadFail', { err: friendlyError(e) }))
   } finally {
     loadingMore.value = false
   }
@@ -73,7 +81,7 @@ watch(query, () => {
 const STATE_META: Record<string, { labelKey: string; tone: string }> = {
   CREATED: { labelKey: 'order.state.RAW', tone: '' },
   DISPATCHABLE: { labelKey: 'order.state.DISPATCHABLE', tone: '' },
-  RECONCILING: { labelKey: 'order.state.ACTIVE', tone: 'warn' },
+  RECONCILING: { labelKey: 'orders.reconciling', tone: 'warn' },
   DISPATCHED: { labelKey: 'order.state.BEING_PROCESSED', tone: 'accent' },
   FINISHED: { labelKey: 'order.state.FINISHED', tone: 'ok' },
   FAILED: { labelKey: 'order.state.FAILED', tone: 'err' },
@@ -207,15 +215,19 @@ function taskRoute(t: SavedTask): string {
 }
 const busy = ref(false)
 async function runTask(t: SavedTask) {
+  if (busy.value) return
   busy.value = true
   try {
     const o = await bff.createTask(t.stops, t.vehicle)
-    message.success(tr('orders.taskSent', { name: t.name }))
+    const notice = orderNotice(o)
+    if (notice) message.warning(notice)
+    else message.success(tr('orders.taskSent', { name: t.name }))
     filter.value = 'all'
     await loadOrders()
     highlight(o.name)
   } catch (e) {
-    message.error(tr('orders.taskSendFailed', { err: friendlyError(e) }))
+    message.error(orderFailure(e))
+    await refreshAll()
   } finally {
     busy.value = false
   }
@@ -247,18 +259,34 @@ function editTask(t: SavedTask) {
   editorInitial.value = { name: t.name, stops: t.stops, vehicle: t.vehicle }
   editorOpen.value = true
 }
+let storedTemplate = ''
 async function onDispatch(stops: TaskStop[], vehicle: string, saveAs: string | null) {
+  if (busy.value) return
   busy.value = true
   try {
-    if (saveAs) await bff.saveTemplate(saveAs, stops, vehicle || undefined)
+    // 模板已保存但下单响应丢失时，重试不能再创建同名模板。
+    const signature = JSON.stringify([saveAs, stops, vehicle])
+    if (saveAs && signature !== storedTemplate) {
+      try {
+        await bff.saveTemplate(saveAs, stops, vehicle || undefined)
+        storedTemplate = signature
+      } catch (error) {
+        message.error(tr('orders.actionFail', { err: friendlyError(error) }))
+        return
+      }
+    }
     const o = await bff.createTask(stops, vehicle || undefined)
-    message.success(saveAs ? tr('orders.taskSavedAndSent', { name: saveAs }) : tr('orders.taskSentShort'))
+    storedTemplate = ''
+    const notice = orderNotice(o)
+    if (notice) message.warning(notice)
+    else message.success(saveAs ? tr('orders.taskSavedAndSent', { name: saveAs }) : tr('orders.taskSentShort'))
     editorOpen.value = false
     filter.value = 'all'
     await Promise.all([loadOrders(), saveAs ? loadTasks() : Promise.resolve()])
     highlight(o.name)
   } catch (e) {
-    message.error(tr('orders.taskSendFailed', { err: friendlyError(e) }))
+    message.error(orderFailure(e))
+    await refreshAll()
   } finally {
     busy.value = false
   }
@@ -270,24 +298,38 @@ function highlight(name: string) {
 }
 
 const lost = ref<string[]>([])
+const unconfirmed = ref<string[]>([])
+const checkFailed = ref(false)
+let checkRequest = 0
 async function checkLost() {
+  const seq = ++checkRequest
   try {
     const r = await bff.reconcile()
+    if (seq !== checkRequest) return
+    checkFailed.value = false
+    unconfirmed.value = r.diffs.filter((d) => d.issue === 'submission_unconfirmed').map((d) => d.order)
     lost.value = r.diffs.filter((d) => d.issue === 'ledger_open_kernel_missing').map((d) => d.order)
   } catch {
-    lost.value = []
+    if (seq === checkRequest) checkFailed.value = true
   }
 }
 function replayLost() {
-  dialog.info({
-    title: tr('orders.replayTitle', { n: lost.value.length }),
-    content: tr('orders.replayContent'),
-    positiveText: tr('orders.replay'),
+  const names = [...lost.value]
+  if (!names.length || checkFailed.value) return
+  dialog.warning({
+    title: tr('orders.replayTitle', { n: names.length }),
+    content: tr('orders.replayContent', { names: names.join(', ') }),
+    positiveText: tr('orders.replayConfirmed'),
     negativeText: tr('common.cancel'),
     onPositiveClick: async () => {
       try {
-        const r = await bff.reconcileApply(lost.value)
-        message.success(tr('orders.replayDone', { n: r.count }))
+        const r = await bff.reconcileApply(names)
+        if (r.failed_count || r.replayed_count !== names.length) {
+          message.warning(tr('orders.replayPartial', { n: r.replayed_count, failed: names.length - r.replayed_count }))
+        } else {
+          message.success(tr('orders.replayDone', { n: r.replayed_count }))
+        }
+        if (r.dispatch_pending) message.warning(tr('orders.replayPending'))
         await Promise.all([checkLost(), loadOrders()])
       } catch (e) {
         message.error(tr('orders.replayFail', { err: friendlyError(e) }))
@@ -296,14 +338,16 @@ function replayLost() {
   })
 }
 function discardLost() {
+  const names = [...lost.value]
+  if (!names.length || checkFailed.value) return
   dialog.warning({
-    title: tr('orders.closeTitle', { n: lost.value.length }),
-    content: tr('orders.closeContent'),
+    title: tr('orders.closeTitle', { n: names.length }),
+    content: tr('orders.closeContent') + ' ' + names.join(', '),
     positiveText: tr('orders.closeAll'),
     negativeText: tr('common.cancel'),
     onPositiveClick: async () => {
       try {
-        const r = await bff.reconcileDiscard()
+        const r = await bff.reconcileDiscard(names)
         message.success(tr('orders.closeDone', { n: r.count }))
         await Promise.all([checkLost(), loadOrders()])
       } catch (e) {
@@ -331,11 +375,14 @@ onMounted(async () => {
   // 列表里有进行中的订单时，每 5 秒刷新一次
   timer = window.setInterval(() => {
     now.value = Date.now()
-    if (rows.value.some(isActive) && !query.value) void loadOrders()
+    if (!loading.value && !loadingMore.value && !query.value && (rows.value.some(isActive) || lost.value.length || unconfirmed.value.length)) {
+      void refreshAll()
+    }
   }, 5000)
 })
 onBeforeUnmount(() => {
   if (timer) window.clearInterval(timer)
+  if (searchTimer) window.clearTimeout(searchTimer)
 })
 </script>
 
@@ -352,14 +399,21 @@ onBeforeUnmount(() => {
 
     <div class="content">
       <main class="main">
+        <div v-if="checkFailed" class="recover" role="alert">{{ tr('orders.checkFailed') }}</div>
+        <div v-if="unconfirmed.length" class="recover" role="status">
+          <div class="recover-text">
+            <b>{{ tr('orders.unconfirmedTitle', { n: unconfirmed.length }) }}</b>
+            <span>{{ unconfirmed.join(', ') }}</span>
+          </div>
+        </div>
         <div v-if="lost.length" class="recover">
           <RotateCcw :size="18" :stroke-width="1.75" class="recover-icon" />
           <div class="recover-text">
             <b>{{ tr('orders.lostTitle', { n: lost.length }) }}</b>
             <span>{{ tr('orders.lostHint') }}</span>
           </div>
-          <button class="ghost" @click="discardLost">{{ tr('orders.closeAll') }}</button>
-          <button class="primary" @click="replayLost">{{ tr('orders.replay') }}</button>
+          <button class="ghost" :disabled="checkFailed" @click="discardLost">{{ tr('orders.closeAll') }}</button>
+          <button class="primary" :disabled="checkFailed" @click="replayLost">{{ tr('orders.replay') }}</button>
         </div>
 
         <section v-if="tasks.length" class="tasks">
@@ -483,7 +537,10 @@ onBeforeUnmount(() => {
               </ol>
             </div>
 
-            <div v-if="isActive(detail)" class="d-actions">
+            <div v-if="detail.state === 'LOST' || detail.state === 'RECONCILING'" class="recover">
+              {{ tr('orders.lostHint') }}
+            </div>
+            <div v-else-if="isActive(detail)" class="d-actions">
               <button class="danger" @click="withdraw(detail)">{{ tr('orders.withdrawOrder') }}</button>
             </div>
             <div v-else-if="detail.kind === 'manual' && detail.destinations.length" class="d-actions">
@@ -562,6 +619,7 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 .recover-text span {
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   color: var(--text-2);
 }
@@ -653,6 +711,7 @@ onBeforeUnmount(() => {
 /* 订单列表 */
 .list-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;

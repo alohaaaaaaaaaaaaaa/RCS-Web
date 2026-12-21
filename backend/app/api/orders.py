@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import logging
 import re
-import time
-from typing import Annotated
+import uuid
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, field_validator
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import ColumnElement, and_, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import OrderEvent, OrderLedger, User
-from app.application.orders.service import OrderLedgerService, _iso
+from app.application.orders.service import (
+    OPEN_STATES,
+    DuplicateOrderName,
+    OrderLedgerService,
+    _iso,
+    kernel_name_filter,
+)
 from app.core.db import get_session
 from app.core.deps import GatewayDep
+from app.core.model_lock import order_submission_lock
 from app.core.rbac import require_permission
 from app.core.security import CurrentUser
 from app.core.site_context import (
@@ -33,11 +41,11 @@ _ORDER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 
 
 class CreateOrderBody(BaseModel):
-    destinations: list[dict]
+    destinations: list[dict[str, Any]]
     intendedVehicle: str | None = None
     name: str | None = None
     site_code: str | None = None
-    idempotency_key: str | None = None
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("name")
     @classmethod
@@ -53,7 +61,7 @@ class ReconcileApplyBody(BaseModel):
     orders: list[str] | None = None
 
 
-async def _site_id(session: AsyncSession, site_code: str | None) -> object:
+async def _site_id(session: AsyncSession, site_code: str | None) -> uuid.UUID:
     try:
         return await resolve_site_id(
             session,
@@ -65,12 +73,12 @@ async def _site_id(session: AsyncSession, site_code: str | None) -> object:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
 
-def _destination_name(d: dict) -> str:
+def _destination_name(d: dict[str, Any]) -> str:
     return str(d.get("locationName") or d.get("location") or d.get("pointName") or "")
 
 
 async def _choose_vehicle(
-    gateway: GatewayDep, destinations: list[dict], intended: str | None
+    gateway: GatewayDep, destinations: list[dict[str, Any]], intended: str | None
 ) -> tuple[str, str | None]:
     """Pick a vehicle that is actually usable for this order.
 
@@ -111,7 +119,7 @@ async def _choose_vehicle(
     ys = [float(p.get("y", 0)) for p in points_map.values()]
     bounds = (min(xs), max(xs), min(ys), max(ys)) if xs and ys else None
 
-    def position_problem(vehicle: dict) -> str | None:
+    def position_problem(vehicle: dict[str, Any]) -> str | None:
         if not points_map:
             return None
         position = vehicle.get("currentPosition")
@@ -159,9 +167,9 @@ async def _choose_vehicle(
     def is_auto_order(name: str | None) -> bool:
         # 内核自动单（Park-/Recharge-/TestDrive-/Yield-）会被新订单替换，视作可立即接手
         prefixes = ("Park-", "Recharge-", "TestDrive-", "Yield-")
-        return bool(name) and name.startswith(prefixes)
+        return name is not None and name.startswith(prefixes)
 
-    def is_busy(vehicle: dict) -> bool:
+    def is_busy(vehicle: dict[str, Any]) -> bool:
         oname = vehicle.get("transportOrder")
         if not oname:
             return False
@@ -170,7 +178,7 @@ async def _choose_vehicle(
             return False
         return not is_auto_order(oname)
 
-    def is_charging(vehicle: dict) -> bool:
+    def is_charging(vehicle: dict[str, Any]) -> bool:
         return str(vehicle.get("state") or "") == "CHARGING"
 
     # 正在移动/占资源的其他车辆当前持有的路径名
@@ -325,64 +333,47 @@ async def create_order(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:create"))],
     gateway: GatewayDep,
-) -> dict:
-    site_id = await _site_id(session, body.site_code)
-    # 幂等重试要能在选车之前短路：没有可用车时也应返回首次创建的订单，
-    # 而不是 409「没有可执行的车辆」。
-    if body.idempotency_key:
-        existing = await OrderLedgerService(session, gateway).find_by_idempotency(
-            site_id, body.idempotency_key
-        )
-        if existing is not None:
-            return {
-                "id": str(existing.id),
-                "name": existing.kernel_name,
-                "state": existing.state,
-                "reused": True,
-                "intendedVehicle": (existing.payload or {}).get("intendedVehicle"),
+) -> dict[str, Any]:
+    async with order_submission_lock(session):
+        site_id = await _site_id(session, body.site_code)
+        svc = OrderLedgerService(session, gateway)
+        # 幂等重试先回查，不能因为当前已无空闲车而拒绝原请求。
+        ledger = None
+        if body.idempotency_key:
+            ledger = await svc.find_by_idempotency(site_id, body.idempotency_key)
+        if ledger is not None:
+            reused, error = True, await svc.check_reuse(ledger)
+        else:
+            chosen_vehicle, _ = await _choose_vehicle(
+                gateway, body.destinations, body.intendedVehicle
+            )
+            payload = {
+                "incompleteName": False,
+                "destinations": body.destinations,
+                "intendedVehicle": chosen_vehicle,
             }
-    # 自动选车不能交给内核盲选：先由 BFF 按当前位置/路线筛出可执行车辆。
-    chosen_vehicle, _ = await _choose_vehicle(
-        gateway, body.destinations, body.intendedVehicle
-    )
-    name = body.name or f"TOrder-{int(time.time() * 1000)}"
-    payload: dict = {
-        "incompleteName": False,
-        "destinations": body.destinations,
-        "intendedVehicle": chosen_vehicle,
-    }
-
-    from app.application.audit.service import AuditService
-
-    # 审计与业务同一事务（ADR-005）：先写审计行（不提交），由 record_order 的 commit 一并落库
-    audit_svc = AuditService(session)
-    audit_row = await audit_svc.record(
-        site_id, "order.created", "order", name, actor=user.id
-    )
-
-    ledger_svc = OrderLedgerService(session, gateway)
-    # 先记账本（幂等键=订单名），再下单；kernel 失败则账本标记 FAILED
-    ledger, reused = await ledger_svc.record_order(
-        site_id, name, payload, created_by=user.id, idempotency_key=body.idempotency_key
-    )
-    if reused:
-        # 幂等命中：审计行随本次返回一起提交（同事务）
-        await session.commit()
-        return {"id": str(ledger.id), "name": ledger.kernel_name,
-                "state": ledger.state, "reused": True,
-                "intendedVehicle": (ledger.payload or {}).get("intendedVehicle")}
-    try:
-        await gateway.create_transport_order(name, payload)
-        await gateway.trigger_dispatcher()
-    except Exception as e:
-        await ledger_svc.sync_state(ledger.id, "FAILED")
-        audit_row.ok = False
-        audit_row.reason = str(e)[:500]
-        await session.commit()
-        raise HTTPException(status_code=502, detail=f"kernel 下单失败: {e}") from e
-
-    return {"id": str(ledger.id), "name": name, "state": ledger.state,
-            "intendedVehicle": chosen_vehicle}
+            try:
+                ledger, reused, error = await svc.submit(
+                    site_id, body.name or f"TOrder-{uuid.uuid4().hex}",
+                    payload, user.id, body.idempotency_key,
+                )
+            except DuplicateOrderName as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if error:
+            state = ledger.state if ledger.state in ("FAILED", "WITHDRAWN") else "RECONCILING"
+            raise HTTPException(
+                status_code=409 if reused else 502, detail=error,
+                headers={"X-Order-State": state},
+            )
+        pending = not reused and ledger.state != "FINISHED" and not await svc.trigger_dispatcher()
+        return {
+            "id": str(ledger.id),
+            "name": ledger.kernel_name,
+            "state": ledger.state,
+            "intendedVehicle": (ledger.payload or {}).get("intendedVehicle"),
+            "dispatch_pending": pending,
+            **({"reused": True} if reused else {}),
+        }
 
 
 @router.get("/orders")
@@ -391,25 +382,24 @@ async def list_orders(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:read"))],
     gateway: GatewayDep,
-) -> dict:
+) -> dict[str, Any]:
+    """监控快照。ledger_states 仅包含未结订单和仍在内核的订单，历史见 /orders/list。"""
     site_id = await _site_id(session, None)
     ledger_svc = OrderLedgerService(session, gateway)
     kernel_raw = await gateway.list_transport_orders()
-    kernel_orders = {o.get("name"): o.get("state") for o in kernel_raw}
-    ledger_orders = await ledger_svc.list_open(site_id)
-    ledger_all = (
-        await session.execute(select(OrderLedger).where(OrderLedger.site_id == site_id))
-    ).scalars().all()
+    kernel_orders = {str(o["name"]): o.get("state") for o in kernel_raw if o.get("name")}
+    ledger = await ledger_svc.current_states(site_id, kernel_orders.keys())
     return {
         "kernel_orders": kernel_orders,
-        "ledger_states": {o.kernel_name: o.state for o in ledger_all},
+        "ledger_states": {name: o.state for name, o in ledger.items()},
         "ledger_open": [
-            {"id": str(o.id), "name": o.kernel_name, "state": o.state} for o in ledger_orders
+            {"id": str(o.id), "name": name, "state": o.state}
+            for name, o in ledger.items() if o.state in OPEN_STATES
         ],
     }
 
 
-def _event_change(event: OrderEvent, kernel_name: str) -> dict:
+def _event_change(event: OrderEvent, kernel_name: str) -> dict[str, Any]:
     payload = event.payload or {}
     return {
         "event_id": event.id,
@@ -428,7 +418,7 @@ async def order_changes(
     _perm: Annotated[User, Depends(require_permission("order:read"))],
     after: int | None = None,
     limit: int = 200,
-) -> dict:
+) -> dict[str, Any]:
     """按游标取订单状态变化；after 不传时返回当前位置，不拉历史。"""
     site_id = await _site_id(session, None)
     limit = max(1, min(limit, 1000))
@@ -455,7 +445,7 @@ async def order_changes(
         .scalars()
         .all()
     )
-    changes: list[dict] = []
+    changes: list[dict[str, Any]] = []
     if rows:
         names = dict(
             (
@@ -470,24 +460,22 @@ async def order_changes(
     return {"changes": changes, "next": rows[-1].id if rows else after}
 
 
-_OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING")
-
 _LIST_STATES = {
-    "active": ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING"),
+    "active": OPEN_STATES,
     "finished": ("FINISHED",),
     "failed": ("FAILED",),
     "withdrawn": ("WITHDRAWN",),
 }
 
 
-def _is_auto(name: str, kernel_order: dict) -> bool:
+def _is_auto(name: str, kernel_order: dict[str, Any]) -> bool:
     """内核自己生成的停车 / 充电单"""
     kind = str(kernel_order.get("type", "")).lower()
     prefixes = ("Park-", "Recharge-", "TestDrive-", "Yield-")
     return kind in ("park", "charge") or name.startswith(prefixes)
 
 
-def _is_park_charge(name: str, kernel_order: dict) -> bool:
+def _is_park_charge(name: str, kernel_order: dict[str, Any]) -> bool:
     """只认内核自己的停车/充电单；TestDrive/Yield 是人工动作，不算。"""
     kind = str(kernel_order.get("type", "")).lower()
     return kind in ("park", "charge") or name.startswith(("Park-", "Recharge-"))
@@ -520,7 +508,7 @@ _KERNEL_TO_LIST = {
 }
 
 
-def _kernel_only_row(ko: dict) -> dict:
+def _kernel_only_row(ko: dict[str, Any]) -> dict[str, Any]:
     """只存在于内核里的订单（自动停车 / 充电），没有账本记录"""
     drives = ko.get("driveOrders") or []
     name = str(ko.get("name") or "")
@@ -555,11 +543,13 @@ def _kernel_only_row(ko: dict) -> dict:
     }
 
 
-def _order_row(o: OrderLedger, users: dict, kernel: dict) -> dict:
+def _order_row(
+    o: OrderLedger, users: dict[uuid.UUID, str], kernel: dict[str, Any]
+) -> dict[str, Any]:
     dests = (o.payload or {}).get("destinations") or []
     k = kernel.get(o.kernel_name) or {}
     # 账本还开着、内核里却没有：内核重启丢了，没有车在执行
-    lost = o.state in _OPEN_STATES and not k
+    lost = o.state in OPEN_STATES and o.state != "RECONCILING" and not k
     return {
         "id": str(o.id),
         "name": o.kernel_name,
@@ -572,14 +562,37 @@ def _order_row(o: OrderLedger, users: dict, kernel: dict) -> dict:
         ),
         "intended_vehicle": (o.payload or {}).get("intendedVehicle"),
         "destinations": [
-            {"location": d.get("locationName"), "operation": d.get("operation", "NOP")}
+            {"location": _destination_name(d), "operation": d.get("operation", "NOP")}
             for d in dests
         ],
         "kind": "auto" if _is_auto(o.kernel_name, k) else "manual",
-        "created_by": users.get(o.created_by),
+        "created_by": users.get(o.created_by) if o.created_by else None,
         "created_at": o.created_at,
         "finished_at": o.finished_at,
     }
+
+
+def _location_match(session: AsyncSession, needle: str) -> ColumnElement[bool]:
+    """在数据库内匹配任一站点。只搜索位置字段，操作名等其他 JSON 值不应命中。"""
+    keys = ("locationName", "location", "pointName")
+    if session.get_bind().dialect.name == "postgresql":
+        stops = func.jsonb_array_elements(
+            cast(OrderLedger.payload["destinations"], JSONB)
+        ).table_valued("value")
+        location = func.coalesce(*(cast(stops.c.value, JSONB)[k].as_string() for k in keys))
+    else:
+        stops = func.json_each(OrderLedger.payload, "$.destinations").table_valued("value")
+        location = func.coalesce(*(func.json_extract(stops.c.value, f"$.{k}") for k in keys))
+    return (
+        select(1).select_from(stops).correlate(OrderLedger)
+        .where(location.icontains(needle, autoescape=True)).exists()
+    )
+
+
+def _matches_history(row: dict[str, Any], needle: str) -> bool:
+    values = [row["name"], row["vehicle"], row["intended_vehicle"]]
+    values.extend(d["location"] for d in row["destinations"])
+    return any(needle in str(v or "").lower() for v in values)
 
 
 @router.get("/orders/list")
@@ -592,85 +605,98 @@ async def list_order_history(
     q: str = "",
     limit: int = 50,
     before: str | None = None,
-) -> dict:
+    before_name: str | None = None,
+) -> dict[str, Any]:
     """订单列表（账本为准，内核重启不丢）：按创建时间倒序，支持状态筛选、搜索、翻页。"""
-    from datetime import datetime
+    from datetime import UTC, datetime
 
     site_id = await _site_id(session, None)
     limit = max(1, min(200, limit))
-    stmt = select(OrderLedger).where(OrderLedger.site_id == site_id)
-    if status in _LIST_STATES:
+    needle = q.strip().lower()
+    kernel = {o["name"]: o for o in await gateway.list_transport_orders() if o.get("name")}
+    in_kernel = kernel_name_filter(session, kernel.keys())
+    site_match = OrderLedger.site_id == site_id
+    # 已确认订单从内核消失记为 LOST；仍在等待建单确认的订单显示为待核实。
+    active = or_(
+        OrderLedger.state == "RECONCILING",
+        and_(
+            OrderLedger.state.in_(_LIST_STATES["active"]),
+            in_kernel,
+        ),
+    )
+    stmt = select(OrderLedger).where(site_match)
+    if status == "active":
+        stmt = stmt.where(active)
+    elif status in _LIST_STATES:
         stmt = stmt.where(OrderLedger.state.in_(_LIST_STATES[status]))
+    if needle:
+        matching_vehicles = [
+            name for name, order in kernel.items()
+            if needle in (order.get("processingVehicle") or "").lower()
+        ]
+        stmt = stmt.where(or_(
+            OrderLedger.kernel_name.icontains(needle, autoescape=True),
+            OrderLedger.payload["intendedVehicle"].as_string().icontains(needle, autoescape=True),
+            kernel_name_filter(session, matching_vehicles),
+            _location_match(session, needle),
+        ))
+
+    # 使用时间 + 名称稳定排序。旧客户端只传时间时保留原来的严格小于语义。
+    order_name = (
+        OrderLedger.kernel_name.collate("C")
+        if session.get_bind().dialect.name == "postgresql" else OrderLedger.kernel_name
+    )
+    cursor = None
     if before:
         try:
-            before_dt = datetime.fromisoformat(before)
+            dt = datetime.fromisoformat(before)
         except ValueError as e:
             raise HTTPException(status_code=400, detail="before 不是合法的 ISO 时间") from e
-        stmt = stmt.where(OrderLedger.created_at < before_dt)
-    fetch = limit * 4 if q else limit + 1
-    stmt = stmt.order_by(OrderLedger.created_at.desc()).limit(fetch)
+        dt = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+        cursor = (dt.timestamp(), before_name or "")
+        older = OrderLedger.created_at < dt
+        if before_name:
+            older = or_(older, and_(OrderLedger.created_at == dt, order_name < before_name))
+        stmt = stmt.where(older)
+    stmt = stmt.order_by(OrderLedger.created_at.desc(), order_name.desc()).limit(limit + 1)
     rows = list((await session.execute(stmt)).scalars())
-    kernel = {o.get("name"): o for o in await gateway.list_transport_orders()}
     user_ids = {r.created_by for r in rows if r.created_by}
     users = {}
     if user_ids:
         found = await session.execute(select(User).where(User.id.in_(user_ids)))
         users = {u.id: u.username for u in found.scalars()}
     items = [_order_row(o, users, kernel) for o in rows]
-    if status == "active":
-        # 内核里已经没有的（重启丢失）不算进行中，由恢复提示处理
-        items = [it for it in items if it["state"] != "LOST"]
-    # 内核自己生成的停车 / 充电单不进账本：仍在内核里的照样列出
-    known = {o.kernel_name for o in rows}
-    if not before:
-        ledger_names = set(
-            (
-                await session.execute(
-                    select(OrderLedger.kernel_name).where(
-                        OrderLedger.kernel_name.in_(list(kernel.keys()))
-                    )
-                )
-            ).scalars()
-        )
-        for kname, ko in kernel.items():
-            if kname in known or kname in ledger_names:
-                continue
-            row = _kernel_only_row(ko)
-            if status in _LIST_STATES and row["state"] not in _LIST_STATES[status]:
-                continue
-            items.append(row)
-        items.sort(key=lambda it: _ts(it["created_at"]), reverse=True)
-    if q:
-        needle = q.lower()
-        items = [
-            it for it in items
-            if needle in it["name"].lower()
-            or needle in (it["vehicle"] or "").lower()
-            or any(needle in (d["location"] or "").lower() for d in it["destinations"])
-        ]
-    more = len(items) > limit
-    items = items[:limit]
-    counts: dict[str, int] = {}
-    for key, states in _LIST_STATES.items():
-        if key == "active":
-            # 进行中以内核为准：账本开着但内核里没有的不算
-            open_names = (
-                await session.execute(
-                    select(OrderLedger.kernel_name).where(
-                        OrderLedger.site_id == site_id, OrderLedger.state.in_(states)
-                    )
-                )
-            ).scalars()
-            counts[key] = sum(1 for n in open_names if n in kernel)
+
+    totals = dict((await session.execute(
+        select(OrderLedger.state, func.count()).where(site_match).group_by(OrderLedger.state)
+    )).all())
+    counts = {
+        key: sum(totals.get(s, 0) for s in states)
+        for key, states in _LIST_STATES.items()
+    }
+    counts["active"] = (await session.execute(
+        select(func.count()).select_from(OrderLedger).where(site_match, active)
+    )).scalar_one()
+
+    # 内核独有的自动订单也要在每一页应用相同的条件与游标，不能只合并第一页。
+    known = set((await session.scalars(
+        select(OrderLedger.kernel_name).where(in_kernel)
+    )).all())
+    for name, order in kernel.items():
+        if name in known:
             continue
-        counts[key] = (
-            await session.execute(
-                select(func.count()).select_from(OrderLedger).where(
-                    OrderLedger.site_id == site_id, OrderLedger.state.in_(states)
-                )
-            )
-        ).scalar_one()
-    return {"items": items, "more": more, "counts": counts}
+        item = _kernel_only_row(order)
+        for key, states in _LIST_STATES.items():
+            if item["state"] in states:
+                counts[key] += 1
+        if status in _LIST_STATES and item["state"] not in _LIST_STATES[status]:
+            continue
+        if cursor is not None and (_ts(item["created_at"]), name) >= cursor:
+            continue
+        if not needle or _matches_history(item, needle):
+            items.append(item)
+    items.sort(key=lambda it: (_ts(it["created_at"]), it["name"]), reverse=True)
+    return {"items": items[:limit], "more": len(items) > limit, "counts": counts}
 
 
 @router.get("/orders/{name}/detail")
@@ -680,7 +706,7 @@ async def order_detail(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:read"))],
     gateway: GatewayDep,
-) -> dict:
+) -> dict[str, Any]:
     """订单详情：账本信息 + 事件时间线 + 内核当前状态（若还在内核里）。"""
     found = await session.execute(select(OrderLedger).where(OrderLedger.kernel_name == name))
     o = found.scalars().first()
@@ -697,7 +723,7 @@ async def order_detail(
         row["events"] = []
         row["in_kernel"] = True
         return row
-    kernel: dict = {}
+    kernel: dict[str, Any] = {}
     try:
         kernel = {name: await gateway.get_transport_order(name)}
     except Exception:
@@ -733,7 +759,7 @@ async def withdraw_order(
     _perm: Annotated[User, Depends(require_permission("order:cancel"))],
     gateway: GatewayDep,
     immediate: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """撤回内核订单并同步账本（前端撤单按钮的正式入口）。
 
     immediate=true 用于"订单已撤销/结束，但车辆没回报完成、一直挂在车上"的情况：
@@ -834,7 +860,7 @@ async def withdraw_order(
 @router.post("/orders/reconcile")
 async def reconcile(
     session: SessionDep, _user: CurrentUser, gateway: GatewayDep
-) -> dict:
+) -> dict[str, Any]:
     site_id = await _site_id(session, None)
     ledger_svc = OrderLedgerService(session, gateway)
     return await ledger_svc.reconcile(site_id)
@@ -846,21 +872,35 @@ async def reconcile_discard(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:cancel"))],
     gateway: GatewayDep,
-) -> dict:
+    body: ReconcileApplyBody | None = None,
+) -> dict[str, Any]:
     """内核重启后丢失的订单不再重新下发：在账本里标记为已撤销。"""
     site_id = await _site_id(session, None)
     ledger_svc = OrderLedgerService(session, gateway)
     result = await ledger_svc.reconcile(site_id)
     closed: list[str] = []
+    selected = set(body.orders) if body and body.orders is not None else None
     for diff in result["diffs"]:
         if diff["issue"] != "ledger_open_kernel_missing":
             continue
+        if selected is not None and diff["order"] not in selected:
+            continue
         ledger = (
             await session.execute(
-                select(OrderLedger).where(OrderLedger.kernel_name == diff["order"])
+                select(OrderLedger).where(
+                    OrderLedger.site_id == site_id,
+                    OrderLedger.kernel_name == diff["order"],
+                    OrderLedger.state.in_(("CREATED", "DISPATCHABLE", "DISPATCHED")),
+                ).with_for_update()
             )
         ).scalars().first()
-        if ledger is not None:
+        if ledger is None:
+            continue
+        try:
+            await gateway.get_transport_order(ledger.kernel_name)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                raise HTTPException(status_code=502, detail="无法核实订单是否丢失") from exc
             await ledger_svc.sync_state(ledger.id, "WITHDRAWN")
             closed.append(diff["order"])
     from app.application.audit.service import AuditService
@@ -884,7 +924,7 @@ async def reconcile_apply(
     user: CurrentUser,
     gateway: GatewayDep,
     body: ReconcileApplyBody | None = None,
-) -> dict:
+) -> dict[str, Any]:
     # 重放/撤回属于危险操作：要求 order:cancel 权限
     from app.core.rbac import user_permissions
 
@@ -899,11 +939,13 @@ async def reconcile_apply(
         site_id, "order.reconcile_applied", "order", "-", actor=user.id
     )
     ledger_svc = OrderLedgerService(session, gateway)
-    only_orders = set(body.orders) if body and body.orders else None
+    only_orders = set(body.orders) if body and body.orders is not None else None
     result = await ledger_svc.apply_reconcile(site_id, only_orders=only_orders)
     audit_row.after = {
         "count": result.get("count"),
-        "orders": sorted(only_orders) if only_orders else None,
+        "failed_count": result["failed_count"],
+        "orders": sorted(only_orders) if only_orders is not None else None,
     }
+    audit_row.ok = result["failed_count"] == 0
     await session.commit()
     return result

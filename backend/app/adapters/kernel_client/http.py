@@ -66,14 +66,26 @@ class HttpKernelGateway:
             return None
         return resp.json()
 
+    async def _object(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
+        value = await self._call(method, path, body)
+        if not isinstance(value, dict):
+            raise ValueError(f"Unexpected kernel object response for {path}")
+        return value
+
+    async def _collection(self, path: str) -> list[dict[str, Any]]:
+        rows = await self._call("GET", path)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError(f"Unexpected kernel list response for {path}")
+        return rows
+
     async def kernel_version(self) -> dict[str, Any]:
-        return await self._call("GET", "/kernel/version")
+        return await self._object("GET", "/kernel/version")
 
     async def kernel_state(self) -> dict[str, Any]:
-        return await self._call("GET", "/kernel")
+        return await self._object("GET", "/kernel")
 
     async def get_plant_model(self) -> dict[str, Any]:
-        return await self._call("GET", "/plantModel")
+        return await self._object("GET", "/plantModel")
 
     async def put_plant_model(self, model: dict[str, Any]) -> None:
         await self._call("PUT", "/plantModel", model)
@@ -92,13 +104,20 @@ class HttpKernelGateway:
         await self._call("POST", "/plantModel/topologyUpdateRequest", {"paths": paths or []})
 
     async def create_transport_order(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._call("POST", f"/transportOrders/{quote(name, safe='')}", payload)
+        path = f"/transportOrders/{quote(name, safe='')}"
+        # Some kernel versions return 201 with an empty response.
+        result = await self._call("POST", path, payload)
+        if result is None:
+            return {"name": name}
+        if not isinstance(result, dict):
+            raise ValueError(f"Unexpected kernel order response for {path}")
+        return result
 
     async def get_transport_order(self, name: str) -> dict[str, Any]:
-        return await self._call("GET", f"/transportOrders/{quote(name, safe='')}")
+        return await self._object("GET", f"/transportOrders/{quote(name, safe='')}")
 
     async def list_transport_orders(self) -> list[dict[str, Any]]:
-        return await self._call("GET", "/transportOrders")
+        return await self._collection("/transportOrders")
 
     async def withdraw_order(self, name: str, immediate: bool = False) -> None:
         # immediate=true：不等车辆确认，直接释放车辆与其占用的资源（用于车辆没回报结束的卡单）
@@ -115,10 +134,10 @@ class HttpKernelGateway:
         await self._call("POST", "/transportOrders/dispatcher/trigger")
 
     async def list_vehicles(self) -> list[dict[str, Any]]:
-        return await self._call("GET", "/vehicles")
+        return await self._collection("/vehicles")
 
     async def get_vehicle(self, name: str) -> dict[str, Any]:
-        return await self._call("GET", f"/vehicles/{quote(name, safe='')}")
+        return await self._object("GET", f"/vehicles/{quote(name, safe='')}")
 
     async def pause_vehicle(self, name: str) -> None:
         await self._call("PUT", f"/vehicles/{quote(name, safe='')}/paused?newValue=true")

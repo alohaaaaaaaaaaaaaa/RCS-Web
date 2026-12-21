@@ -16,10 +16,18 @@ import re
 from typing import Any
 
 from app.adapters.kernel_client.base import KernelGateway
+from app.application.fleet.model_state import (
+    IN_FLIGHT_ORDER_STATES,
+    VehicleState,
+    VehicleStateError,
+    capture_states,
+    model_for_put,
+    pause_and_verify,
+    restore_states,
+)
 
 logger = logging.getLogger("rcsweb.fleet")
 
-IN_FLIGHT = ("DISPATCHABLE", "BEING_PROCESSED")
 # 内核自动派的停车/充电单：可随时丢弃，写入模型后内核会按需重新派
 AUTO_TYPES = ("Park", "Charge")
 VDA_ADAPTER = "org.opentcs.commadapter.vehicle.vda5050.CommAdapterFactoryImpl"
@@ -96,15 +104,6 @@ def vda_identity(v: dict[str, Any]) -> tuple[str, str] | None:
     return (m, s) if m and s else None
 
 
-def _model_for_put(model: dict[str, Any]) -> dict[str, Any]:
-    """GET 回来的模型直接 PUT 回去：去掉内核会自己计算、不接受写入的空字段"""
-    out = copy.deepcopy(model)
-    for v in out.get("vehicles") or []:
-        for key in [k for k, val in v.items() if val is None]:
-            v.pop(key)
-    return out
-
-
 class FleetService:
     def __init__(
         self,
@@ -145,7 +144,7 @@ class FleetService:
             map_id=map_id,
             template=template,
         )
-        new_model = _model_for_put(model)
+        new_model = model_for_put(model)
         new_model["vehicles"] = [*new_model.get("vehicles", []), new_vehicle]
         await self._apply(model, new_model)
         return new_vehicle
@@ -158,7 +157,7 @@ class FleetService:
         model = await self._gateway.get_plant_model()
         if not any(v.get("name") == name for v in model.get("vehicles") or []):
             raise FleetError(f"没有找到车辆 {name}")
-        await self._apply(model, _model_for_put(model))
+        await self._apply(model, model_for_put(model))
 
     async def remove(self, name: str) -> None:
         """从内核里注销一辆 VDA5050 车。车上还有订单时拒绝。"""
@@ -172,83 +171,80 @@ class FleetService:
         state = next((v for v in await self._gateway.list_vehicles() if v.get("name") == name), {})
         if state.get("transportOrder"):
             raise FleetError(f"{name} 正在执行 {state['transportOrder']}，结束或撤销后再移除")
-        new_model = _model_for_put(model)
+        new_model = model_for_put(model)
         new_model["vehicles"] = [v for v in new_model.get("vehicles", []) if v.get("name") != name]
         await self._apply(model, new_model)
 
     async def _apply(self, old_model: dict[str, Any], new_model: dict[str, Any]) -> None:
         await self._wait_idle()
-        levels = await self._levels()
-        paused = await self._pause_all()
         try:
-            await self._gateway.put_plant_model(new_model)
-            await self._gateway.topology_update([])
-            fetched = await self._gateway.get_plant_model()
-            want = {v["name"] for v in new_model.get("vehicles", [])}
-            got = {v.get("name") for v in fetched.get("vehicles") or []}
-            if want != got:
-                raise FleetError(f"写入后核对失败：缺少 {sorted(want - got)}")
-        except Exception as e:
-            logger.warning("fleet apply failed, restoring previous model: %s", e)
-            try:
-                await self._gateway.put_plant_model(_model_for_put(old_model))
-                await self._gateway.topology_update([])
-            except Exception:
-                logger.error("fleet rollback failed", exc_info=True)
-            await self._restore(levels, paused)
-            if isinstance(e, FleetError):
+            previous = await capture_states(self._gateway)
+        except VehicleStateError as exc:
+            raise FleetError(str(exc)) from exc
+        old_names = {v["name"] for v in old_model.get("vehicles") or []}
+        new_names = {v["name"] for v in new_model.get("vehicles") or []}
+        attempted = False
+        applied = False
+        reverted = False
+        try:
+            await self._prepare_write(previous)
+            attempted = True
+            await self._write_and_check(new_model)
+            applied = True
+        except Exception as exc:
+            if attempted:
+                logger.warning("fleet apply failed, restoring previous model: %s", exc)
+                try:
+                    # PUT may reset paused flags. Recheck before writing even on rollback.
+                    await self._prepare_write(await capture_states(self._gateway))
+                    await self._write_and_check(model_for_put(old_model))
+                    reverted = True
+                except Exception as rollback_error:
+                    raise FleetError(f"写入失败：{exc}，回滚失败：{rollback_error}") from exc
+            if isinstance(exc, FleetError):
                 raise
-            raise FleetError(f"写入调度内核失败：{str(e)[:200]}") from e
-        await self._restore(levels, paused)
+            raise FleetError(f"写入调度内核失败：{str(exc)[:200]}") from exc
+        finally:
+            # A failed compensation leaves an unknown model. Do not resume
+            # dispatch on it or mask the original rollback failure.
+            if not attempted or applied or reverted:
+                try:
+                    await restore_states(
+                        self._gateway,
+                        previous,
+                        removed=old_names - new_names if applied else None,
+                        restore_levels=attempted,
+                    )
+                except Exception as exc:
+                    raise FleetError(f"车辆状态恢复失败：{exc}") from exc
+
+    async def _prepare_write(self, states: dict[str, VehicleState]) -> None:
+        await pause_and_verify(self._gateway, states)
+        if await self._busy_orders():
+            raise FleetError("暂停车辆后检测到在途订单，已中止写入")
+
+    async def _write_and_check(self, model: dict[str, Any]) -> None:
+        await self._gateway.put_plant_model(model)
+        await self._gateway.topology_update([])
+        fetched = await self._gateway.get_plant_model()
+        want = {v["name"] for v in model.get("vehicles") or []}
+        got = {v.get("name") for v in fetched.get("vehicles") or []}
+        if want != got:
+            raise FleetError(
+                f"写入后核对失败：缺少 {sorted(want - got)}，多出 {sorted(got - want)}"
+            )
+
+    async def _busy_orders(self) -> list[dict[str, Any]]:
+        return [
+            order
+            for order in await self._gateway.list_transport_orders()
+            if order.get("state") in IN_FLIGHT_ORDER_STATES and order.get("type") not in AUTO_TYPES
+        ]
 
     async def _wait_idle(self) -> None:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         deadline = loop.time() + self._timeout
-        while True:
-            orders = await self._gateway.list_transport_orders()
-            busy = [
-                o.get("name")
-                for o in orders
-                if o.get("state") in IN_FLIGHT and o.get("type") not in AUTO_TYPES
-            ]
-            if not busy:
-                return
-            if loop.time() > deadline:
+        while busy := await self._busy_orders():
+            if loop.time() >= deadline:
                 raise FleetError(f"还有 {len(busy)} 张订单在执行，等它们结束或撤销后再接入")
             await asyncio.sleep(self._poll)
-
-    async def _levels(self) -> dict[str, str]:
-        return {
-            str(v["name"]): str(v["integrationLevel"])
-            for v in await self._gateway.list_vehicles()
-            if v.get("name") and v.get("integrationLevel")
-        }
-
-    async def _pause_all(self) -> list[str]:
-        paused = []
-        for v in await self._gateway.list_vehicles():
-            try:
-                await self._gateway.pause_vehicle(v["name"])
-                paused.append(v["name"])
-            except Exception:
-                logger.warning("pause %s failed", v.get("name"), exc_info=True)
-        return paused
-
-    async def _restore(self, levels: dict[str, str], paused: list[str]) -> None:
-        for name in paused:
-            try:
-                await self._gateway.resume_vehicle(name)
-            except Exception:
-                logger.warning("resume %s failed", name, exc_info=True)
-        # 写入模型后内核会把所有车重置为"仅占位"，按写入前的状态恢复
-        try:
-            present = {v.get("name") for v in await self._gateway.list_vehicles()}
-        except Exception:
-            present = set(levels)
-        for name, level in levels.items():
-            if name not in present:
-                continue
-            try:
-                await self._gateway.set_integration_level(name, level)
-            except Exception:
-                logger.warning("restore integration level %s failed", name, exc_info=True)

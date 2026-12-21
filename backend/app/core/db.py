@@ -9,6 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import get_settings
 
 engine = create_async_engine(get_settings().database_url, pool_pre_ping=True)
+# The lock must survive business-session commits without borrowing a second
+# slot from a potentially saturated request pool. SQLite uses in-process locks.
+lock_engine = (
+    create_async_engine(engine.url, pool_pre_ping=True)
+    if engine.dialect.name == "postgresql"
+    else engine
+)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 

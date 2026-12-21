@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
@@ -37,7 +37,7 @@ async def upload_map_basemap(
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
     store: StoreDep,
     file: Annotated[UploadFile, File()],
-) -> dict:
+) -> dict[str, Any]:
     map_row = await session.get(Map, map_id)
     if map_row is None:
         raise HTTPException(status_code=404, detail="地图不存在")
@@ -100,7 +100,7 @@ async def delete_unreferenced_asset(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
     store: StoreDep,
-) -> dict:
+) -> dict[str, Any]:
     """Only unreferenced assets may be deleted; referenced images are kept for drafts."""
     asset = await session.get(MapAsset, asset_id)
     if asset is None:

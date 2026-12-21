@@ -8,7 +8,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import exists, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.adapters.persistence.models import MapAsset, MapAssetRef
 from app.core.asset_store import AssetStore
@@ -61,7 +61,7 @@ async def gc_orphan_assets(
 
 
 async def run_asset_gc(
-    session_factory,
+    session_factory: async_sessionmaker[AsyncSession],
     store: AssetStore,
     stop: asyncio.Event,
     *,

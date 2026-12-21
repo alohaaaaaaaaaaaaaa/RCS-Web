@@ -146,3 +146,11 @@ def test_locked_and_properties_survive_compile() -> None:
     assert out["paths"][0]["properties"] == [{"name": "oneWay", "value": "true"}]
     assert out["locations"][0]["locked"] is True
     assert out["locations"][0]["properties"] == [{"name": "kind", "value": "dock"}]
+
+
+def test_location_link_operation_restrictions_survive_recompile() -> None:
+    model = _min()
+    link = {"pointName": "A", "allowedOperations": ["LOAD", "UNLOAD"]}
+    model["locations"] = [{"name": "L", "links": [link]}]
+    compiled = compile_model(compile_model(model))
+    assert compiled["locations"][0]["links"] == [link]

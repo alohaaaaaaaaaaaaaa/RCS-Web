@@ -59,12 +59,23 @@ const groups = computed(() => {
   return ORDER.filter((k) => map.has(k)).map((k) => ({ kind: k, items: map.get(k)! }))
 })
 const flat = computed(() => groups.value.flatMap((g) => g.items))
-watch(query, () => (active.value = 0))
-watch(active, (i) => emit('preview', flat.value[i]?.name ?? null))
+watch(query, () => {
+  active.value = 0
+  if (searching.value) emit('preview', flat.value[0]?.name ?? null)
+})
+watch(active, (i) => {
+  if (searching.value) emit('preview', flat.value[i]?.name ?? null)
+})
+// 地图点击也能设置目标，不能让搜索词遮住刚刚选定的库位。
+watch(dest, (name) => {
+  if (name) closeSearch()
+})
 
 const placeholder = computed(() => vehicle.value ? t('dispatch.chooseVehicleDestination', { name: vehicle.value }) : t('dispatch.chooseDestination'))
 
 function openSearch() {
+  // 搜索文本不是确认过的库位。进入搜索就撤销原选择，取消搜索也不恢复旧目标。
+  if (dest.value) clear()
   searching.value = true
   query.value = ''
   active.value = 0
@@ -125,8 +136,12 @@ function pickVehicle(name: string) {
   vehicleMenu.value = false
 }
 
+const canPlace = computed(() =>
+  !searching.value && !props.busy && !!destLoc.value && ops.value.includes(operation.value),
+)
+
 function place() {
-  if (!dest.value || props.busy) return
+  if (!canPlace.value) return
   emit('place')
 }
 
@@ -231,7 +246,7 @@ defineExpose({ openSearch })
 
     <button
       class="primary go"
-      :disabled="busy || !dest"
+      :disabled="!canPlace"
       :title="dest ? '' : t('dispatch.pickDestination')"
       @mouseenter="emit('intent', true)"
       @mouseleave="emit('intent', false)"
@@ -248,11 +263,15 @@ defineExpose({ openSearch })
 <style scoped>
 .dispatch {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 8px;
 }
 .search {
   display: flex;
+  max-width: 100%;
   align-items: center;
   gap: 8px;
   width: 260px;
@@ -408,7 +427,8 @@ defineExpose({ openSearch })
 
 .ops {
   display: inline-flex;
-  height: 34px;
+  flex-wrap: wrap;
+  min-height: 34px;
   padding: 3px;
   border-radius: 10px;
   background: var(--raised);
@@ -474,5 +494,13 @@ defineExpose({ openSearch })
   border-radius: 10px;
   padding: 0 16px;
   gap: 6px;
+}
+@media (max-width: 1150px) {
+  .search, .search.focused {
+    width: 202px;
+  }
+  .ops button, .ops button:hover:not(:disabled), .ops button:active:not(:disabled) {
+    padding-inline: 8px;
+  }
 }
 </style>

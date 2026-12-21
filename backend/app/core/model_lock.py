@@ -1,40 +1,97 @@
-"""plantModel 写入互斥。
+"""Coordinate full plant-model replacement and dispatch across BFF instances.
 
-地图发布与车辆接入/移除都是"读整份模型 → 改 → 整份 PUT 回去"。
-两个流程并发时后写者会覆盖前者的改动（车辆或地图丢一个）。
-Postgres 用 session 级 advisory lock（跨 commit 持有）；SQLite/单测退回进程内 asyncio.Lock。
+The business session commits at each stage. A separate connection holds a
+transaction-scoped PostgreSQL advisory lock until the whole operation ends.
+This also releases the lock on rollback, cancellation or connection loss.
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
-logger = logging.getLogger("rcsweb.model_lock")
+from app.adapters.persistence.models import PublishJob
 
-_LOCK_KEY = 0x5243534D  # 'RCSM'，任意固定 32 位整数
+_LOCK_KEY = 0x5243534D  # 'RCSM'
 _local_lock = asyncio.Lock()
+_local_writing = False
+
+
+class ModelBusyError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("现场模型正在变更或等待恢复，请确认发布状态后再试")
+
+
+def _lock_engine(session: AsyncSession) -> AsyncEngine | None:
+    bind = session.bind
+    if bind is None or bind.dialect.name != "postgresql":
+        return None
+    from app.core.db import engine, lock_engine
+
+    bound_engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+    # The application uses a separate pool so requests already holding a
+    # business connection cannot exhaust the pool waiting for a second one.
+    return lock_engine if bound_engine is engine else bound_engine
 
 
 @asynccontextmanager
-async def plant_model_write_lock(session: AsyncSession) -> AsyncIterator[None]:
-    bind = session.bind
-    dialect = getattr(getattr(bind, "dialect", None), "name", "")
-    if dialect == "postgresql":
-        await session.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _LOCK_KEY})
+async def plant_model_write_lock(
+    session: AsyncSession, *, allow_recovery: bool = False
+) -> AsyncIterator[None]:
+    """Serialize publishers and fleet changes, and drain in-flight submissions."""
+    engine = _lock_engine(session)
+    if engine is not None:
+        async with engine.begin() as conn:
+            await conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _LOCK_KEY})
+            if not allow_recovery:
+                await _check_recovery(conn)
+            yield
+        return
+
+    global _local_writing
+    async with _local_lock:
+        if not allow_recovery:
+            await _check_recovery(session)
+        _local_writing = True
         try:
             yield
         finally:
-            try:
-                await session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _LOCK_KEY})
-            except Exception:
-                # 连接断了锁会随连接释放
-                logger.warning("pg_advisory_unlock failed", exc_info=True)
-    else:
-        async with _local_lock:
+            _local_writing = False
+
+
+async def _check_recovery(connection: AsyncSession | AsyncConnection) -> None:
+    # After a process crash the database releases the lock immediately, but
+    # a publisher may still need to verify the kernel or roll back its model.
+    pending = await connection.scalar(
+        select(PublishJob.id)
+        .where(PublishJob.state.in_(("QUIESCING", "PUBLISHING", "VERIFYING", "ROLLING_BACK")))
+        .limit(1)
+    )
+    if pending is not None:
+        raise ModelBusyError()
+
+
+@asynccontextmanager
+async def order_submission_lock(session: AsyncSession) -> AsyncIterator[None]:
+    """Share the model with other dispatchers, fail fast if it is being replaced."""
+    engine = _lock_engine(session)
+    if engine is not None:
+        async with engine.begin() as conn:
+            acquired = await conn.scalar(
+                text("SELECT pg_try_advisory_xact_lock_shared(:k)"), {"k": _LOCK_KEY}
+            )
+            if not acquired:
+                raise ModelBusyError()
+            await _check_recovery(conn)
             yield
+        return
+
+    if _local_writing:
+        raise ModelBusyError()
+    async with _local_lock:
+        await _check_recovery(session)
+        yield

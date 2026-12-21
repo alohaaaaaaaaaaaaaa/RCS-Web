@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
+import { computed, defineAsyncComponent, h, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
 import {
   NConfigProvider,
   NDialogProvider,
@@ -33,17 +33,26 @@ import { SOURCE_URL } from './shared/about'
 import { endSession, initSession, session } from './shared/auth'
 import { themeOverrides } from './shared/theme'
 import LoginGate from './shared/LoginGate.vue'
-import ApprovalsView from './approvals/ApprovalsView.vue'
-import AuditView from './audit/AuditView.vue'
-import CenterView from './center/CenterView.vue'
-import EditorView from './editor/EditorView.vue'
-import OpsView from './ops/OpsView.vue'
-import MonitorView from './monitor/MonitorView.vue'
-import OrdersView from './orders/OrdersView.vue'
-import UsersView from './users/UsersView.vue'
-import VehicleOnboardingView from './onboarding/VehicleOnboardingView.vue'
 
 const { t, locale, toggle } = useI18n()
+
+// 现场断网或更新后旧页面可能无法加载新模块。给操作员保留明确的刷新入口。
+function lazyView<T extends Component>(loader: () => Promise<{ default: T }>) {
+  return defineAsyncComponent<T>({
+    loader,
+    loadingComponent: () => h('div', { role: 'status' }, t('monitor.loading')),
+    errorComponent: () => h('button', { onClick: () => window.location.reload() }, t('shell.reloadPage')),
+  })
+}
+const ApprovalsView = lazyView(() => import('./approvals/ApprovalsView.vue'))
+const AuditView = lazyView(() => import('./audit/AuditView.vue'))
+const CenterView = lazyView(() => import('./center/CenterView.vue'))
+const EditorView = lazyView(() => import('./editor/EditorView.vue'))
+const OpsView = lazyView(() => import('./ops/OpsView.vue'))
+const MonitorView = lazyView(() => import('./monitor/MonitorView.vue'))
+const OrdersView = lazyView(() => import('./orders/OrdersView.vue'))
+const UsersView = lazyView(() => import('./users/UsersView.vue'))
+const VehicleOnboardingView = lazyView(() => import('./onboarding/VehicleOnboardingView.vue'))
 
 type Tab = 'monitor' | 'editor' | 'orders' | 'vehicles' | 'ops' | 'approvals' | 'center' | 'audit' | 'users'
 type OpsSection = 'exceptions' | 'alarms'

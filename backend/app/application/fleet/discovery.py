@@ -15,7 +15,10 @@ import ssl
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from paho.mqtt.client import Client, MQTTMessage
 
 logger = logging.getLogger("rcsweb.fleet.discovery")
 
@@ -97,15 +100,15 @@ class VdaDiscovery:
         self.connected = False
         self.last_error: str | None = None
 
-
     def start(self) -> None:
         try:
             import paho.mqtt.client as mqtt
+            from paho.mqtt.enums import CallbackAPIVersion
         except ImportError:  # pragma: no cover - 依赖缺失时只是没有发现功能
             self.last_error = "paho-mqtt 未安装"
             logger.warning("vda discovery disabled: paho-mqtt missing")
             return
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=self._client_id)
+        client = mqtt.Client(CallbackAPIVersion.VERSION2, client_id=self._client_id)
         if self._username:
             client.username_pw_set(self._username, self._password)
         if self._tls:
@@ -137,8 +140,14 @@ class VdaDiscovery:
         except Exception:
             pass
 
-
-    def _on_connect(self, client, _userdata, _flags, reason_code, _props=None) -> None:
+    def _on_connect(
+        self,
+        client: Client,
+        _userdata: object,
+        _flags: object,
+        reason_code: object,
+        _props: object = None,
+    ) -> None:
         code = getattr(reason_code, "value", reason_code)
         if code != 0:
             self.connected = False
@@ -152,12 +161,19 @@ class VdaDiscovery:
             client.subscribe(f"{self._interface}/+/+/+/{suffix}", qos=0)
         logger.info("vda discovery connected, listening for vehicles")
 
-    def _on_disconnect(self, _client, _userdata, _flags, reason_code, _props=None) -> None:
+    def _on_disconnect(
+        self,
+        _client: Client,
+        _userdata: object,
+        _flags: object,
+        reason_code: object,
+        _props: object = None,
+    ) -> None:
         self.connected = False
         if getattr(reason_code, "value", reason_code) != 0:
             self.last_error = f"MQTT 连接断开：{reason_code}"
 
-    def _on_message(self, _client, _userdata, msg) -> None:
+    def _on_message(self, _client: Client, _userdata: object, msg: MQTTMessage) -> None:
         parts = msg.topic.split("/")
         if len(parts) != 5:
             return
@@ -167,7 +183,6 @@ class VdaDiscovery:
         except Exception:
             return
         self.record(interface_name, major, manufacturer, serial, kind, payload)
-
 
     def record(
         self,

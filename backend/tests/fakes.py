@@ -93,6 +93,9 @@ class FakeKernel:
             raise RuntimeError("simulated put failure")
         self.model = copy.deepcopy(model)
         self.puts.append(copy.deepcopy(model))
+        for v in self.vehicles:
+            if "integrationLevel" in v:
+                v["integrationLevel"] = "TO_BE_RESPECTED"
 
     async def get_plant_model(self):
         return copy.deepcopy(self.model) if self.model else {}
@@ -102,12 +105,16 @@ class FakeKernel:
 
     async def pause_vehicle(self, name):
         self.paused.append(name)
+        next(v for v in self.vehicles if v["name"] == name)["paused"] = True
 
     async def resume_vehicle(self, name):
-        return None
+        next(v for v in self.vehicles if v["name"] == name)["paused"] = False
 
     async def set_integration_level(self, name, level):
         self.integration_levels.append((name, level))
+        for v in self.vehicles:
+            if v["name"] == name:
+                v["integrationLevel"] = level
 
     async def compute_routes(self, vehicle, destinations, source=None):
         self.route_queries.append((vehicle, list(destinations), source))

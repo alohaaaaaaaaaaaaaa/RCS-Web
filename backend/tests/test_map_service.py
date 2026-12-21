@@ -103,3 +103,21 @@ async def test_draft_optimistic_lock(session):
     # 携带正确版本 → 成功，版本递增
     saved2 = await svc.save_draft(draft.id, payload(), expected_lock_version=1)
     assert saved2.lock_version == 2
+
+
+async def test_submit_pins_revision_and_lock_version(session):
+    from app.application.maps.service import ConflictError
+
+    m, svc = await setup(session)
+    d = await svc.get_or_create_draft(m.id)
+    await svc.save_draft(d.id, payload())
+    preview_version = d.lock_version
+    await svc.save_draft(d.id, {**payload(), "name": "edited after preview"})
+    with pytest.raises(ConflictError):
+        await svc.submit_draft(d.id, uuid.uuid4(), expected_lock_version=preview_version)
+    version = await svc.submit_draft(d.id, uuid.uuid4(), expected_lock_version=d.lock_version)
+    assert version.payload["name"] == "edited after preview"
+    next_draft = await svc.get_or_create_draft(m.id)
+    assert next_draft.id != d.id
+    with pytest.raises(ConflictError):
+        await svc.get_or_create_draft(m.id, expected_draft_id=d.id)

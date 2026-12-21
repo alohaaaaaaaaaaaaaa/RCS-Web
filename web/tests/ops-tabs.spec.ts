@@ -2,12 +2,9 @@ import { expect, test } from '@playwright/test'
 
 test('运维中心是一个入口、两个 Tab', async ({ page }) => {
   await page.goto('/ops/exceptions')
-  if (await page.getByPlaceholder('密码').count()) {
-    await page.getByPlaceholder('用户名').fill('admin')
-    await page.getByPlaceholder('密码').fill('admin123')
-    await page.getByRole('button', { name: '登录', exact: true }).click()
-    await page.waitForTimeout(1000)
-  }
+  await page.getByPlaceholder('用户名').fill('admin')
+  await page.getByPlaceholder('密码').fill('admin123')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
 
   // 侧栏只有一个运维中心，不再挂两个子菜单
   await expect(page.locator('.n-menu-item-content', { hasText: '运维中心' })).toHaveCount(1)

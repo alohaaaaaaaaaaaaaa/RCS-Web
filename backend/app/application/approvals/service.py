@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import ApprovalRequest
 
 
 class ApprovalError(RuntimeError):
+    pass
+
+
+class ApprovalNotFound(ApprovalError):
     pass
 
 
@@ -27,8 +32,10 @@ class ApprovalService:
         target_type: str,
         target_id: uuid.UUID,
         requested_by: uuid.UUID,
-        payload: dict | None = None,
+        payload: dict[str, Any] | None = None,
         reason: str = "",
+        *,
+        commit: bool = True,
     ) -> ApprovalRequest:
         req = ApprovalRequest(
             site_id=site_id,
@@ -42,33 +49,63 @@ class ApprovalService:
             expires_at=datetime.now(UTC) + timedelta(minutes=self._expiry),
         )
         self._session.add(req)
-        await self._session.commit()
+        if commit:
+            await self._session.commit()
+        else:
+            await self._session.flush()
         return req
 
     async def approve(
-        self, approval_id: uuid.UUID, approver: uuid.UUID, reason: str = ""
+        self, approval_id: uuid.UUID, approver: uuid.UUID, reason: str = "", *, commit: bool = True
     ) -> ApprovalRequest:
-        req = await self._get(approval_id)
-        self._check_pending(req)
-        if req.requested_by == approver:
-            raise ApprovalError("不能审批自己发起的请求")
-        req.status = "approved"
-        req.decided_by = approver
-        req.decided_at = datetime.now(UTC)
-        req.reason = reason or req.reason
-        await self._session.commit()
-        return req
+        return await self._decide(approval_id, approver, reason, approve=True, commit=commit)
 
     async def reject(
-        self, approval_id: uuid.UUID, approver: uuid.UUID, reason: str = ""
+        self, approval_id: uuid.UUID, approver: uuid.UUID, reason: str = "", *, commit: bool = True
     ) -> ApprovalRequest:
-        req = await self._get(approval_id)
-        self._check_pending(req)
-        req.status = "rejected"
-        req.decided_by = approver
-        req.decided_at = datetime.now(UTC)
-        req.reason = reason
-        await self._session.commit()
+        return await self._decide(approval_id, approver, reason, approve=False, commit=commit)
+
+    async def _decide(
+        self,
+        approval_id: uuid.UUID,
+        approver: uuid.UUID,
+        reason: str,
+        *,
+        approve: bool,
+        commit: bool,
+    ) -> ApprovalRequest:
+        # A stale ORM object must never overwrite another approver's decision.
+        now = datetime.now(UTC)
+        stmt = update(ApprovalRequest).where(
+            ApprovalRequest.id == approval_id,
+            ApprovalRequest.status == "pending",
+            ApprovalRequest.expires_at > now,
+        )
+        if approve:
+            stmt = stmt.where(ApprovalRequest.requested_by != approver)
+        if reason or not approve:
+            stmt = stmt.values(reason=reason)
+        stmt = (
+            stmt.values(
+                status="approved" if approve else "rejected",
+                decided_by=approver,
+                decided_at=now,
+            )
+            .returning(ApprovalRequest)
+            .execution_options(synchronize_session=False, populate_existing=True)
+        )
+        req = (await self._session.execute(stmt)).scalar_one_or_none()
+        if req is None:
+            current = await self._session.get(ApprovalRequest, approval_id, populate_existing=True)
+            if current is None:
+                raise ApprovalNotFound(f"审批请求 {approval_id} 不存在")
+            if current.status != "pending":
+                raise ApprovalError(f"审批请求状态为 {current.status}，不可操作")
+            if current.expires_at.replace(tzinfo=UTC) <= now:
+                raise ApprovalError("审批请求已过期")
+            raise ApprovalError("不能审批自己发起的请求")
+        if commit:
+            await self._session.commit()
         return req
 
     async def list_pending(self, site_id: uuid.UUID) -> list[ApprovalRequest]:
@@ -82,24 +119,3 @@ class ApprovalService:
                 )
             ).scalars()
         )
-
-    async def _get(self, approval_id: uuid.UUID) -> ApprovalRequest:
-        # 行锁：两个审批人并发 approve 时只有一个能通过 _check_pending，
-        # 另一个在锁释放后看到 approved → 409，避免创建两个发布任务。
-        # SQLite 不支持 FOR UPDATE，SQLAlchemy 会忽略（测试环境仍走单线程）。
-        req = (
-            await self._session.execute(
-                select(ApprovalRequest)
-                .where(ApprovalRequest.id == approval_id)
-                .with_for_update()
-            )
-        ).scalars().first()
-        if req is None:
-            raise ApprovalError(f"审批请求 {approval_id} 不存在")
-        return req
-
-    def _check_pending(self, req: ApprovalRequest) -> None:
-        if req.status != "pending":
-            raise ApprovalError(f"审批请求状态为 {req.status}，不可操作")
-        if req.expires_at.replace(tzinfo=UTC) < datetime.now(UTC):
-            raise ApprovalError("审批请求已过期")

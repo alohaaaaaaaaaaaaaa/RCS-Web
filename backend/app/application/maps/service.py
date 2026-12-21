@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import Map, MapAsset, MapAssetRef, MapDraft, MapVersion
@@ -45,13 +46,32 @@ class MapService:
             ).scalars()
         )
 
-    async def get_or_create_draft(self, map_id: uuid.UUID) -> MapDraft:
-        """取当前编辑草稿；没有（或已提交）则以下一修订号创建空草稿。"""
-        latest = (
-            await self._session.execute(
-                select(MapDraft).where(MapDraft.map_id == map_id).order_by(MapDraft.revision.desc())
-            )
-        ).scalars().first()
+    async def get_or_create_draft(
+        self, map_id: uuid.UUID, expected_draft_id: uuid.UUID | None = None
+    ) -> MapDraft:
+        """A preview always refers to a specific draft, even across revisions."""
+        latest_query = (
+            select(MapDraft)
+            .where(MapDraft.map_id == map_id)
+            .order_by(MapDraft.revision.desc())
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
+        latest = await self._session.scalar(latest_query)
+        if expected_draft_id is not None and (
+            latest is None or latest.id != expected_draft_id or latest.state != "EDITING"
+        ):
+            raise ConflictError("草稿版本已经变更，请重新加载并确认")
+        if latest and latest.state == "EDITING":
+            return latest
+
+        # Concurrent editors opening a new revision must share one draft.
+        parent = await self._session.scalar(
+            select(Map.id).where(Map.id == map_id).with_for_update()
+        )
+        if parent is None:
+            raise PublishError(f"map {map_id} 不存在")
+        latest = await self._session.scalar(latest_query)
         if latest and latest.state == "EDITING":
             return latest
         revision = (latest.revision + 1) if latest else 1
@@ -72,8 +92,8 @@ class MapService:
     async def save_draft(
         self,
         draft_id: uuid.UUID,
-        payload: dict,
-        editor_meta: dict | None = None,
+        payload: dict[str, Any],
+        editor_meta: dict[str, Any] | None = None,
         expected_lock_version: int | None = None,
     ) -> MapDraft:
         """保存草稿（整体覆盖 + 乐观锁：expected_lock_version 不匹配则冲突）。"""
@@ -81,28 +101,48 @@ class MapService:
         if draft is None:
             raise PublishError(f"draft {draft_id} 不存在")
         if draft.state != "EDITING":
-            raise PublishError(f"draft {draft_id} 状态 {draft.state} 不可编辑")
+            raise ConflictError("草稿已被提交，请重新加载并确认")
         map_row = await self._session.get(Map, draft.map_id)
         if map_row is not None and map_row.is_template:
             raise PublishError("内置地图模板只读，不能修改")
         if expected_lock_version is not None and draft.lock_version != expected_lock_version:
             raise ConflictError(
-                f"草稿已被他人修改（当前版本 {draft.lock_version}，"
-                f"你基于 {expected_lock_version}）"
+                f"草稿已被他人修改（当前版本 {draft.lock_version}，你基于 {expected_lock_version}）"
             )
         # 即时校验（编辑器侧已有同规则；这里是服务端兜底）
         issues = precheck_model(payload)
         if any(i["severity"] == "error" for i in issues):
             raise PublishError(f"校验失败: {[i['detail'] for i in issues]}")
-        draft.payload = payload
-        draft.editor_meta = editor_meta or {}
-        await self._sync_basemap_ref(draft, draft.editor_meta)
-        draft.updated_at = datetime.now(UTC)
-        draft.lock_version = draft.lock_version + 1
+        saved = await self._update_editing(
+            draft,
+            payload=payload,
+            editor_meta=editor_meta or {},
+            lock_version=draft.lock_version + 1,
+        )
+        await self._sync_basemap_ref(saved, saved.editor_meta)
         await self._session.commit()
-        return draft
+        return saved
 
-    async def _sync_basemap_ref(self, draft: MapDraft, meta: dict) -> None:
+    async def _update_editing(self, draft: MapDraft, **changes: Any) -> MapDraft:
+        # Both save and submit must win this compare-and-swap before changing
+        # references or creating versions, even with an old identity-map row.
+        stmt = (
+            update(MapDraft)
+            .where(
+                MapDraft.id == draft.id,
+                MapDraft.state == "EDITING",
+                MapDraft.lock_version == draft.lock_version,
+            )
+            .values(**changes, updated_at=datetime.now(UTC))
+            .returning(MapDraft)
+            .execution_options(synchronize_session=False, populate_existing=True)
+        )
+        changed = (await self._session.execute(stmt)).scalar_one_or_none()
+        if changed is None:
+            raise ConflictError("草稿已被他人修改或提交，请重新加载并确认")
+        return changed
+
+    async def _sync_basemap_ref(self, draft: MapDraft, meta: dict[str, Any]) -> None:
         """草稿保存时同步底图引用；图片本体只在 MinIO 存一份。"""
         await self._session.execute(
             delete(MapAssetRef).where(
@@ -130,7 +170,14 @@ class MapService:
             )
         )
 
-    async def submit_draft(self, draft_id: uuid.UUID, created_by: uuid.UUID) -> MapVersion:
+    async def submit_draft(
+        self,
+        draft_id: uuid.UUID,
+        created_by: uuid.UUID,
+        expected_lock_version: int | None = None,
+        *,
+        commit: bool = True,
+    ) -> MapVersion:
         """提交草稿：编译成 kernel 模型 → 全量预检 → 快照为不可变版本。"""
         draft = await self._session.get(MapDraft, draft_id)
         if draft is None:
@@ -138,11 +185,16 @@ class MapService:
         map_row = await self._session.get(Map, draft.map_id)
         if map_row is not None and map_row.is_template:
             raise PublishError("内置地图模板只读，不能生成版本")
+        if draft.state != "EDITING" or (
+            expected_lock_version is not None and draft.lock_version != expected_lock_version
+        ):
+            raise ConflictError("草稿已被他人修改或提交，请重新检查差异")
         compiled = compile_model(draft.payload)
         issues = precheck_model(compiled)
         if any(i["severity"] == "error" for i in issues):
             raise PublishError(f"预检失败: {[i['detail'] for i in issues]}")
 
+        await self._update_editing(draft, state="SUBMITTED")
         version = MapVersion(
             map_id=draft.map_id,
             revision=draft.revision,
@@ -152,8 +204,10 @@ class MapService:
             created_by=created_by,
         )
         self._session.add(version)
-        draft.state = "SUBMITTED"
-        await self._session.commit()
+        if commit:
+            await self._session.commit()
+        else:
+            await self._session.flush()
         return version
 
     async def list_versions(self, map_id: uuid.UUID) -> list[MapVersion]:

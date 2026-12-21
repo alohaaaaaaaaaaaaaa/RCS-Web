@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -36,9 +36,15 @@ class CreateMapBody(BaseModel):
 
 
 class SaveDraftBody(BaseModel):
-    payload: dict
-    editor_meta: dict = {}
+    payload: dict[str, Any]
+    editor_meta: dict[str, Any] = {}
+    draft_id: uuid.UUID | None = None
     expected_lock_version: int | None = None
+
+
+class SubmitDraftBody(BaseModel):
+    draft_id: uuid.UUID
+    expected_lock_version: int
 
 
 class PublishBody(BaseModel):
@@ -56,7 +62,7 @@ async def create_map(
     session: SessionDep,
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
-):
+) -> dict[str, Any]:
     svc = MapService(session)
     from app.core.site_context import resolve_site_or_none
 
@@ -87,7 +93,7 @@ async def list_maps(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-):
+) -> list[dict[str, Any]]:
     svc = MapService(session)
     maps = await svc.list_maps(site_id)
     return [
@@ -108,7 +114,7 @@ async def delete_map(
     session: SessionDep,
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
-):
+) -> dict[str, Any]:
     """Hard-delete a map that is not currently deployed.
 
     History/audit for a live map must not be deleted; an ACTIVE or in-flight
@@ -123,16 +129,20 @@ async def delete_map(
     busy_states = ("QUEUED", "QUIESCING", "PUBLISHING", "VERIFYING", "ROLLING_BACK", "ACTIVE")
     version_ids = select(MapVersion.id).where(MapVersion.map_id == map_id)
     active = (
-        await session.execute(
-            select(PublishJob).where(
-                or_(
-                    PublishJob.map_version_id.in_(version_ids),
-                    PublishJob.rollback_to_version_id.in_(version_ids),
-                ),
-                PublishJob.state.in_(busy_states),
+        (
+            await session.execute(
+                select(PublishJob).where(
+                    or_(
+                        PublishJob.map_version_id.in_(version_ids),
+                        PublishJob.rollback_to_version_id.in_(version_ids),
+                    ),
+                    PublishJob.state.in_(busy_states),
+                )
             )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     if active is not None:
         raise HTTPException(
             status_code=409,
@@ -179,7 +189,7 @@ async def get_draft(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-):
+) -> dict[str, Any]:
     svc = MapService(session)
     d = await svc.get_or_create_draft(map_id)
     return {
@@ -200,10 +210,10 @@ async def save_draft(
     session: SessionDep,
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
-):
+) -> dict[str, Any]:
     svc = MapService(session)
-    draft = await svc.get_or_create_draft(map_id)
     try:
+        draft = await svc.get_or_create_draft(map_id, body.draft_id)
         d = await svc.save_draft(
             draft.id, body.payload, body.editor_meta, body.expected_lock_version
         )
@@ -225,7 +235,7 @@ async def precheck_draft(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-):
+) -> dict[str, Any]:
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
         compiled = compile_model(draft.payload or {})
@@ -245,7 +255,7 @@ async def route_check(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-):
+) -> dict[str, Any]:
     """给发布弹窗用：只检查地图本身，不依赖当前车辆。"""
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
@@ -266,11 +276,17 @@ async def submit_draft(
     session: SessionDep,
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
-):
+    body: SubmitDraftBody | None = None,
+) -> dict[str, Any]:
     svc = MapService(session)
-    draft = await svc.get_or_create_draft(map_id)
     try:
-        version = await svc.submit_draft(draft.id, user.id)
+        # Legacy clients may submit the latest draft without a request body.
+        draft = await svc.get_or_create_draft(map_id, body.draft_id if body else None)
+        version = await svc.submit_draft(
+            draft.id, user.id, body.expected_lock_version if body else None, commit=False
+        )
+    except ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except PublishError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
 
@@ -300,7 +316,7 @@ async def list_versions(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-):
+) -> list[dict[str, Any]]:
     svc = MapService(session)
     versions = await svc.list_versions(map_id)
     version_ids = [v.id for v in versions]
@@ -330,7 +346,6 @@ async def list_versions(
     ]
 
 
-
 @router.post("/versions/{version_id}/publish")
 async def publish_version(
     version_id: uuid.UUID,
@@ -339,7 +354,7 @@ async def publish_version(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:publish"))],
     gateway: GatewayDep,
-):
+) -> dict[str, Any]:
     # 需要审批时：创建审批请求，等待审批后由 /approvals/{id}/approve 触发发布
     if get_settings().require_publish_approval:
         from app.application.approvals.service import ApprovalService
@@ -367,6 +382,7 @@ async def publish_version(
             version_id,
             user.id,
             payload={"strategy": body.strategy},
+            commit=False,
         )
         audit_row.reason = f"approval={req.id}"
         await session.commit()
@@ -392,7 +408,7 @@ async def publish_version(
             actor=user.id,
         )
         job = await svc.create_job(
-            version_id, strategy=body.strategy, requested_by=user.id
+            version_id, strategy=body.strategy, requested_by=user.id, commit=False
         )
         audit_row.reason = f"job={job.id}"
         await session.commit()
@@ -411,7 +427,7 @@ async def get_publish(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-):
+) -> dict[str, Any]:
     job = await session.get(PublishJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="发布任务不存在")
@@ -434,7 +450,7 @@ async def get_version(
     session: SessionDep,
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
-):
+) -> dict[str, Any]:
     version = await session.get(MapVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="版本不存在")

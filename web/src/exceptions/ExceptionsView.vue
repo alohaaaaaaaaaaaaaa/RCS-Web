@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { CircleCheck, Clock, MapPin, RefreshCw, Truck } from '@lucide/vue'
 import { api } from '../monitor/api'
 import type { OrderState, VehicleState } from '../monitor/api'
-import { bff } from '../shared/bff'
+import { bff, type LedgerRow } from '../shared/bff'
 import { applyLedgerState, formatDuration, orderInsight } from '../shared/orderInsights'
 import { useI18n } from '../i18n'
 
@@ -12,7 +12,8 @@ const { t } = useI18n()
 
 const orders = ref<OrderState[]>([])
 const vehicles = ref<VehicleState[]>([])
-const ledgerStates = ref<Record<string, string>>({})
+const pending = ref<LedgerRow[]>([])
+const ready = ref(false)
 const now = ref(Date.now())
 const busy = ref(false)
 const msg = ref('')
@@ -52,14 +53,17 @@ async function refresh() {
     const [os, vs, ledger] = await Promise.all([
       api.orders(),
       api.vehicles(),
-      bff.orders().catch(() => null),
+      bff.orders(),
     ])
-    ledgerStates.value = ledger?.ledger_states ?? {}
-    orders.value = os.map((o) => applyLedgerState(o, ledgerStates.value))
+    // 同一份账本请求包含内核订单快照，不能把未结但已从内核消失的订单算成正常。
+    pending.value = ledger.ledger_open.filter((o) => !(o.name in ledger.kernel_orders))
+    ready.value = true
+    orders.value = os.map((o) => applyLedgerState(o, ledger.ledger_states))
     vehicles.value = vs
     now.value = Date.now()
     msg.value = ''
   } catch (e) {
+    ready.value = false
     msg.value = t('exceptions.refreshFail', { err: String(e) })
   } finally {
     busy.value = false
@@ -111,6 +115,7 @@ defineExpose({ refresh })
     </header>
 
     <main class="page-body">
+      <p v-if="embedded && msg" class="head-msg" role="alert">{{ msg }}</p>
       <div class="stat-strip">
         <div class="stat" :class="{ warnbg: stalledCount > 0 }">
           <span class="stat-label"><span class="dot warn" />{{ t('exceptions.stalled') }}</span>
@@ -122,17 +127,25 @@ defineExpose({ refresh })
         </div>
         <div class="stat">
           <span class="stat-label">{{ t('exceptions.total') }}</span>
-          <span class="stat-value">{{ rows.length }}</span>
+          <span class="stat-value">{{ ready ? rows.length + pending.length : '—' }}</span>
         </div>
       </div>
 
-      <div v-if="!rows.length" class="card empty all-clear">
+      <div v-if="ready && !rows.length && !pending.length" class="card empty all-clear">
         <span class="empty-icon ok"><CircleCheck :size="22" :stroke-width="1.75" /></span>
         <span class="empty-title">{{ t('exceptions.empty') }}</span>
         <span>{{ t('exceptions.emptyHint') }}</span>
       </div>
 
       <div v-else class="list">
+        <article v-for="order in pending" :key="'pending:' + order.name" class="card xcard">
+          <div class="xcard-head">
+            <span class="xname">{{ order.name }}</span>
+            <span class="tag warn">{{ t(order.state === 'RECONCILING' ? 'orders.reconciling' : 'orders.lostState') }}</span>
+          </div>
+          <p class="reason">{{ t('orders.lostHint') }}</p>
+          <a href="/orders">{{ t('orders.title') }}</a>
+        </article>
         <article v-for="row in rows" :key="row.order.name" class="card xcard" :class="{ stall: row.insight.stalled }">
           <div class="xcard-head">
             <span class="xname">{{ row.order.name }}</span>

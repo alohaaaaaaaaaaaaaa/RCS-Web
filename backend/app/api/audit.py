@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
@@ -24,7 +24,7 @@ async def list_audit(
     _perm: Annotated[User, Depends(require_permission("audit:read"))],
     action: str | None = None,
     limit: int = 100,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     try:
         site = await resolve_site(session)
     except SiteResolutionError as e:

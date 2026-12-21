@@ -101,3 +101,20 @@ async def test_withdraw_race_keeps_withdrawn(db) -> None:
             )
         ).scalars().all()
         assert any(e.event_type == "kernel_failed_after_withdraw" for e in events)
+
+
+async def test_empty_site_waits_until_next_reconcile(session_factory, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.application.orders import sync
+    from tests.fakes import FakeKernel
+
+    stop = asyncio.Event()
+    sleep = AsyncMock()
+    monkeypatch.setattr(sync, "asyncio", SimpleNamespace(sleep=sleep))
+    kernel = FakeKernel()
+    kernel.aclose = AsyncMock(side_effect=stop.set)
+    await sync.run_periodic_reconcile(session_factory, lambda: kernel, stop, 300, True)
+    assert [call.args for call in sleep.await_args_list] == [(10,), (300,)]

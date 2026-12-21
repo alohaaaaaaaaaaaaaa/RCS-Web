@@ -21,7 +21,7 @@ logger = logging.getLogger("rcsweb.orders.notify")
 
 RETRY_DELAYS = (5.0, 30.0, 120.0)
 _SEMS: dict[str, asyncio.Semaphore] = {}
-_TASKS: set[asyncio.Task] = set()
+_TASKS: set[asyncio.Task[None]] = set()
 _client: httpx.AsyncClient | None = None
 
 

@@ -47,7 +47,7 @@ async def readyz(response: Response) -> dict[str, object]:
         try:
             import redis.asyncio as aioredis
 
-            r = aioredis.from_url(settings.redis_url)
+            r = aioredis.Redis.from_url(settings.redis_url)
             await r.ping()
             await r.aclose()
             checks["redis"] = "ok"

@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
@@ -27,7 +28,7 @@ logger = logging.getLogger("rcsweb")
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # SQLite 原生/开发模式自动建表：Alembic 基线是 PostgreSQL 专用 SQL
     # （uuid / timestamptz / gen_random_uuid()），SQLite 跑不了迁移。
     # 生产 Postgres 必须走 Alembic；这里显式忽略 DB_AUTOCREATE，避免误用。
@@ -184,27 +185,30 @@ async def lifespan(app: FastAPI):
     yield
     if discovery is not None:
         discovery.stop()
-    if hb_task is not None:
-        hb_task.cancel()
     if sync_stop is not None:
         sync_stop.set()
-    if sync_task is not None:
-        sync_task.cancel()
-    if reconcile_task is not None:
-        reconcile_task.cancel()
-    if watchdog_task is not None:
-        watchdog_task.cancel()
     if publish_task is not None:
-        publish_task.cancel()
         from app.application.publish import worker as publish_worker
 
         publish_worker.wake_event = None
-    if asset_gc_task is not None:
-        asset_gc_task.cancel()
+    tasks = [
+        task
+        for task in (hb_task, sync_task, reconcile_task, watchdog_task, publish_task, asset_gc_task)
+        if task is not None
+    ]
+    for task in tasks:
+        task.cancel()
+    # Wait for cancellation handlers to release leases and locks before closing pools.
+    await asyncio.gather(*tasks, return_exceptions=True)
     # 统一关闭 kernel 共享 HTTP 客户端
     from app.adapters.kernel_client.pool import close_client
 
     await close_client()
+    from app.core.db import engine, lock_engine
+
+    if lock_engine is not engine:
+        await lock_engine.dispose()
+    await engine.dispose()
     logger.info("rcs-web stopped")
 
 
@@ -272,10 +276,15 @@ def create_app() -> FastAPI:
     from fastapi.responses import JSONResponse
 
     from app.adapters.kernel_client.http import KernelApiError
+    from app.core.model_lock import ModelBusyError
     from app.core.request_context import get_request_id
 
+    @app.exception_handler(ModelBusyError)
+    async def _model_busy(request: Request, exc: ModelBusyError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     @app.exception_handler(KernelApiError)
-    async def _kernel_error(request, exc: KernelApiError):
+    async def _kernel_error(request: Request, exc: KernelApiError) -> JSONResponse:
         logger.warning(
             "kernel api error rid=%s %s %s -> %s",
             get_request_id(request),
@@ -293,7 +302,7 @@ def create_app() -> FastAPI:
         )
 
     @app.exception_handler(Exception)
-    async def _unhandled(request, exc: Exception):
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
         logger.exception(
             "unhandled error rid=%s %s %s: %s",
             get_request_id(request),
