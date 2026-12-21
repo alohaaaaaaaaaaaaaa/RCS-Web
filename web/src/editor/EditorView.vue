@@ -2636,7 +2636,7 @@ watch(
                 </button>
               </div>
             </div>
-            <div class="field">
+            <div v-if="editorMode === 'advanced'" class="field">
               <span class="field-label">{{ t('editor.layer') }}</span>
               <NSelect
                 :value="layerOf(selectedPoint)"
@@ -2682,7 +2682,7 @@ watch(
                 {{ t('editor.reverseDirection') }}
               </NTooltip>
             </div>
-            <div class="field">
+            <div v-if="editorMode === 'advanced'" class="field">
               <span class="field-label">{{ t('editor.layer') }}</span>
               <NSelect
                 :value="layerOf(selectedPathObj)"
@@ -2738,7 +2738,7 @@ watch(
                 @update:value="(v: string) => { pushHistory(); selectedLocObj!.typeName = v; draw() }"
               />
             </div>
-            <div class="field">
+            <div v-if="editorMode === 'advanced'" class="field">
               <span class="field-label">{{ t('editor.layer') }}</span>
               <NSelect
                 :value="layerOf(selectedLocObj)"

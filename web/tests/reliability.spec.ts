@@ -669,6 +669,47 @@ test('关闭订单详情取消在途请求，慢响应不会重新打开侧栏',
   await expect(page.locator('.d-bar')).toHaveCount(0)
 })
 
+test('简单模式隐藏点、路径和库位的图层选择，切换模式保留图层和路径设置', async ({ page }) => {
+  const layout = { layerId: 2 }
+  const payload = {
+    ...model,
+    points: model.points.map((p) => ({ ...p, layout })),
+    paths: model.paths.map((p) => ({ ...p, layout })),
+    locations: model.locations.map((l) => ({ ...l, layout })),
+  }
+  const writes: string[] = []
+  await page.route('**/api/maps/shop/draft', (route) => {
+    if (route.request().method() === 'PUT') writes.push(route.request().url())
+    return route.fulfill({ json: { id: 'current', revision: 5, lock_version: 3, payload, editor_meta: {} } })
+  })
+  await page.goto('/editor/shop')
+  await expect(page.locator('.map-context-rev')).toHaveText('rev 5')
+  const canvas = page.locator('.editor canvas')
+  const position = await canvas.evaluate(({ clientWidth: w, clientHeight: h }) => ({
+    x: w / 2, y: h / 2 - 4 + 500 * Math.min((w - 144) / 3000, (h - 136) / 1000),
+  }))
+  await canvas.click({ position })
+  const layer = page.locator('.side .field').filter({ has: page.getByText('图层', { exact: true }) })
+  const toggleModes = async () => {
+    await expect(layer).toHaveCount(0)
+    await page.getByRole('button', { name: '高级', exact: true }).click()
+    await expect(layer).toContainText('图层 2（5）')
+    await page.getByRole('button', { name: '简单', exact: true }).click()
+    await expect(layer).toHaveCount(0)
+  }
+  await expect(page.getByText('前进限速', { exact: false })).toBeVisible()
+  await expect(page.getByText('倒车限速', { exact: false })).toBeVisible()
+  await expect(page.getByText('封锁路径', { exact: true })).toBeVisible()
+  await toggleModes()
+  await page.locator('.path-ends .chip').first().click()
+  await expect(page.locator('.side .obj-title h3')).toHaveText('P1')
+  await toggleModes()
+  await page.locator('.side .chips .chip').first().click()
+  await expect(page.getByLabel('库位名称')).toHaveValue('Goods out 01')
+  await toggleModes()
+  expect(writes).toEqual([])
+})
+
 test('编辑器同一帧合并多次悬停，允许仅逆行并阻止双向零速', async ({ page }) => {
   const speeds: number[] = []
   await page.route('**/api/maps/shop/draft', (route) => {
