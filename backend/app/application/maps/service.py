@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.persistence.models import Map, MapAsset, MapAssetRef, MapDraft, MapVersion
+from app.adapters.persistence.models import Map, MapAssetRef, MapDraft, MapVersion
 from app.application.plant_model.precheck import compile_model, precheck_model
 from app.application.publish.service import PublishError, PublishService
 
@@ -144,22 +144,30 @@ class MapService:
 
     async def _sync_basemap_ref(self, draft: MapDraft, meta: dict[str, Any]) -> None:
         """草稿保存时同步底图引用；图片本体只在 MinIO 存一份。"""
+        basemap = meta.get("basemap") if isinstance(meta, dict) else None
+        raw_id = (basemap.get("assetId") or basemap.get("asset_id")) if isinstance(
+            basemap, dict
+        ) else None
+        asset_id = None
+        if raw_id:
+            try:
+                asset_id = uuid.UUID(str(raw_id))
+            except (TypeError, ValueError) as exc:
+                raise PublishError("底图编号无效") from exc
+            # Validate ownership before deleting the old reference.
+            site = select(Map.site_id).where(Map.id == draft.map_id).scalar_subquery()
+            allowed = await self._session.scalar(
+                select(MapAssetRef.id).join(Map, Map.id == MapAssetRef.map_id)
+                .where(MapAssetRef.asset_id == asset_id, Map.site_id == site).limit(1)
+            )
+            if allowed is None:
+                raise PublishError("底图未在当前现场上传")
         await self._session.execute(
             delete(MapAssetRef).where(
                 MapAssetRef.draft_id == draft.id, MapAssetRef.kind == "basemap"
             )
         )
-        basemap = meta.get("basemap") if isinstance(meta, dict) else None
-        if not isinstance(basemap, dict):
-            return
-        raw_id = basemap.get("assetId") or basemap.get("asset_id")
-        if not raw_id:
-            return
-        try:
-            asset_id = uuid.UUID(str(raw_id))
-        except (TypeError, ValueError):
-            return
-        if await self._session.get(MapAsset, asset_id) is None:
+        if asset_id is None:
             return
         self._session.add(
             MapAssetRef(
@@ -189,7 +197,10 @@ class MapService:
             expected_lock_version is not None and draft.lock_version != expected_lock_version
         ):
             raise ConflictError("草稿已被他人修改或提交，请重新检查差异")
-        compiled = compile_model(draft.payload)
+        try:
+            compiled = compile_model(draft.payload)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise PublishError(f"草稿编译失败: {exc}") from exc
         issues = precheck_model(compiled)
         if any(i["severity"] == "error" for i in issues):
             raise PublishError(f"预检失败: {[i['detail'] for i in issues]}")

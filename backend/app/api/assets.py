@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import Map, MapAsset, MapAssetRef, User
+from app.api.site_scope import local_map, local_site_id
 from app.application.assets.service import (
     AssetValidationError,
     asset_payload,
@@ -38,9 +39,7 @@ async def upload_map_basemap(
     store: StoreDep,
     file: Annotated[UploadFile, File()],
 ) -> dict[str, Any]:
-    map_row = await session.get(Map, map_id)
-    if map_row is None:
-        raise HTTPException(status_code=404, detail="地图不存在")
+    map_row = await local_map(session, map_id)
     if map_row.is_template:
         raise HTTPException(status_code=409, detail="内置地图模板只读，不能上传底图")
     max_bytes = get_settings().basemap_max_bytes
@@ -75,7 +74,12 @@ async def get_asset_content(
     _perm: Annotated[User, Depends(require_permission("map:read"))],
     store: StoreDep,
 ) -> Response:
-    asset = await session.get(MapAsset, asset_id)
+    site_id = await local_site_id(session)
+    asset = await session.scalar(
+        select(MapAsset).join(MapAssetRef, MapAssetRef.asset_id == MapAsset.id)
+        .join(Map, Map.id == MapAssetRef.map_id)
+        .where(MapAsset.id == asset_id, Map.site_id == site_id)
+    )
     if asset is None:
         raise HTTPException(status_code=404, detail="底图不存在")
     try:

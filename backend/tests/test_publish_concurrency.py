@@ -17,7 +17,12 @@ from app.adapters.persistence.models import (
 from app.api.approval_routes import DecisionBody, approve, reject
 from app.application.approvals.service import ApprovalService
 from app.application.maps.service import ConflictError, MapService
-from app.core.model_lock import ModelBusyError, order_submission_lock, plant_model_write_lock
+from app.core.model_lock import (
+    ModelBusyError,
+    order_confirmation_lock,
+    order_submission_lock,
+    plant_model_write_lock,
+)
 from tests.fakes import FakeKernel
 from tests.test_map_service import payload, setup
 
@@ -79,6 +84,8 @@ async def test_overlapping_approval_and_rejection(pg_session_factory):
 
 async def test_model_exclusion_survives_commit_and_cancellation(pg_session_factory):
     factory = pg_session_factory
+    async with factory() as session:
+        await setup(session)
     ready = asyncio.Event()
     blocked = asyncio.Event()
 
@@ -134,9 +141,65 @@ async def test_publish_with_pending_recovery_rejects_fleet_and_orders(session):
         )
     )
     await session.commit()
-    for acquire in (plant_model_write_lock, order_submission_lock):
+    for acquire in (plant_model_write_lock, order_submission_lock, order_confirmation_lock):
         with pytest.raises(ModelBusyError):
             async with acquire(session):
                 pytest.fail("unfinished recovery must block writes")
     async with plant_model_write_lock(session, allow_recovery=True):
         pass
+
+
+async def test_model_lock_timeout_releases_only_waiters(pg_session_factory, monkeypatch):
+    from app.core import model_lock
+
+    async with pg_session_factory() as session:
+        await setup(session)
+    async with pg_session_factory() as holder, pg_session_factory() as waiter:
+        async with plant_model_write_lock(holder):
+            with monkeypatch.context() as patch:
+                patch.setattr(model_lock, "LOCK_WAIT_S", 0.1)
+                with pytest.raises(ModelBusyError, match="超时"):
+                    async with plant_model_write_lock(waiter):
+                        pytest.fail("the first transaction still owns the lock")
+            with pytest.raises(ModelBusyError):
+                async with order_submission_lock(waiter):
+                    pytest.fail("the waiter must not release the holder's lock")
+        async with plant_model_write_lock(waiter):
+            pass
+
+
+@pytest.mark.parametrize("state", ["WITHDRAWING", "RECONCILING"])
+async def test_unconfirmed_orders_block_model_writes_only_at_their_site(session, state):
+    from app.adapters.persistence.models import OrderLedger, Site
+    from app.core.config import get_settings
+
+    local = Site(code=get_settings().site_id, name="local")
+    other = Site(code="other", name="other")
+    session.add_all([local, other])
+    await session.flush()
+    order = OrderLedger(site_id=other.id, kernel_name="o", state=state, payload={})
+    session.add(order)
+    await session.commit()
+    async with plant_model_write_lock(session):
+        pass
+    order.site_id = local.id
+    await session.commit()
+    with pytest.raises(ModelBusyError, match="对账"):
+        async with plant_model_write_lock(session):
+            pytest.fail("cannot replace model with an open confirmation")
+    async with order_submission_lock(session):
+        pass
+    async with order_confirmation_lock(session):
+        pass
+
+
+async def test_manual_order_confirmation_excludes_concurrent_submissions(pg_session_factory):
+    async with pg_session_factory() as confirm, pg_session_factory() as submit:
+        await setup(confirm)
+        async with order_confirmation_lock(confirm):
+            await confirm.commit()
+            with pytest.raises(ModelBusyError):
+                async with order_submission_lock(submit):
+                    pytest.fail("submissions must wait for manual confirmation")
+        async with order_submission_lock(submit):
+            pass

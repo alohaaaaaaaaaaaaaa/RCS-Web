@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import Map, MapDraft, MapVersion, PublishJob, Site, User
+from app.api.site_scope import local_map, local_site_id
 from app.application.maps.service import ConflictError, MapService
 from app.application.plant_model.precheck import compile_model, precheck_model
 from app.application.plant_model.reachability import analyze_map
@@ -64,11 +65,7 @@ async def create_map(
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
 ) -> dict[str, Any]:
     svc = MapService(session)
-    from app.core.site_context import resolve_site_or_none
-
-    current_site = await resolve_site_or_none(session)
-    if current_site is not None and current_site.id != body.site_id:
-        raise HTTPException(status_code=403, detail="site_id 与当前站点不一致")
+    await local_site_id(session, expected=body.site_id)
     m = await svc.create_map(body.site_id, body.code, body.name)
 
     from app.application.audit.service import AuditService
@@ -95,6 +92,7 @@ async def list_maps(
     _perm: Annotated[User, Depends(require_permission("map:read"))],
 ) -> list[dict[str, Any]]:
     svc = MapService(session)
+    await local_site_id(session, expected=site_id)
     maps = await svc.list_maps(site_id)
     return [
         {
@@ -121,9 +119,7 @@ async def delete_map(
     publish job therefore blocks deletion. Unpublished test maps are removed
     together with their drafts/versions/jobs so the picker stays clean.
     """
-    m = await session.get(Map, map_id)
-    if m is None:
-        raise HTTPException(status_code=404, detail="地图不存在")
+    m = await local_map(session, map_id)
     if m.is_template:
         raise HTTPException(status_code=409, detail="内置地图模板不能删除")
     busy_states = ("QUEUED", "QUIESCING", "PUBLISHING", "VERIFYING", "ROLLING_BACK", "ACTIVE")
@@ -190,6 +186,7 @@ async def get_draft(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
 ) -> dict[str, Any]:
+    await local_map(session, map_id)
     svc = MapService(session)
     d = await svc.get_or_create_draft(map_id)
     return {
@@ -211,6 +208,7 @@ async def save_draft(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
 ) -> dict[str, Any]:
+    await local_map(session, map_id)
     svc = MapService(session)
     try:
         draft = await svc.get_or_create_draft(map_id, body.draft_id)
@@ -236,6 +234,7 @@ async def precheck_draft(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
 ) -> dict[str, Any]:
+    await local_map(session, map_id)
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
         compiled = compile_model(draft.payload or {})
@@ -257,6 +256,7 @@ async def route_check(
     _perm: Annotated[User, Depends(require_permission("map:read"))],
 ) -> dict[str, Any]:
     """给发布弹窗用：只检查地图本身，不依赖当前车辆。"""
+    await local_map(session, map_id)
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
         compiled = compile_model(draft.payload or {})
@@ -278,6 +278,7 @@ async def submit_draft(
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
     body: SubmitDraftBody | None = None,
 ) -> dict[str, Any]:
+    await local_map(session, map_id)
     svc = MapService(session)
     try:
         # Legacy clients may submit the latest draft without a request body.
@@ -317,6 +318,7 @@ async def list_versions(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
 ) -> list[dict[str, Any]]:
+    await local_map(session, map_id)
     svc = MapService(session)
     versions = await svc.list_versions(map_id)
     version_ids = [v.id for v in versions]
@@ -355,18 +357,16 @@ async def publish_version(
     _perm: Annotated[User, Depends(require_permission("map:publish"))],
     gateway: GatewayDep,
 ) -> dict[str, Any]:
+    version = await session.get(MapVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    map_row = await local_map(session, version.map_id)
+    _ensure_publishable_map(map_row)
     # 需要审批时：创建审批请求，等待审批后由 /approvals/{id}/approve 触发发布
     if get_settings().require_publish_approval:
         from app.application.approvals.service import ApprovalService
         from app.application.audit.service import AuditService
 
-        version = await session.get(MapVersion, version_id)
-        if version is None:
-            raise HTTPException(status_code=404, detail="版本不存在")
-        map_row = await session.get(Map, version.map_id)
-        if map_row is None:
-            raise HTTPException(status_code=404, detail="地图不存在")
-        _ensure_publishable_map(map_row)
         # 审计先写（不提交），随审批请求的 commit 一并落库（ADR-005）
         audit_row = await AuditService(session).record(
             map_row.site_id,
@@ -392,13 +392,6 @@ async def publish_version(
         from app.application.audit.service import AuditService
 
         svc = PublishService(session, gateway)
-        version = await session.get(MapVersion, version_id)
-        if version is None:
-            raise HTTPException(status_code=404, detail="版本不存在")
-        map_row = await session.get(Map, version.map_id)
-        if map_row is None:
-            raise HTTPException(status_code=404, detail="地图不存在")
-        _ensure_publishable_map(map_row)
         # 审计先写（不提交），随 create_job 的 commit 一并落库（ADR-005）
         audit_row = await AuditService(session).record(
             map_row.site_id,
@@ -429,7 +422,7 @@ async def get_publish(
     _perm: Annotated[User, Depends(require_permission("map:read"))],
 ) -> dict[str, Any]:
     job = await session.get(PublishJob, job_id)
-    if job is None:
+    if job is None or job.site_id != await local_site_id(session):
         raise HTTPException(status_code=404, detail="发布任务不存在")
     return {
         "id": str(job.id),
@@ -454,6 +447,7 @@ async def get_version(
     version = await session.get(MapVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="版本不存在")
+    await local_map(session, version.map_id)
     return {
         "id": str(version.id),
         "revision": version.revision,

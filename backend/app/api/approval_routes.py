@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import ApprovalRequest, Map, MapVersion, User
+from app.api.site_scope import local_map, local_site_id
 from app.application.approvals.service import ApprovalError, ApprovalNotFound, ApprovalService
 from app.application.audit.service import AuditService
 from app.application.publish.service import PublishError, PublishService
@@ -37,8 +38,8 @@ async def list_approvals(
     site_id: uuid.UUID | None = None,
 ) -> list[dict[str, Any]]:
     stmt = select(ApprovalRequest).where(ApprovalRequest.status == status)
-    if site_id:
-        stmt = stmt.where(ApprovalRequest.site_id == site_id)
+    site_id = await local_site_id(session, expected=site_id)
+    stmt = stmt.where(ApprovalRequest.site_id == site_id)
     rows = list((await session.execute(stmt)).scalars().all())
     out: list[dict[str, Any]] = []
     now = datetime.now(UTC)
@@ -52,7 +53,9 @@ async def list_approvals(
             version = await session.get(MapVersion, r.target_id)
             if version is not None:
                 map_row = await session.get(Map, version.map_id)
-                target_name = map_row.name if map_row is not None else ""
+                if map_row is None or map_row.site_id != site_id:
+                    continue
+                target_name = map_row.name
                 target_revision = version.revision
                 target_label = f"{target_name or '地图'} · rev {version.revision}"
                 action_label = "发布到现场"
@@ -82,6 +85,16 @@ async def list_approvals(
     return out
 
 
+async def _check_approval(session: AsyncSession, approval_id: uuid.UUID) -> None:
+    req = await session.get(ApprovalRequest, approval_id)
+    if req is None or req.site_id != await local_site_id(session):
+        raise HTTPException(status_code=404, detail="审批不存在")
+    if req.target_type == "map_version":
+        version = await session.get(MapVersion, req.target_id)
+        if version is not None:
+            await local_map(session, version.map_id)
+
+
 @router.post("/approvals/{approval_id}/approve")
 async def approve(
     approval_id: uuid.UUID,
@@ -93,6 +106,7 @@ async def approve(
 ) -> dict[str, Any]:
     # The decision, job and audit are one transaction. A failed precheck
     # leaves the request pending and never wakes the publisher.
+    await _check_approval(session, approval_id)
     try:
         req = await ApprovalService(session).approve(
             approval_id, user.id, body.reason, commit=False
@@ -140,6 +154,7 @@ async def reject(
     _perm: Annotated[User, Depends(require_permission("map:publish"))],
     gateway: GatewayDep,
 ) -> dict[str, Any]:
+    await _check_approval(session, approval_id)
     try:
         req = await ApprovalService(session).reject(approval_id, user.id, body.reason, commit=False)
     except ApprovalNotFound as e:

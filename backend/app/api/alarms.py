@@ -8,7 +8,8 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.persistence.models import User
+from app.adapters.persistence.models import Alarm, User
+from app.api.site_scope import local_site_id
 from app.application.alarms.service import AlarmService
 from app.core.db import get_session
 from app.core.rbac import require_permission
@@ -62,6 +63,9 @@ async def ack_alarm(
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("alarm:ack"))],
 ) -> dict[str, Any]:
+    alarm = await session.get(Alarm, alarm_id)
+    if alarm is None or alarm.site_id != await local_site_id(session):
+        raise HTTPException(status_code=404, detail="告警不存在")
     row = await AlarmService(session).ack(alarm_id, user.id)
     if row is None:
         raise HTTPException(status_code=409, detail="告警不存在或已处理")
