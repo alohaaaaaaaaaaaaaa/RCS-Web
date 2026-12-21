@@ -241,7 +241,10 @@ class OrderLedgerService:
                 if action == "replay":
                     ledger = (
                         await self._session.execute(
-                            select(OrderLedger).where(OrderLedger.kernel_name == name)
+                            select(OrderLedger).where(
+                                OrderLedger.kernel_name == name,
+                                OrderLedger.site_id == site_id,
+                            )
                         )
                     ).scalars().first()
                     if ledger is None:
@@ -255,7 +258,10 @@ class OrderLedgerService:
                 elif action == "adopt_kernel_state":
                     ledger = (
                         await self._session.execute(
-                            select(OrderLedger).where(OrderLedger.kernel_name == name)
+                            select(OrderLedger).where(
+                                OrderLedger.kernel_name == name,
+                                OrderLedger.site_id == site_id,
+                            )
                         )
                     ).scalars().first()
                     if ledger is not None:
@@ -264,7 +270,10 @@ class OrderLedgerService:
                 elif action == "sync_state":
                     ledger = (
                         await self._session.execute(
-                            select(OrderLedger).where(OrderLedger.kernel_name == name)
+                            select(OrderLedger).where(
+                                OrderLedger.kernel_name == name,
+                                OrderLedger.site_id == site_id,
+                            )
                         )
                     ).scalars().first()
                     if ledger is not None:
