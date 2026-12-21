@@ -1,7 +1,7 @@
 #!/bin/sh
 # 组装 kernel 镜像构建目录（build/kernel-dist）：
 #   1) 本地已构建的 kernel 发行版（OPENTCS_DIST）
-#   2) 或官方 openTCS 7.5.0 发行包（OPENTCS_RELEASE_URL，需要 unzip；供 CI/外网构建机）
+#   2) 或官方 openTCS 7.5.0 发行包（缺少宿主机工具时复用 Docker 构建基础镜像）
 # 组装 = 官方发行版 + 我方配置覆盖（deploy/kernel/config + seed），不改源码。
 #
 # 用法：
@@ -21,15 +21,41 @@ if [ -n "${OPENTCS_DIST:-}" ]; then
   SRC=$OPENTCS_DIST
 else
   echo "[kernel-dist] downloading openTCS"
-  command -v unzip >/dev/null 2>&1 || { echo "ERROR: 需要 unzip" >&2; exit 1; }
-  curl -fsSL --retry 3 "$URL" -o "$work/kernel.zip"
-  if command -v sha256sum >/dev/null 2>&1; then
-    digest=$(sha256sum "$work/kernel.zip")
-  else
-    digest=$(shasum -a 256 "$work/kernel.zip")
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 "$URL" -o "$work/kernel.zip"
   fi
-  [ "${digest%% *}" = "$EXPECTED" ] || { echo "Kernel SHA-256 mismatch" >&2; exit 1; }
-  unzip -q "$work/kernel.zip" -d "$work"
+  if [ -f "$work/kernel.zip" ] && command -v unzip >/dev/null 2>&1 &&
+      { command -v sha256sum || command -v shasum; } >/dev/null 2>&1; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      digest=$(sha256sum "$work/kernel.zip")
+    else
+      digest=$(shasum -a 256 "$work/kernel.zip")
+    fi
+    [ "${digest%% *}" = "$EXPECTED" ] || { echo "Kernel SHA-256 mismatch" >&2; exit 1; }
+    unzip -q "$work/kernel.zip" -d "$work"
+  else
+    echo "[kernel-dist] using Docker to prepare the verified archive"
+    # Only expose the temporary directory, and leave files owned by the installer.
+    docker run --rm -i --user "$(id -u):$(id -g)" -v "$work:/work" -w /work \
+      python:3.12-slim python - "$URL" "$EXPECTED" <<'PY'
+import hashlib
+import shutil
+import sys
+import urllib.request
+import zipfile
+from pathlib import Path
+
+archive = Path("kernel.zip")
+if not archive.exists():
+    with urllib.request.urlopen(sys.argv[1], timeout=60) as source, archive.open("wb") as out:
+        shutil.copyfileobj(source, out)
+with archive.open("rb") as source:
+    if hashlib.file_digest(source, "sha256").hexdigest() != sys.argv[2]:
+        raise SystemExit("Kernel SHA-256 mismatch")
+with zipfile.ZipFile(archive) as bundle:
+    bundle.extractall()
+PY
+  fi
   LIB=$(find "$work" -type d -path '*/opentcs-kernel/lib' | head -1)
   SRC=${LIB%/lib}
 fi

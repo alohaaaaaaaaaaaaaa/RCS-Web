@@ -1,25 +1,28 @@
 # Shared helpers for the public demo scripts. Callers must cd to deploy/docker.
-COMPOSE_ARGS="--profile vda --profile center -f docker-compose.yml -f docker-compose.demo.yml"
-
 compose() {
-  # shellcheck disable=SC2086
-  docker compose $COMPOSE_ARGS "$@"
+  docker compose --profile vda --profile center -f docker-compose.yml -f docker-compose.demo.yml "$@"
 }
 
+# Resolve the actual project opened by Compose, including overrides and symlinks.
+# A project name alone is insufficient when another checkout uses the same name.
 demo_project() {
-  # 不依赖宿主 python3：优先 .env 的 COMPOSE_PROJECT_NAME，否则顶层 name: rcs-web
-  if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then printf '%s\n' "$COMPOSE_PROJECT_NAME"; return; fi
-  if [ -f .env ]; then
-    v=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env | tail -1)
-    [ -n "$v" ] && { printf '%s\n' "$v"; return; }
-  fi
-  printf 'rcs-web\n'
+  db_id=$(compose ps -q db) || return 1
+  [ -n "$db_id" ] || { echo "Demo database must be running" >&2; return 1; }
+  dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$db_id") || return 1
+  [ -n "$dir" ] && [ "$(cd "$dir" && pwd -P)" = "$(pwd -P)" ] || {
+    echo "Demo project belongs to a different deployment directory" >&2
+    return 1
+  }
+  docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$db_id"
 }
 
 demo_checksum() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$@"
-  else
+  elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$@"
+  else
+    docker run --rm --pull never --network none -v "$PWD:/snapshot:ro" -w /snapshot \
+      postgres:16-alpine sha256sum "$@"
   fi
 }

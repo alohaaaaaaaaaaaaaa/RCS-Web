@@ -3,7 +3,7 @@
 This setup runs the full site stack behind Caddy. Visitors only reach ports
 80/443; PostgreSQL, MinIO, MQTT and the kernel stay private.
 
-The demo is reset to a baseline every day at 04:00 server time:
+With the optional reset timer, the demo returns to its baseline daily at 04:00 server time.
 
 - PostgreSQL: maps, versions, users, orders, audit and approvals
 - MinIO: basemap assets
@@ -22,14 +22,12 @@ Caddy certificates and the built images are not reset.
 ./install.sh --demo --reset     # public demo: also reset every day at 04:00
 ```
 
-Use `--domain demo.example.com` for HTTPS, or leave the default `:80` for
-`http://<server-ip>`. The scheduled reset is never installed for a clean site.
+The installer binds HTTP to `127.0.0.1` by default. Use `--domain demo.example.com` for public HTTPS. The reset requires a dedicated project with `RCS_DEMO=true`. It overwrites the business database and device state. Never attach this project to real vehicles or a business database.
 
 The manual steps below are the advanced path; the installer uses the same
 Docker Compose files and demo seed.
 
-The installer pulls public prebuilt images from GHCR. Forks must either make
-their four packages public or run `docker login ghcr.io` first.
+By default the installer builds the current checkout and verifies the official openTCS archive. For a verified release, explicitly set `IMAGE_PREFIX` and `IMAGE_TAG` and pass `--prebuilt`. Authenticate to your registry first if needed.
 
 ## 1. Prerequisites
 
@@ -46,18 +44,16 @@ Build on the server:
 
 ```bash
 cd /opt/rcs-web
-OPENTCS_RELEASE_URL=<openTCS-7.5.0-kernel.zip-url> \
-  sh deploy/docker/prepare_kernel_dist.sh
+sh deploy/docker/prepare_kernel_dist.sh
 cd deploy/docker
 docker compose --profile vda --profile center \
   -f docker-compose.yml -f docker-compose.demo.yml build
 ```
 
-Or pull tagged GHCR images and set `IMAGE_PREFIX` / `IMAGE_TAG` in `.env`.
+For previously imported images, set `IMAGE_PREFIX`, `IMAGE_TAG` and `APP_PULL_POLICY=never` in `.env`.
 
 Demo vehicles default to `VDA_SPEED=3.0` m/s and `VDA_STATE_HZ=20`, so
-movement looks smooth in the demo. For real vehicles, set these in `.env` to
-match the vehicles' actual speed and state reporting frequency.
+movement looks smooth in the demo. These settings affect only the simulator.
 
 ## 3. Configure
 
@@ -69,6 +65,7 @@ cp demo.env.example .env
 Edit `.env`:
 
 ```text
+RCS_DEMO=true
 COMPOSE_PROJECT_NAME=rcs-demo
 DEMO_DOMAIN=demo.example.com
 WEB_PORT=127.0.0.1:8090
