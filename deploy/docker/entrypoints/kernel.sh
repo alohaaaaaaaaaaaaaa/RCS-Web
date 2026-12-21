@@ -20,7 +20,7 @@ cd "$HOME_DIR"
 
 # 端口/MQTT 覆盖（幂等：先删旧键再追加；配置即胶水，不改源码）
 CONF="$HOME_DIR/config/opentcs-kernel.properties"
-grep -v -E '^servicewebapi\.(bindPort|v8\.enable)=' "$CONF" > "$CONF.tmp"
+grep -v -E '^servicewebapi\.(bindPort|v8\.enable|accessKey)=' "$CONF" > "$CONF.tmp"
 grep -v -E '^commadapter\.vehicle\.vda5050\.mqtt\.(brokerHost|brokerPort|clientId|username|password|connectionEncrypted)=' "$CONF.tmp" > "$CONF.tmp2"
 mv "$CONF.tmp2" "$CONF.tmp"
 cat >> "$CONF.tmp" <<EOF
@@ -33,6 +33,10 @@ commadapter.vehicle.vda5050.mqtt.connectionEncrypted=${MQTT_ENCRYPTED}
 commadapter.vehicle.vda5050.mqtt.username=${MQTT_USERNAME}
 commadapter.vehicle.vda5050.mqtt.password=${MQTT_PASSWORD}
 EOF
+# 可选：BFF 与 kernel 共享的 Web API 访问密钥（两边都配 KERNEL_API_KEY 才启用）
+if [ -n "${KERNEL_API_KEY:-}" ]; then
+  echo "servicewebapi.accessKey=${KERNEL_API_KEY}" >> "$CONF.tmp"
+fi
 mv "$CONF.tmp" "$CONF"
 
 JAVA_OPTS=""

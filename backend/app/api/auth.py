@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -13,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import Site, User
+from app.core.client_ip import get_client_ip
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.security import (
@@ -32,9 +34,29 @@ _login_fails: dict[tuple[str, str], list[float]] = defaultdict(list)
 
 
 def _login_key(request: Request, username: str) -> tuple[str, str]:
-    xff = request.headers.get("x-forwarded-for") or ""
-    ip = xff.split(",")[0].strip() or (request.client.host if request.client else "")
+    ip = get_client_ip() or (request.client.host if request.client else "")
     return (ip, username)
+
+
+@lru_cache(maxsize=1)
+def _dummy_hash() -> str:
+    """未知用户也跑一次 argon2，抹平耗时差异（防用户名枚举）。"""
+    return hash_password("timing-equalizer-not-a-real-password")
+
+
+async def _audit_login(
+    session: AsyncSession, action: str, username: str, user_id, reason: str = ""
+) -> None:
+    from app.application.audit.service import AuditService
+    from app.core.site_context import resolve_site_or_none
+
+    site = await resolve_site_or_none(session)
+    if site is None:
+        return
+    await AuditService(session).record(
+        site.id, action, "user", str(user_id or username), actor=user_id, reason=reason
+    )
+    await session.commit()
 
 
 class LoginBody(BaseModel):
@@ -74,21 +96,34 @@ async def login(
 ):
     key = _login_key(request, body.username)
     now = time.monotonic()
+    if len(_login_fails) > 5000:  # 内存限速表封顶：清掉已过窗口的键
+        for k in list(_login_fails):
+            if not _login_fails[k] or now - _login_fails[k][-1] >= _LOGIN_WINDOW_S:
+                _login_fails.pop(k, None)
     stamps = [t for t in _login_fails.get(key, []) if now - t < _LOGIN_WINDOW_S]
     if len(stamps) >= _LOGIN_MAX_FAILS:
         raise HTTPException(status_code=429, detail="登录尝试过于频繁，请稍后再试")
     user = await find_user_by_username(session, body.username)
-    if user is None or not user.password_hash or not verify_password(
-        body.password, user.password_hash
-    ):
+    if user is None:
+        verify_password(body.password, _dummy_hash())  # 耗时对齐，防用户名枚举
+        await _audit_login(session, "auth.login_failed", body.username, None, "unknown user")
+        stamps.append(now)
+        _login_fails[key] = stamps[-20:]
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    if not user.password_hash or not verify_password(body.password, user.password_hash):
+        await _audit_login(
+            session, "auth.login_failed", body.username, user.id, "bad password"
+        )
         stamps.append(now)
         _login_fails[key] = stamps[-20:]
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     if user.status != "active":
+        await _audit_login(session, "auth.login_failed", body.username, user.id, "disabled")
         raise HTTPException(status_code=401, detail="用户已停用")
     _login_fails.pop(key, None)
     user.last_login_at = datetime.now(UTC)
     access, refresh = await issue_pair(session, user, request.headers.get("user-agent"))
+    await _audit_login(session, "auth.login", body.username, user.id)
     return TokenResponse(
         access_token=access,
         refresh_token=refresh,

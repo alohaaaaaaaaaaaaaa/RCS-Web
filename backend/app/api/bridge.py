@@ -10,6 +10,7 @@ M1 脚手架：用"瞬移仿真"——收到指令即把位置设为目的地并
 
 from __future__ import annotations
 
+import secrets
 import threading
 from typing import Any
 
@@ -58,7 +59,8 @@ def _get_or_create(name: str) -> VehicleSim:
 
 def _check_token(token: str | None) -> None:
     expected = get_settings().bridge_token
-    if expected and token != expected:
+    # 未配置 BRIDGE_TOKEN 时桥接端点一律拒绝（默认关闭，不能匿名可控车）
+    if not expected or not token or not secrets.compare_digest(token, expected):
         raise HTTPException(status_code=401, detail="invalid bridge token")
 
 

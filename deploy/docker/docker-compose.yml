@@ -103,6 +103,7 @@ services:
       OPENTCS_KERNEL_BIND_PORT: ${KERNEL_PORT:-55200}
       OPENTCS_KERNEL_MQTT_HOST: mqtt
       OPENTCS_KERNEL_MQTT_PORT: 1883
+      KERNEL_API_KEY: ${KERNEL_API_KEY:-}
     volumes:
       - kerneldata:/opt/opentcs-kernel/data
     healthcheck:
@@ -130,6 +131,8 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-opentcs-dev}@db:5432/opentcs
       KERNEL_BASE_URL: http://kernel:${KERNEL_PORT:-55200}/v1
+      KERNEL_API_KEY: ${KERNEL_API_KEY:-}
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN:-}
       VDA_MQTT_HOST: ${VDA_MQTT_HOST:-mqtt}
       VDA_MQTT_PORT: ${VDA_MQTT_PORT:-1883}
       VDA_MQTT_SECURE: ${VDA_MQTT_SECURE:-false}

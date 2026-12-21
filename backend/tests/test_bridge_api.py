@@ -17,7 +17,11 @@ def clean_store():
 
 
 @pytest.mark.asyncio
-async def test_command_and_pull_batch_ack():
+async def test_command_and_pull_batch_ack(monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "bridge_token", "test-token")
+    hdr = {"X-Bridge-Token": "test-token"}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         r = await client.post(
@@ -30,6 +34,7 @@ async def test_command_and_pull_batch_ack():
                 "pathName": "A --- B",
                 "operation": "",
             },
+            headers=hdr,
         )
         assert r.status_code == 200
 
@@ -37,16 +42,31 @@ async def test_command_and_pull_batch_ack():
         await client.post(
             "/bridge/v1/vehicles/V1/commands",
             json={"commandId": "c2", "vehicle": "V1", "destinationPoint": "C"},
+            headers=hdr,
         )
 
-        pull = await client.get("/bridge/v1/vehicles/V1/pull")
+        pull = await client.get("/bridge/v1/vehicles/V1/pull", headers=hdr)
         body = pull.json()
         assert body["positionName"] == "C"
         assert body["completedCommandIds"] == ["c1", "c2"]
 
         # 批量回执只发一次
-        pull2 = await client.get("/bridge/v1/vehicles/V1/pull")
+        pull2 = await client.get("/bridge/v1/vehicles/V1/pull", headers=hdr)
         assert pull2.json()["completedCommandIds"] == []
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_token_rejects(monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "bridge_token", "")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post(
+            "/bridge/v1/vehicles/V1/commands",
+            json={"commandId": "c1", "vehicle": "V1"},
+        )
+        assert r.status_code == 401
 
 
 @pytest.mark.asyncio
