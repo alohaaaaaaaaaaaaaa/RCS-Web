@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Annotated, Any
@@ -15,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.persistence.models import Map, MapDraft, MapVersion, PublishJob, Site, User
 from app.api.site_scope import local_map, local_site_id
 from app.application.maps.service import ConflictError, MapService
-from app.application.plant_model.precheck import compile_model, precheck_model
+from app.application.plant_model.precheck import Issue, compile_model, precheck_model
+from app.application.plant_model.publish_check import check_for_publish
 from app.application.plant_model.reachability import analyze_map
 from app.application.publish.service import PublishError, PublishService
 from app.core.config import get_settings
@@ -36,8 +38,11 @@ class CreateMapBody(BaseModel):
     name: str
 
 
-class SaveDraftBody(BaseModel):
+class DraftPayload(BaseModel):
     payload: dict[str, Any]
+
+
+class SaveDraftBody(DraftPayload):
     editor_meta: dict[str, Any] = {}
     draft_id: uuid.UUID | None = None
     expected_lock_version: int | None = None
@@ -227,6 +232,31 @@ async def save_draft(
     }
 
 
+def _check_result(issues: list[Issue]) -> dict[str, Any]:
+    return {
+        "issues": issues,
+        "errors": sum(1 for i in issues if i["severity"] == "error"),
+        "warnings": sum(1 for i in issues if i["severity"] == "warning"),
+    }
+
+
+@router.post("/maps/{map_id}/draft/publish-check")
+async def check_publish_payload(
+    map_id: uuid.UUID,
+    body: DraftPayload,
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
+) -> dict[str, Any]:
+    """只检查编辑器传来的当前内容，包括未保存的编辑，不创建或修改草稿。"""
+    await local_map(session, map_id)
+    try:
+        _, issues = await asyncio.to_thread(check_for_publish, body.payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _check_result(issues)
+
+
 @router.post("/maps/{map_id}/draft/precheck")
 async def precheck_draft(
     map_id: uuid.UUID,
@@ -240,12 +270,7 @@ async def precheck_draft(
         compiled = compile_model(draft.payload or {})
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"草稿编译失败: {e}") from e
-    issues = precheck_model(compiled)
-    return {
-        "issues": issues,
-        "errors": sum(1 for i in issues if i.get("severity") == "error"),
-        "warnings": sum(1 for i in issues if i.get("severity") == "warning"),
-    }
+    return _check_result(precheck_model(compiled))
 
 
 @router.post("/maps/{map_id}/route-check")
@@ -255,19 +280,14 @@ async def route_check(
     _user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("map:read"))],
 ) -> dict[str, Any]:
-    """给发布弹窗用：只检查地图本身，不依赖当前车辆。"""
+    """兼容旧版客户端，返回已保存草稿的逐项路线检查。"""
     await local_map(session, map_id)
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
         compiled = compile_model(draft.payload or {})
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"草稿编译失败: {e}") from e
-    issues = analyze_map(compiled)
-    return {
-        "issues": issues,
-        "errors": sum(1 for i in issues if i.get("severity") == "error"),
-        "warnings": sum(1 for i in issues if i.get("severity") == "warning"),
-    }
+    return _check_result(analyze_map(compiled))
 
 
 @router.post("/maps/{map_id}/draft/submit")

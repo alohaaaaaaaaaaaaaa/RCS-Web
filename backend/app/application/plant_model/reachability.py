@@ -8,15 +8,18 @@ uses plain Chinese descriptions; codes are only for diagnostics.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from typing import Any
 
 from app.application.plant_model.precheck import path_velocities
 
 Issue = dict[str, Any]
+LockedEdge = tuple[str, str, str]  # directed source, destination, path name
 
 
-def _build_graph(model: dict[str, Any]) -> tuple[dict[str, set[str]], set[str]]:
+def _build_graph(
+    model: dict[str, Any], locks: list[LockedEdge] | None = None
+) -> tuple[dict[str, set[str]], set[str]]:
     points = {
         str(p.get("name"))
         for p in model.get("points") or []
@@ -26,16 +29,18 @@ def _build_graph(model: dict[str, Any]) -> tuple[dict[str, set[str]], set[str]]:
     for path in model.get("paths") or []:
         src = str(path.get("srcPointName") or "")
         dst = str(path.get("destPointName") or "")
-        if path.get("locked") or src not in points or dst not in points:
+        if src not in points or dst not in points:
             continue
         forward, reverse = path_velocities(path)
         if min(forward, reverse) < 0:
             continue
-        if forward > 0:
-            adj[src].add(dst)
-        # openTCS can traverse a path in reverse only when the model allows it.
-        if reverse > 0:
-            adj[dst].add(src)
+        for a, b, speed in ((src, dst, forward), (dst, src, reverse)):
+            if speed <= 0:
+                continue
+            if not path.get("locked"):
+                adj[a].add(b)
+            elif locks is not None and a != b:
+                locks.append((a, b, str(path.get("name") or "")))
     return adj, points
 
 
@@ -204,86 +209,205 @@ def analyze_routes(
     return unique
 
 
-def analyze_map(model: dict[str, Any]) -> list[Issue]:
-    """Map-only route sanity: no vehicles, no current fleet positions.
-
-    A map can be drawn and published before any vehicle is on site. This check
-    therefore answers only: are the locations mutually reachable, and can a
-    vehicle leave every location link point? Non-location dead ends are
-    warnings because they may be intentional parking points.
-    """
-    adj, point_names = _build_graph(model)
-    if not point_names:
-        return []
-
-    locations = [
-        (str(loc.get("name") or "?"), str(link.get("pointName") or ""))
-        for loc in model.get("locations") or []
-        for link in (loc.get("links") or [])
-        if link.get("pointName")
-    ]
+def _point_issues(
+    model: dict[str, Any],
+    active: dict[str, set[str]],
+    locks: list[LockedEdge],
+    stops: list[tuple[str, str]],
+) -> list[Issue]:
+    """Classify missing exits without assuming that a vehicle could enter."""
     issues: list[Issue] = []
+    incoming = {dest for ends in active.values() for dest in ends}
+    attached = {
+        str(path.get(key))
+        for path in model.get("paths") or []
+        for key in ("srcPointName", "destPointName")
+    }
+    closed_out: dict[str, set[str]] = defaultdict(set)
+    closed_in: dict[str, set[str]] = defaultdict(set)
+    for src, dst, name in locks:
+        closed_out[src].add(name)
+        closed_in[dst].add(name)
 
-    for loc_name, point_name in locations:
-        if point_name not in point_names:
+    for location, point in stops:
+        if active[point]:
             continue
-        if not adj.get(point_name):
-            issues.append(
-                {
-                    "severity": "error",
-                    "code": "M1",
-                    "detail": (
-                        f"库位 {loc_name} 的停靠点 {point_name} 没有驶出的路线，"
-                        "车辆进去后出不来"
-                    ),
-                    "params": {"location": loc_name, "point": point_name},
-                }
-            )
+        params: dict[str, Any] = {"location": location, "point": point}
+        if closed_out[point]:
+            params["paths"] = sorted(closed_out[point])
+        issues.append({
+            "severity": "error",
+            "code": "M1",
+            "detail": f"库位 {location} 的停靠点 {point} 没有可驶出的路线",
+            "params": params,
+        })
 
-    # 库位之间必须能互相到达，否则这个地图只能服务其中一部分区域。
-    unique_links: list[tuple[str, str]] = []
-    seen_links: set[tuple[str, str]] = set()
-    for loc_name, point_name in locations:
-        if (loc_name, point_name) not in seen_links:
-            seen_links.add((loc_name, point_name))
-            unique_links.append((loc_name, point_name))
-    for loc_name, point_name in unique_links:
-        if point_name not in point_names:
+    for point in sorted(active.keys() - {point for _, point in stops}):
+        if active[point]:
             continue
-        reach = _reachable(adj, point_name)
-        unreachable: list[str] = []
-        for other_loc, other_point in unique_links:
-            if other_loc == loc_name:
-                continue
-            if other_point in point_names and other_point not in reach:
-                unreachable.append(other_loc)
-        if unreachable:
-            issues.append(
-                {
-                    "severity": "error",
-                    "code": "M2",
-                    "detail": (
-                        f"库位 {loc_name} 到不了库位 {'、'.join(unreachable)}，"
-                        "说明这些库位不在同一个可通行网络里"
-                    ),
-                    "params": {"location": loc_name, "others": unreachable},
-                }
-            )
-
-    # 非库位死路/孤立点只提醒，不阻止发布：它可能是停车位或以后要接的点。
-    seen_dead: set[str] = set()
-    for point_name in point_names:
-        if point_name in seen_dead:
-            continue
-        if not adj.get(point_name):
-            seen_dead.add(point_name)
-            if not any(point_name == p for _, p in locations):
-                issues.append(
-                    {
-                        "severity": "warning",
-                        "code": "M3",
-                        "detail": f"点 {point_name} 只有驶入、没有驶出，车辆停在上面会出不来",
-                        "params": {"point": point_name},
-                    }
-                )
+        params = {"point": point}
+        if point in incoming:
+            code = "M3"
+            detail = f"点 {point} 只有驶入、没有驶出，车辆停在上面会出不来"
+        elif point not in attached:
+            code = "M4"
+            detail = f"点 {point} 没有连接任何路径"
+        elif closed := closed_in[point] | closed_out[point]:
+            code = "M5"
+            params["paths"] = sorted(closed)
+            detail = f"点 {point} 的通行路径已锁定，无法进出（{'、'.join(params['paths'])}）"
+        else:
+            code = "M6"
+            detail = f"点 {point} 已连接路径，但没有可用的进出路线"
+        issues.append({"severity": "warning", "code": code, "detail": detail, "params": params})
     return issues
+
+
+def _physical_areas(
+    possible: dict[str, set[str]], stops: list[tuple[str, str]]
+) -> dict[str, int]:
+    """Weak connectivity with valid locked paths included, for independent work areas."""
+    undirected = {point: ends.copy() for point, ends in possible.items()}
+    for src, ends in possible.items():
+        for dst in ends:
+            undirected[dst].add(src)
+    areas: dict[str, int] = {}
+    for index, (_, point) in enumerate(stops):
+        if point not in areas:
+            areas.update(dict.fromkeys(_reachable(undirected, point), index))
+    return areas
+
+
+def _single_unlocks(
+    active: dict[str, set[str]], reach: set[str], locks: list[LockedEdge]
+) -> dict[str, str | None]:
+    """Name a lock only if opening it alone demonstrably restores that route.
+
+    Start at locks crossing the reachable boundary, then follow open edges only.
+    Each point is visited at most twice, once for a single explanation and once
+    for ambiguity. No separate graph search per locked path is needed.
+    """
+    pending: deque[tuple[str, str | None]] = deque(
+        (dst, path) for src, dst, path in locks if src in reach and dst not in reach
+    )
+    result: dict[str, str | None] = {}
+    while pending:
+        point, cause = pending.popleft()
+        if point in result:
+            if result[point] is None or result[point] == cause:
+                continue
+            cause = None
+        result[point] = cause
+        pending.extend((dst, cause) for dst in active[point] if dst not in reach)
+    return result
+
+
+def _areas_connected(
+    active: dict[str, set[str]], stops: list[tuple[str, str]], areas: dict[str, int]
+) -> bool:
+    """Fast path for automatic checks: every stop can reach its area hub and return."""
+    reverse: dict[str, set[str]] = defaultdict(set)
+    for src, ends in active.items():
+        for dst in ends:
+            reverse[dst].add(src)
+    by_area: dict[int, set[str]] = defaultdict(set)
+    for _, point in stops:
+        by_area[areas[point]].add(point)
+    for index, points in by_area.items():
+        hub = stops[index][1]
+        if not points <= _reachable(active, hub) or not points <= _reachable(reverse, hub):
+            return False
+    return True
+
+
+def _route_summary(code: str, path: str, affected: dict[str, set[str]]) -> Issue:
+    n = len(affected)
+    targets = len(set().union(*affected.values()))
+    params: dict[str, Any] = {"n": n, "targets": targets}
+    if code == "M7":
+        params["path"] = path
+        reason = f"路径 {path} 已锁定"
+    elif code == "M8":
+        reason = "部分路径已锁定"
+    else:
+        reason = "路径通行方向限制了库位间的通行"
+    return {
+        "severity": "error" if code == "M9" else "warning",
+        "code": code,
+        "detail": f"{reason}，{n} 个出发库位有路线受阻，涉及 {targets} 个目标库位",
+        "params": params,
+        "details": [
+            {"location": name, "others": sorted(others)}
+            for name, others in affected.items()
+        ],
+    }
+
+
+def _map_issues(model: dict[str, Any], *, grouped: bool) -> list[Issue]:
+    locks: list[LockedEdge] = []
+    active, points = _build_graph(model, locks)
+    for point in points:
+        active[point].discard(point)  # A self-loop cannot take a vehicle off the point.
+    stops = list(dict.fromkeys(
+        (str(loc.get("name") or "?"), str(link["pointName"]))
+        for loc in model.get("locations") or []
+        for link in loc.get("links") or []
+        if str(link.get("pointName") or "") in points
+    ))
+    possible = {point: ends.copy() for point, ends in active.items()}
+    for src, dst, _ in locks:
+        possible[src].add(dst)
+
+    issues = _point_issues(model, active, locks, stops)
+    areas = _physical_areas(possible, stops)
+    representatives = [stops[index][0] for index in sorted(set(areas.values()))]
+    if grouped and len(representatives) > 1:
+        issues.append({
+            "severity": "warning",
+            "code": "P9",
+            "detail": f"库位停靠点分布在 {len(representatives)} 个独立区域，跨区域无法通行",
+            "params": {"n": len(representatives), "locations": representatives},
+        })
+    if grouped and _areas_connected(active, stops, areas):
+        return issues
+
+    groups: dict[tuple[str, str], dict[str, set[str]]] = {}
+    for location, point in stops:
+        reach = _reachable(active, point)
+        missing = [(name, dst) for name, dst in stops if name != location and dst not in reach]
+        if not missing:
+            continue
+        unlocked = _reachable(possible, point) if locks else reach
+        if not grouped:
+            others = list(dict.fromkeys(name for name, _ in missing))
+            blocked = any(areas[point] == areas[dst] and dst not in unlocked for _, dst in missing)
+            issues.append({
+                "severity": "error" if blocked else "warning",
+                "code": "M2",
+                "detail": f"库位 {location} 到不了库位 {'、'.join(others)}",
+                "params": {"location": location, "others": others},
+            })
+            continue
+        single = _single_unlocks(active, reach, locks)
+        for name, dst in missing:
+            if areas[point] != areas[dst]:
+                continue  # P9 already covers all pairs in independent areas.
+            if dst not in unlocked:
+                key = ("M9", "")
+            elif path_name := single.get(dst):
+                key = ("M7", path_name)
+            else:
+                key = ("M8", "")
+            groups.setdefault(key, {}).setdefault(location, set()).add(name)
+    issues.extend(_route_summary(code, path, pairs) for (code, path), pairs in groups.items())
+    return issues
+
+
+def analyze_map(model: dict[str, Any]) -> list[Issue]:
+    """Map-only diagnostics with individual M2 rows for existing API clients."""
+    return _map_issues(model, grouped=False)
+
+
+def publish_route_issues(model: dict[str, Any]) -> list[Issue]:
+    """Group route diagnostics by cause and keep the affected locations as details."""
+    return _map_issues(model, grouped=True)

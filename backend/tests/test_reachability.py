@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from app.application.plant_model.reachability import analyze_routes
+from app.application.plant_model.reachability import (
+    analyze_map,
+    analyze_routes,
+    publish_route_issues,
+)
 
 
 def model(*, reverse: bool = False) -> dict:
@@ -76,8 +80,6 @@ def test_outside_position_suppresses_dead_end_noise() -> None:
 
 
 def test_map_location_pair_must_be_reachable() -> None:
-    from app.application.plant_model.reachability import analyze_map
-
     m = model()
     m["locations"] = [
         {"name": "L-A", "links": [{"pointName": "A"}]},
@@ -89,8 +91,6 @@ def test_map_location_pair_must_be_reachable() -> None:
 
 
 def test_map_location_link_must_have_exit() -> None:
-    from app.application.plant_model.reachability import analyze_map
-
     m = model()
     m["locations"] = [{"name": "L", "links": [{"pointName": "C"}]}]
     issues = analyze_map(m)
@@ -98,8 +98,6 @@ def test_map_location_link_must_have_exit() -> None:
 
 
 def test_route_issues_carry_params_for_translation() -> None:
-    from app.application.plant_model.reachability import analyze_map
-
     issues = analyze_map(
         {
             "points": [{"name": "A"}, {"name": "B"}],
@@ -112,8 +110,6 @@ def test_route_issues_carry_params_for_translation() -> None:
 
 
 def test_locked_and_zero_speed_directions_never_supply_a_route():
-    from app.application.plant_model.reachability import analyze_map
-
     m = model(reverse=True)
     m["locations"] = [
         {"name": "L-A", "links": [{"pointName": "A"}]},
@@ -125,3 +121,117 @@ def test_locked_and_zero_speed_directions_never_supply_a_route():
     m["paths"][0].update(locked=False, maxVelocity=0)
     assert [i["params"]["location"] for i in analyze_map(m) if i["code"] == "M2"] == ["L-A"]
     assert any(i["code"] == "R4" for i in analyze_routes(m, [vehicle()]))
+
+
+def _path(start: str, end: str, *, locked: bool = False, reverse: int = 500) -> dict:
+    return {
+        "name": f"{start}-{end}",
+        "srcPointName": start,
+        "destPointName": end,
+        "maxVelocity": 500,
+        "maxReverseVelocity": reverse,
+        "locked": locked,
+    }
+
+
+def _location(point: str) -> dict:
+    return {"name": f"L-{point}", "links": [{"pointName": point}]}
+
+
+def test_distinguish_isolated_locked_invalid_and_one_way_points() -> None:
+    m = {
+        "points": [{"name": p} for p in "ABCDEF"],
+        "paths": [
+            _path("A", "B", reverse=0),
+            _path("C", "D", locked=True),
+            {**_path("F", "A", reverse=0), "maxVelocity": 0},
+        ],
+    }
+    issues = publish_route_issues(m)
+    assert [(i["code"], i["params"]["point"]) for i in issues] == [
+        ("M3", "B"), ("M5", "C"), ("M5", "D"), ("M4", "E"), ("M6", "F"),
+    ]
+    assert all(i["severity"] == "warning" for i in issues)
+    assert issues[1]["params"]["paths"] == ["C-D"]
+
+    m["locations"] = [_location("C"), _location("E")]
+    m["paths"].append(_path("E", "E"))
+    blocked = [i for i in publish_route_issues(m) if i["severity"] == "error"]
+    assert [i["code"] for i in blocked] == ["M1", "M1"]
+    assert blocked[0]["params"]["paths"] == ["C-D"]
+
+
+def test_independent_work_areas_and_one_way_transfer_have_different_severity() -> None:
+    m = {
+        "points": [{"name": p} for p in "ABCD"],
+        "paths": [_path("A", "B"), _path("C", "D")],
+        "locations": [_location("A"), _location("D")],
+    }
+    separate = publish_route_issues(m)
+    assert len(separate) == 1
+    assert separate[0]["code"] == "P9"
+    assert separate[0]["severity"] == "warning"
+    assert separate[0]["params"] == {"n": 2, "locations": ["L-A", "L-D"]}
+    m["paths"].append(_path("B", "C", reverse=0))
+    directed = publish_route_issues(m)
+    assert len(directed) == 1
+    assert directed[0]["code"] == "M9"
+    assert directed[0]["severity"] == "error"
+    assert directed[0]["details"] == [{"location": "L-D", "others": ["L-A"]}]
+
+
+def test_only_proven_lock_groups_repeated_failures_and_keeps_details() -> None:
+    m = {
+        "points": [{"name": p} for p in "ABCDE"],
+        "paths": [
+            _path("A", "B"), _path("B", "C", locked=True), _path("C", "D"),
+            _path("A", "E", locked=True),  # This lock cannot restore any missing route.
+        ],
+        "locations": [_location(p) for p in "ABCD"],
+    }
+    assert len([i for i in analyze_map(m) if i["code"] == "M2"]) == 4
+    issues = publish_route_issues(m)
+    assert [i["code"] for i in issues] == ["M5", "M7"]
+    lock = issues[1]
+    assert lock["severity"] == "warning"
+    assert lock["params"] == {"path": "B-C", "n": 4, "targets": 4}
+    assert lock["details"][0] == {"location": "L-A", "others": ["L-C", "L-D"]}
+    assert lock["details"][-1] == {"location": "L-D", "others": ["L-A", "L-B"]}
+    m["paths"][1]["locked"] = False
+    assert [i["code"] for i in publish_route_issues(m)] == ["M5"]
+
+
+def test_multiple_or_ambiguous_lock_causes_do_not_blame_a_single_path() -> None:
+    m = {
+        "points": [{"name": p} for p in "ABCDE"],
+        "paths": [
+            _path("A", "B"), _path("B", "C", locked=True),
+            _path("C", "D", locked=True), _path("D", "E"),
+        ],
+        "locations": [_location("A"), _location("E")],
+    }
+    assert [i["code"] for i in publish_route_issues(m)] == ["M5", "M8"]
+    m["paths"].extend([_path("A", "E", locked=True), _path("B", "D", locked=True)])
+    assert [i["code"] for i in publish_route_issues(m)] == ["M5", "M8"]
+    m["paths"][1]["maxReverseVelocity"] = 0
+    m["paths"] = m["paths"][:4]
+    # Unlocking all paths would restore only the forward transfer.
+    issues = publish_route_issues(m)
+    assert [i["code"] for i in issues] == ["M5", "M8", "M9"]
+    assert issues[-1]["details"] == [{"location": "L-E", "others": ["L-A"]}]
+
+
+def test_connected_area_fast_check_preserves_point_issues_and_checks_return_routes() -> None:
+    m = {
+        "points": [{"name": p} for p in "ABCDE"],
+        "paths": [_path(a, b, reverse=0) for a, b in ("AB", "BC", "CD", "DA")],
+        "locations": [_location(p) for p in "ABC"],
+    }
+    # A directed ring has no bidirectional path, yet all stops can reach each other.
+    assert publish_route_issues(m) == analyze_map(m)
+    assert [i["code"] for i in publish_route_issues(m)] == ["M4"]
+    m["paths"][-1]["locked"] = True
+    # A still reaches every stop, but B and C can no longer return to A.
+    issues = publish_route_issues(m)
+    assert [i["code"] for i in issues] == ["M3", "M4", "M7"]
+    assert issues[-1]["params"] == {"path": "D-A", "n": 2, "targets": 2}

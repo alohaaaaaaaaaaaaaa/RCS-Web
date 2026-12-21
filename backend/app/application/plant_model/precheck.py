@@ -39,7 +39,7 @@ def path_velocities(path: dict[str, Any]) -> tuple[int, int]:
     return speed(path.get("maxVelocity", 1000)), speed(path.get("maxReverseVelocity", 0))
 
 
-def precheck_model(model: dict[str, Any]) -> list[Issue]:
+def precheck_model(model: dict[str, Any], *, check_connectivity: bool = True) -> list[Issue]:
     issues: list[Issue] = []
 
     points = model.get("points", []) or []
@@ -170,9 +170,11 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
                 "params": {"path": str(p.get("name"))},
             })
             continue
-        if s and d and not p.get("locked"):
+        if check_connectivity and s and d and not p.get("locked"):
             adj[s].add(d)
             adj[d].add(s)
+    if not check_connectivity:
+        return issues
     link_points = [
         (lo.get("name"), link.get("pointName"))
         for lo in locations

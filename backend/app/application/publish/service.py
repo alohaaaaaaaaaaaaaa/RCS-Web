@@ -38,8 +38,8 @@ from app.application.fleet.model_state import (
     pause_and_verify,
     restore_states,
 )
-from app.application.plant_model.precheck import compile_model, precheck_model
-from app.application.plant_model.reachability import analyze_map
+from app.application.plant_model.precheck import compile_model
+from app.application.plant_model.publish_check import check_for_publish
 from app.application.plant_model.verification import verify_model
 from app.core.site_context import resolve_site_or_none
 
@@ -91,30 +91,17 @@ class PublishService:
         self._quiesce_poll = quiesce_poll_s
 
     @staticmethod
-    def _validate_for_publish(model: dict[str, Any]) -> None:
-        # 空白地图允许保存/提交，但绝不允许把空模型或半成品发布到现场。
-        points = model.get("points") or []
-        paths = model.get("paths") or []
-        locations = model.get("locations") or []
-        linked = any((loc.get("links") or []) for loc in locations)
-        if not points:
-            raise PublishError("地图没有任何点位，不能发布；请先添加点/路径/库位")
-        if not paths:
-            raise PublishError("地图没有任何路径，不能发布；请先连线")
-        if not locations:
-            raise PublishError("地图没有任何库位，不能发布；请先添加库位并关联点")
-        if not linked:
-            raise PublishError("地图没有可到达的库位（没有 link），不能发布")
-
-        issues = precheck_model(model)
-        if any(i["severity"] == "error" for i in issues):
-            raise PublishError(f"静态预检失败: {[i['detail'] for i in issues]}")
-
-        # 发布只检查地图本身；车辆能否就位是发布后的独立事项。
-        route_issues = analyze_map(model)
-        route_errors = [i["detail"] for i in route_issues if i["severity"] == "error"]
-        if route_errors:
-            raise PublishError("地图路线检查未通过：" + "；".join(route_errors))
+    def _validate_for_publish(model: dict[str, Any]) -> dict[str, Any]:
+        try:
+            compiled, issues = check_for_publish(model)
+        except ValueError as exc:
+            raise PublishError(str(exc)) from exc
+        errors = [i for i in issues if i["severity"] == "error"]
+        if errors:
+            static = any(i["code"].startswith("P") for i in errors)
+            prefix = "静态预检失败" if static else "地图路线检查未通过"
+            raise PublishError(prefix + "：" + "；".join(i["detail"] for i in errors))
+        return compiled
 
     async def create_job(
         self,
@@ -172,8 +159,7 @@ class PublishService:
             if await self._get_map_site(version.map_id) != job.site_id:
                 raise PublishError("地图版本不属于当前站点")
             # Jobs queued before an upgrade must meet current validation rules.
-            self._validate_for_publish(version.payload or {})
-            compiled = compile_model(version.payload)
+            compiled = self._validate_for_publish(version.payload or {})
             await self._wait_for_idle_orders(job)
 
             # 一次读取同时作为车辆定义来源和回滚快照。读取失败不能当成空现场。
