@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onActivated, onBeforeUnmount, onMounted, reactive, ref, toRaw, watch } from 'vue'
-import { bff, getToken, type DraftRef } from './api'
+import { computed, h, onActivated, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, watch } from 'vue'
+import { bff, getToken, type DraftRef, type MapCheck, type MapIssue } from './api'
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -607,19 +607,6 @@ const saveState = computed<{ tone: 'ok' | 'busy' | 'warn' | 'err'; text: string 
   return { tone: 'ok', text: t('editor.draftSaved') }
 })
 
-/** 不需要等预检就能看出来的问题：没有停靠点的库位、孤立的点 */
-const looseLocations = computed(() => (model.value?.locations ?? []).filter((l) => !(l.links ?? []).length))
-const isolatedPoints = computed(() => {
-  const m = model.value
-  if (!m) return []
-  const used = new Set<string>()
-  for (const p of m.paths) {
-    used.add(p.srcPointName)
-    used.add(p.destPointName)
-  }
-  return m.points.filter((p) => !used.has(p.name))
-})
-
 const POINT_TYPES = [
   { value: 'HALT_POSITION', labelKey: 'editor.pathPoint' },
   { value: 'PARK_POSITION', labelKey: 'editor.parkingSpot' },
@@ -716,14 +703,6 @@ function linkNearestPoint() {
   }
   addLinkFromPick(best.name)
 }
-function locateLoose() {
-  const l = looseLocations.value[0]
-  if (!l) return
-  selectLocByName(l.name)
-  vp?.centerOn(l.position)
-  draw()
-}
-
 const TOOLS = [
   { key: 'select', labelKey: 'editor.select', hintKey: 'editor.toolSelectHint', kbd: 'V' },
   { key: 'link', labelKey: 'editor.link', hintKey: 'editor.toolLinkHint', kbd: 'L' },
@@ -1912,128 +1891,185 @@ async function submitVersion() {
 
 const publishJob = ref('')
 const diffLines = ref<string[]>([])
-const diffCount = ref(0)
 const diffRemoved = ref(0)
-type CheckIssue = {
-  severity: 'error' | 'warning'
-  code: string
-  detail: string
-  params?: Record<string, string | number | string[]>
+type CheckMode = 'compare' | 'check' | 'publish'
+const checkMode = ref<CheckMode | null>(null)
+const publishOpen = computed(() => checkMode.value === 'publish')
+let preview: { map: string; base: DraftRef } | null = null
+const report = shallowRef<MapCheck | null>(null)
+const checkFailure = ref('')
+let checkTimer: number | undefined
+let checkRequest: AbortController | undefined
+
+function cancelCheck() {
+  window.clearTimeout(checkTimer)
+  checkRequest?.abort()
 }
-const precheckIssues = ref<CheckIssue[]>([])
-const precheckErrors = ref(0)
-const precheckWarnings = ref(0)
-const routeIssues = ref<CheckIssue[]>([])
-function issueText(issue: CheckIssue): string {
+
+// 自动检查和手动检查都使用当前编辑内容，包括尚未保存或因结构错误无法保存的修改。
+async function checkMap() {
+  cancelCheck()
+  const controller = new AbortController()
+  checkRequest = controller
+  checkFailure.value = ''
+  try {
+    const result = await bff.checkForPublish(mapId.value, toRaw(model.value), controller.signal)
+    if (controller.signal.aborted) return
+    report.value = result
+    return result
+  } catch (e) {
+    if (controller.signal.aborted) return
+    report.value = null
+    checkFailure.value = friendlyError(e)
+    throw e
+  }
+}
+
+function scheduleCheck() {
+  cancelCheck()
+  report.value = null
+  checkFailure.value = ''
+  checkMode.value = null
+  preview = null
+  if (!mapId.value || !model.value) return
+  checkTimer = window.setTimeout(() => {
+    // 自动检查失败在侧栏显示，手动检查时再弹出提示。
+    void checkMap().catch(() => undefined)
+  }, 400)
+}
+
+function issueText(issue: MapIssue): string {
   const key = `check.${issue.code}`
-  if (!issue.params || !(key in dict)) return issue.detail
-  const sep = locale.value === 'zh' ? '、' : ', '
+  if (!(key in dict)) return issue.detail
   const params: Record<string, string | number> = {}
-  for (const [k, v] of Object.entries(issue.params)) params[k] = Array.isArray(v) ? v.join(sep) : v
+  for (const [k, v] of Object.entries(issue.params ?? {})) params[k] = Array.isArray(v) ? joinLabels(v) : v
   return t(key, params)
 }
-const routeErrors = ref(0)
-const routeWarnings = ref(0)
-const publishOpen = ref(false)
-let preview: { map: string; base: DraftRef } | null = null
-const diffOpen = ref(false)
 
-async function refreshDiff(): Promise<boolean> {
-  if (!mapId.value || !model.value) return false
-  try {
-    const [km, pc, rc] = await Promise.all([
-      bff.kernelModel() as Promise<MModel>,
-      bff.precheckDraft(mapId.value),
-      bff.routeCheck(mapId.value),
-    ])
-    precheckIssues.value = pc.issues
-    precheckErrors.value = pc.errors
-    precheckWarnings.value = pc.warnings
-    routeIssues.value = rc.issues
-    routeErrors.value = rc.errors
-    routeWarnings.value = rc.warnings
+const issueGroups = computed(() => {
+  const issues = report.value?.issues ?? []
+  return [
+    { tone: 'err', title: t('editor.checkErrors', { n: report.value?.errors ?? 0 }), items: issues.filter((i) => i.severity === 'error') },
+    { tone: 'warn', title: t('editor.checkWarnings', { n: report.value?.warnings ?? 0 }), items: issues.filter((i) => i.severity === 'warning') },
+  ].filter((g) => g.items.length)
+})
 
-    const lines: string[] = []
-    const collections: [string, string][] = [
-      ['points', t('editor.points')],
-      ['paths', t('editor.paths')],
-      ['locations', t('editor.locations')],
-      ['blocks', t('editor.blocksLabel')],
-    ]
-    let removed = 0
-    let total = 0
-    for (const [key, label] of collections) {
-      const draftNames = new Set(
-        ((model.value[key] as { name?: string }[] | undefined) ?? []).map((i) => i.name),
-      )
-      const kernelNames = new Set(
-        ((km[key] as { name?: string }[] | undefined) ?? []).map((i) => i.name),
-      )
-      const added = [...draftNames].filter((n) => !kernelNames.has(n)).length
-      const gone = [...kernelNames].filter((n) => !draftNames.has(n)).length
-      removed += gone
-      total += added + gone
-      if (added || gone) lines.push(`${label}: +${added} / -${gone}`)
-    }
-    const kPoints = new Map(
-      ((km.points as MPoint[] | undefined) ?? []).map((p) => [p.name, p.position]),
-    )
-    let moved = 0
-    for (const p of model.value.points) {
-      const kp = kPoints.get(p.name)
-      if (kp && (kp.x !== p.position.x || kp.y !== p.position.y)) moved += 1
-    }
-    if (moved) {
-      total += moved
-      lines.push(t('editor.diffPointMoved', { n: moved }))
-    }
-    if (!lines.length) lines.push(t('editor.diffSame'))
-    diffLines.value = lines
-    diffCount.value = total
-    diffRemoved.value = removed
-    return true
-  } catch (e) {
-    message.error(t('editor.diffFailed', { err: friendlyError(e) }))
-    return false
-  }
+type IssueTarget =
+  | { kind: 'point'; item: MPoint }
+  | { kind: 'path'; item: MPath }
+  | { kind: 'location'; item: MLocation }
+
+const issueTargets = computed(() => {
+  const objects = new Map<string, IssueTarget>()
+  for (const item of model.value?.points ?? []) objects.set(item.name, { kind: 'point', item })
+  for (const item of model.value?.paths ?? []) objects.set(item.name, { kind: 'path', item })
+  for (const item of model.value?.locations ?? []) objects.set(item.name, { kind: 'location', item })
+  return objects
+})
+
+function issueTarget(issue: MapIssue) {
+  const p = issue.params ?? {}
+  const path = p.path ?? (Array.isArray(p.paths) ? p.paths[0] : undefined)
+  const location = p.location ?? issue.details?.[0]?.location ?? (Array.isArray(p.locations) ? p.locations[0] : undefined)
+  const name = path ?? location ?? p.point ?? p.name
+  return typeof name === 'string' ? issueTargets.value.get(name) : undefined
 }
 
-async function compareKernel() {
-  if (!mapId.value || !model.value) return
-  if (!(await saveDraft())) return
-  diffOpen.value = await refreshDiff()
-}
-
-function publishModelError(): string | null {
-  const m = model.value
-  if (!m) return t('editor.publishNoMap')
-  if (!(m.points ?? []).length) return t('editor.publishNoPoints')
-  if (!(m.paths ?? []).length) return t('editor.publishNoPaths')
-  if (!(m.locations ?? []).length) return t('editor.publishNoLocations')
-  if (!(m.locations ?? []).some((loc) => (loc.links ?? []).length)) {
-    return t('editor.publishNoLinks')
-  }
-  return null
-}
-
-async function publishNow() {
-  if (!mapId.value || !model.value) return
-  if (!(await saveDraft()) || !draftBase) return
-  const localError = publishModelError()
-  if (localError) {
-    message.warning(localError)
+function locateIssue(issue: MapIssue) {
+  const target = issueTarget(issue)
+  if (!target) return
+  const layer = ensureLayer(layerOf(target.item))
+  if (layer.locked || !layer.visible) {
+    message.info(t('editor.issueLayerUnavailable', { name: layerLabel(layer) }))
     return
   }
-  const candidate = { map: mapId.value, base: draftBase }
+  setTool('select')
+  sideTab.value = 'props'
+  selectedPoints.value = new Set()
+  if (target.kind === 'path') {
+    const path = target.item
+    selected.value = null
+    selectedLoc.value = null
+    selectedPath.value = path.name
+    const a = pointsByName.value.get(path.srcPointName)?.position
+    const b = pointsByName.value.get(path.destPointName)?.position
+    if (a && b) vp?.centerOn({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })
+    else if (a) vp?.centerOn(a)
+    else if (b) vp?.centerOn(b)
+  } else {
+    if (target.kind === 'point') selectPointByName(target.item.name)
+    else selectLocByName(target.item.name)
+    vp?.centerOn(target.item.position)
+  }
+  draw()
+}
+
+function updateDiff(draft: MModel, km: MModel) {
+  const lines: string[] = []
+  const collections = [
+    ['points', t('editor.points')],
+    ['paths', t('editor.paths')],
+    ['locations', t('editor.locations')],
+    ['blocks', t('editor.blocksLabel')],
+  ] as const
+  let removed = 0
+  for (const [key, label] of collections) {
+    const draftNames = new Set((draft[key] ?? []).map((i) => i.name))
+    const kernelNames = new Set((km[key] ?? []).map((i) => i.name))
+    const added = [...draftNames].filter((n) => !kernelNames.has(n)).length
+    const gone = [...kernelNames].filter((n) => !draftNames.has(n)).length
+    removed += gone
+    if (added || gone) lines.push(`${label}: +${added} / -${gone}`)
+  }
+  const kPoints = new Map((km.points ?? []).map((p) => [p.name, p.position]))
+  const moved = draft.points.filter((p) => {
+    const kp = kPoints.get(p.name)
+    return kp && (kp.x !== p.position.x || kp.y !== p.position.y)
+  }).length
+  if (moved) lines.push(t('editor.diffPointMoved', { n: moved }))
+  const kPaths = new Map((km.paths ?? []).map((p) => [p.name, p]))
+  const changed = draft.paths.filter((p) => {
+    const kp = kPaths.get(p.name)
+    return kp && (kp.srcPointName !== p.srcPointName || kp.destPointName !== p.destPointName ||
+      !!kp.locked !== !!p.locked || (kp.maxVelocity ?? 1000) !== (p.maxVelocity ?? 1000) ||
+      (kp.maxReverseVelocity ?? 0) !== (p.maxReverseVelocity ?? 0))
+  })
+  if (changed.length) lines.push(t('editor.diffPathsChanged', { n: changed.length }))
+  if (!lines.length) lines.push(t('editor.diffSame'))
+  diffLines.value = lines
+  diffRemoved.value = removed
+}
+
+async function showCheck(mode: CheckMode) {
+  const map = mapId.value
+  const draft = model.value
+  if (!map || !draft || busy.value) return
   busy.value = true
+  preview = null
   try {
-    if (!(await refreshDiff())) return
-    if (candidate.map !== mapId.value || candidate.base !== draftBase || dirty.value || saving.value) {
-      message.warning(t('editor.previewChanged'))
+    const site = bff.kernelModel() as Promise<MModel>
+    const [result, km] = await Promise.all([checkMap(), mode === 'check' ? site.catch(() => null) : site])
+    if (!result || result !== report.value || map !== mapId.value) {
+      if (!disposed) message.warning(t('editor.previewChanged'))
       return
     }
-    preview = candidate
-    publishOpen.value = true
+    // 仅发布需要锁定草稿版本。纯检查不写库，编辑中的错误也可以完整显示。
+    if (mode === 'publish' && !result.errors) {
+      if (!(await saveDraft()) || !draftBase) return
+      if (result !== report.value || map !== mapId.value || dirty.value || saving.value) {
+        message.warning(t('editor.previewChanged'))
+        return
+      }
+      preview = { map, base: draftBase }
+    }
+    if (km) updateDiff(draft, km)
+    else {
+      diffLines.value = [t('editor.diffUnavailable')]
+      diffRemoved.value = 0
+    }
+    checkMode.value = mode
+  } catch (e) {
+    message.error(t('editor.diffFailed', { err: friendlyError(e) }))
   } finally {
     busy.value = false
   }
@@ -2083,8 +2119,8 @@ async function waitForPublish(jobId: string, revisionNo: number) {
 async function confirmPublish() {
   const candidate = preview
   preview = null
-  publishOpen.value = false
-  if (!candidate || candidate.map !== mapId.value || candidate.base !== draftBase || dirty.value || saving.value) {
+  checkMode.value = null
+  if (!report.value || report.value.errors || !candidate || candidate.map !== mapId.value || candidate.base !== draftBase || dirty.value || saving.value) {
     message.warning(t('editor.previewChanged'))
     return
   }
@@ -2160,6 +2196,10 @@ function fullTime(value: string): string {
 }
 
 function onKey(e: KeyboardEvent) {
+  if (checkMode.value) {
+    if (e.key === 'Escape') checkMode.value = null
+    return
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault()
     void saveDraft()
@@ -2289,6 +2329,7 @@ onActivated(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  cancelCheck()
   if (paintFrame !== null) window.cancelAnimationFrame(paintFrame)
   flushMove()
   onPanUp()
@@ -2305,6 +2346,7 @@ onBeforeUnmount(() => {
 })
 
 watch([model, basemap, layers, currentLayer], () => {
+  scheduleCheck()
   if (!model.value) return
   if (!dirty.value && editorSnapshot() === savedSnapshot) return
   dirty.value = true
@@ -2363,10 +2405,10 @@ watch(
       <button :disabled="busy" @click="newMap">
         <FilePlus2 :size="15" :stroke-width="1.75" />{{ t('editor.newMap') }}
       </button>
-      <button :disabled="busy || !mapId" @click="compareKernel">
+      <button :disabled="busy || !mapId" @click="showCheck('compare')">
         <GitCompareArrows :size="15" :stroke-width="1.75" />{{ t('editor.compareSite') }}
       </button>
-      <button :disabled="busy || !mapId" class="primary" @click="publishNow">
+      <button :disabled="busy || !mapId" class="primary" @click="showCheck('publish')">
         <Upload :size="15" :stroke-width="1.75" />{{ t('editor.publish') }}
       </button>
     </header>
@@ -2440,42 +2482,35 @@ watch(
       </div>
     </div>
 
-    <div v-if="diffOpen || publishOpen" class="modal-backdrop" @click.self="diffOpen = false; publishOpen = false">
+    <div v-if="checkMode && report" class="modal-backdrop" @click.self="checkMode = null">
       <div class="modal publish-modal">
-        <h3>{{ publishOpen ? t('editor.publishTitle') : t('editor.compareTitle') }}</h3>
+        <h3>{{ t(publishOpen ? 'editor.publishTitle' : checkMode === 'check' ? 'editor.checkTitle' : 'editor.compareTitle') }}</h3>
         <p v-if="publishOpen" class="modal-hint">{{ t('editor.publishHint', { name: currentMapName || t('editor.chooseMap'), rev: revision }) }}</p>
         <div class="diff-list">
           <div v-for="(line, i) in diffLines" :key="i" class="diff-line">{{ line }}</div>
         </div>
-        <div v-if="publishOpen && diffRemoved" class="callout warn">{{ t(diffRemoved === 1 ? 'editor.deleteElement' : 'editor.deleteElements', { n: diffRemoved }) }}</div>
-        <div v-if="precheckErrors" class="callout err">
-          <b>{{ t(precheckErrors === 1 ? 'editor.problemFix' : 'editor.problemsFix', { n: precheckErrors }) }}{{ publishOpen ? t('editor.beforePublish') : '' }}</b>
-          <span v-for="issue in precheckIssues.filter((i) => i.severity === 'error')" :key="issue.code + issue.detail">{{ issueText(issue) }}</span>
-        </div>
-        <div v-if="precheckWarnings" class="callout warn">
-          <b>{{ t(precheckWarnings === 1 ? 'editor.warning' : 'editor.warnings', { n: precheckWarnings }) }}</b>
-          <span v-for="issue in precheckIssues.filter((i) => i.severity === 'warning')" :key="issue.code + issue.detail">{{ issueText(issue) }}</span>
-        </div>
-        <div v-if="publishOpen && routeErrors" class="callout err">
-          <b>{{ t(routeErrors === 1 ? 'editor.routeProblem' : 'editor.routeProblems', { n: routeErrors }) }}</b>
-          <span v-for="issue in routeIssues.filter((i) => i.severity === 'error')" :key="issue.code + issue.detail">
+        <div v-if="diffRemoved" class="callout warn">{{ t(diffRemoved === 1 ? 'editor.deleteElement' : 'editor.deleteElements', { n: diffRemoved }) }}</div>
+        <div v-for="group in issueGroups" :key="group.tone" class="callout" :class="group.tone">
+          <b>{{ group.title }}</b>
+          <div v-for="(issue, index) in group.items" :key="issue.code + index" class="check-issue">
             {{ issueText(issue) }}
-          </span>
+            <details v-if="issue.details?.length">
+              <summary>{{ t('editor.showAffected') }}</summary>
+              <div v-for="row in issue.details" :key="row.location">{{ row.location }} → {{ joinLabels(row.others) }}</div>
+            </details>
+          </div>
         </div>
-        <div v-if="publishOpen && routeWarnings" class="callout warn">
-          <b>{{ t('editor.routeWarnings', { n: routeWarnings }) }}</b>
-          <span v-for="issue in routeIssues.filter((i) => i.severity === 'warning')" :key="issue.code + issue.detail">
-            {{ issueText(issue) }}
-          </span>
+        <div v-if="!report.issues.length" class="all-good">
+          <CircleCheck :size="18" />{{ t('editor.structureOk') }}
         </div>
         <div class="modal-actions">
           <template v-if="publishOpen">
-            <button class="ghost" :disabled="busy" @click="publishOpen = false">{{ t('common.cancel') }}</button>
-            <button class="primary" :disabled="busy || precheckErrors > 0 || routeErrors > 0" @click="confirmPublish">
+            <button class="ghost" :disabled="busy" @click="checkMode = null">{{ t('common.cancel') }}</button>
+            <button class="primary" :disabled="busy || report.errors > 0" @click="confirmPublish">
               <Upload :size="15" :stroke-width="1.75" />{{ busy ? t('editor.publishing') : t('editor.confirmPublish') }}
             </button>
           </template>
-          <button v-else @click="diffOpen = false">{{ t('common.close') }}</button>
+          <button v-else @click="checkMode = null">{{ t('common.close') }}</button>
         </div>
       </div>
     </div>
@@ -2580,7 +2615,7 @@ watch(
           <button role="tab" :class="{ active: sideTab === 'map' }" @click="sideTab = 'map'">{{ t('editor.tabMap') }}</button>
           <button role="tab" :class="{ active: sideTab === 'check' }" @click="sideTab = 'check'">
             {{ t('editor.tabCheck') }}
-            <span v-if="looseLocations.length + isolatedPoints.length" class="tab-alert">{{ looseLocations.length + isolatedPoints.length }}</span>
+            <span v-if="report?.issues.length" class="tab-alert">{{ report.issues.length }}</span>
           </button>
         </div>
 
@@ -2860,20 +2895,23 @@ watch(
         <div v-else class="pane">
           <section class="group">
             <div class="group-head"><span>{{ t('editor.needsAttention') }}</span></div>
-            <button v-if="looseLocations.length" class="issue-row warn" @click="locateLoose">
-              <TriangleAlert :size="16" :stroke-width="1.75" />
-              <span class="grow"><b>{{ t('editor.looseLocations', { n: looseLocations.length }) }}</b><small>{{ t('editor.looseLocationsHint') }}</small></span>
-              <ChevronRight :size="16" :stroke-width="1.75" />
-            </button>
-            <button v-if="isolatedPoints.length" class="issue-row" @click="selectPointByName(isolatedPoints[0].name); vp?.centerOn(isolatedPoints[0].position); draw()">
-              <CircleDot :size="16" :stroke-width="1.75" />
-              <span class="grow"><b>{{ t('editor.isolatedPoints', { n: isolatedPoints.length }) }}</b><small>{{ t('editor.isolatedPointsHint') }}</small></span>
-              <ChevronRight :size="16" :stroke-width="1.75" />
-            </button>
-            <div v-if="!looseLocations.length && !isolatedPoints.length" class="all-good">
+            <div v-if="checkFailure" class="callout warn">{{ t('editor.checkFailed', { err: checkFailure }) }}</div>
+            <div v-else-if="!report" class="hint">{{ t('editor.checking') }}</div>
+            <div v-else-if="!report.issues.length" class="all-good">
               <CircleCheck :size="18" :stroke-width="1.75" />{{ t('editor.structureOk') }}
             </div>
-            <button class="ghost add-btn" :disabled="busy || !mapId" @click="compareKernel"><ScanSearch :size="15" :stroke-width="1.75" />{{ t('editor.runPrecheck') }}</button>
+            <div v-for="group in issueGroups" :key="group.tone">
+              <div class="hint">{{ group.title }}</div>
+              <button
+                v-for="(issue, index) in group.items" :key="issue.code + index"
+                class="issue-row" :class="group.tone" :disabled="!issueTarget(issue)" @click="locateIssue(issue)"
+              >
+                <TriangleAlert :size="16" :stroke-width="1.75" />
+                <span class="grow">{{ issueText(issue) }}</span>
+                <ChevronRight v-if="issueTarget(issue)" :size="16" :stroke-width="1.75" />
+              </button>
+            </div>
+            <button class="ghost add-btn" :disabled="busy || !mapId" @click="showCheck('check')"><ScanSearch :size="15" :stroke-width="1.75" />{{ t('editor.runPrecheck') }}</button>
           </section>
           <section class="group">
             <div class="group-head"><span>{{ t('editor.versions') }}</span><span class="count">{{ versions.length }}</span></div>
@@ -3731,19 +3769,27 @@ kbd {
 .issue-row.warn > svg:first-child {
   color: var(--warn);
 }
+.issue-row.err > svg:first-child {
+  color: var(--err);
+}
 .issue-row .grow {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
   white-space: normal;
-}
-.issue-row b {
+  overflow-wrap: anywhere;
   font-size: 13px;
-  font-weight: 500;
 }
-.issue-row small {
-  font-size: 12px;
-  color: var(--muted);
+.issue-row:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.check-issue {
+  overflow-wrap: anywhere;
+}
+.check-issue + .check-issue {
+  margin-top: 4px;
+}
+.check-issue summary {
+  cursor: pointer;
+  font-weight: 500;
 }
 .all-good {
   display: flex;

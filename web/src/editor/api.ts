@@ -11,6 +11,20 @@ export interface DraftRef {
   expected_lock_version: number
 }
 
+export interface MapIssue {
+  severity: 'error' | 'warning'
+  code: string
+  detail: string
+  params?: Record<string, string | number | string[]>
+  details?: { location: string; others: string[] }[]
+}
+
+export interface MapCheck {
+  issues: MapIssue[]
+  errors: number
+  warnings: number
+}
+
 export interface BasemapAsset {
   asset_id: string
   sha256: string
@@ -112,19 +126,10 @@ export const bff = {
   basemapBlob: (assetId: string) =>
     requestBlob(`/assets/${assetId}/content`),
 
-  precheckDraft: (mapId: string) =>
-    request<{
-      issues: { severity: 'error' | 'warning'; code: string; detail: string }[]
-      errors: number
-      warnings: number
-    }>(`/maps/${mapId}/draft/precheck`, { method: 'POST' }),
-
-  routeCheck: (mapId: string) =>
-    request<{
-      issues: { severity: 'error' | 'warning'; code: string; detail: string }[]
-      errors: number
-      warnings: number
-    }>(`/maps/${mapId}/route-check`, { method: 'POST' }),
+  checkForPublish: (mapId: string, payload: unknown, signal: AbortSignal) =>
+    request<MapCheck>(`/maps/${mapId}/draft/publish-check`, {
+      method: 'POST', body: JSON.stringify({ payload }), signal,
+    }),
 
   submit: (mapId: string, base: DraftRef) =>
     request<{ id: string; revision: number; sha256: string }>(`/maps/${mapId}/draft/submit`, {

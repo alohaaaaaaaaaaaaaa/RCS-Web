@@ -33,8 +33,7 @@ test.beforeEach(async ({ page }) => {
     '/api/orders/list': { items: [], counts: {}, more: false },
     '/api/orders/reconcile': { diffs: [] },
     '/api/maps/shop/versions': [],
-    '/api/maps/shop/draft/precheck': { issues: [], errors: 0, warnings: 0 },
-    '/api/maps/shop/route-check': { issues: [], errors: 0, warnings: 0 },
+    '/api/maps/shop/draft/publish-check': { issues: [], errors: 0, warnings: 0 },
   }
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url())
@@ -334,10 +333,133 @@ test('车辆重同步确认说明全车队影响，取消时不下发请求', as
   expect(requests).toBe(1)
 })
 
+test('地图侧栏、发布前检查和发布确认共用路线诊断，可定位并展开受影响的库位', async ({ page }) => {
+  const payload = { ...model, paths: [{ ...model.paths[0], locked: true }] }
+  const draft = { id: 'current', revision: 5, lock_version: 3, payload, editor_meta: {} }
+  await page.route('**/api/maps/shop/draft', (route) => route.fulfill({ json: draft }))
+  const warnings = [
+    {
+      severity: 'warning', code: 'M7', detail: 'locked', params: { path: 'Lane', n: 16, targets: 4 },
+      details: [{ location: 'Goods out 01', others: ['Goods out 02'] }],
+    },
+    { severity: 'warning', code: 'M4', detail: 'isolated', params: { point: 'P1' } },
+  ]
+  const error = { severity: 'error', code: 'M1', detail: 'no exit', params: { location: 'Goods out 02', point: 'P2' } }
+  let blocked = false
+  await page.route('**/api/maps/shop/draft/publish-check', (route) => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataJSON()).toMatchObject({ payload: { paths: [{ name: 'Lane', locked: true }] } })
+    return route.fulfill({ json: {
+      issues: blocked ? [error, ...warnings] : warnings, errors: blocked ? 1 : 0, warnings: 2,
+    } })
+  })
+  await page.goto('/editor/shop')
+  const tab = page.getByRole('tab', { name: /检查/ })
+  await tab.click()
+  const rows = page.locator('.side .issue-row')
+  await expect(rows).toHaveCount(2)
+  const lock = rows.filter({ hasText: 'Lane' })
+  await expect(lock).toContainText('16 个库位')
+  await expect(rows.filter({ hasText: 'P1' })).toContainText('没有连接路径')
+  await lock.click()
+  await expect(page.locator('.path-ends .chip')).toHaveText(['P1', 'P2'])
+  await tab.click()
+
+  const modal = page.locator('.publish-modal')
+  const confirm = modal.getByRole('button', { name: '确认发布' })
+  for (const action of ['运行发布前检查', '发布到现场']) {
+    await page.getByRole('button', { name: action, exact: true }).click()
+    await expect(modal).toContainText('Lane')
+    await expect(modal).toContainText('16 个库位')
+    await expect(modal).toContainText('没有连接路径')
+    const details = modal.locator('details')
+    await details.locator('summary').click()
+    await expect(details.getByText(/Goods out 01/).first()).toBeVisible()
+    await expect(details).toContainText('Goods out 02')
+    if (action === '运行发布前检查') {
+      await expect(confirm).toHaveCount(0)
+      await modal.getByRole('button', { name: '关闭' }).click()
+    } else {
+      await expect(confirm).toBeEnabled()
+      await modal.getByRole('button', { name: '取消' }).click()
+    }
+  }
+  // 发布必须复检，不能复用上次只有提醒的结果。
+  blocked = true
+  await page.getByRole('button', { name: '发布到现场', exact: true }).click()
+  await expect(modal).toContainText('没有可驶出的路线')
+  await expect(modal).toContainText('16 个库位')
+  await expect(confirm).toBeDisabled()
+})
+
+test('地图编辑后自动复检，迟到的旧结果不能覆盖新草稿的提醒', async ({ page }) => {
+  const draft = { id: 'current', revision: 5, lock_version: 3, payload: model, editor_meta: {} }
+  await page.route('**/api/maps/shop/draft', (route) => route.fulfill({ json: draft }))
+  // 模拟旧请求已发出且无法撤回，检查视图仍须丢弃迟到的结果。
+  await page.addInitScript(() => {
+    const fetch = window.fetch.bind(window)
+    window.fetch = (input, init) => fetch(input,
+      String(input).endsWith('/publish-check') ? { ...init, signal: null } : init)
+  })
+  let finish!: () => void
+  const delayed = new Promise<void>((resolve) => { finish = resolve })
+  const url = '**/api/maps/shop/draft/publish-check'
+  await page.route(url, async (route) => {
+    const points = route.request().postDataJSON().payload.points
+    if (points.length === 2) {
+      await delayed
+      return route.fulfill({ json: { issues: [], errors: 0, warnings: 0 } })
+    }
+    const issue = { severity: 'warning', code: 'M4', detail: 'isolated', params: { point: points[2].name } }
+    return route.fulfill({ json: { issues: [issue], errors: 0, warnings: 1 } })
+  })
+  const pending = page.waitForRequest(url)
+  await page.goto('/editor/shop')
+  const tab = page.getByRole('tab', { name: /检查/ })
+  await tab.click()
+  const original = await pending
+  await page.keyboard.press('p')
+  await page.locator('.editor canvas').click()
+  await tab.click()
+  const rows = page.locator('.side .issue-row')
+  await expect(rows).toContainText('Point-0003')
+  const lateResponse = page.waitForResponse((response) => response.request() === original)
+  finish()
+  await (await lateResponse).finished()
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await expect(rows).toContainText('Point-0003')
+  await rows.click()
+  await expect(page.locator('.side .obj-title h3')).toHaveText('Point-0003')
+})
+
+test('现场离线仍可检查草稿，问题定位保护锁定的图层', async ({ page }) => {
+  const draft = {
+    id: 'current', revision: 5, lock_version: 3, payload: model,
+    editor_meta: { layers: { items: [{ id: 0, locked: true }] } },
+  }
+  const issue = { severity: 'warning', code: 'M4', detail: 'isolated', params: { point: 'P1' } }
+  await page.route('**/api/maps/shop/draft', (route) => route.fulfill({ json: draft }))
+  await page.route('**/api/maps/shop/draft/publish-check', (route) =>
+    route.fulfill({ json: { issues: [issue], errors: 0, warnings: 1 } }))
+  await page.route('**/api/kernel/v1/plantModel', (route) => route.fulfill({ status: 503 }))
+  await page.goto('/editor/shop')
+  await page.getByRole('tab', { name: /检查/ }).click()
+  await page.locator('.side .issue-row').click()
+  await expect(page.getByText(/显示并解锁/)).toBeVisible()
+  await expect(page.locator('.side .obj-title')).toHaveCount(0)
+  await page.getByRole('button', { name: '运行发布前检查' }).click()
+  await expect(page.locator('.publish-modal')).toContainText('暂时无法对比现场地图')
+  await expect(page.locator('.publish-modal')).toContainText('P1 没有连接路径')
+  await page.getByRole('button', { name: '关闭', exact: true }).click()
+  await page.getByRole('button', { name: '发布到现场', exact: true }).click()
+  await expect(page.getByText(/对比失败/)).toBeVisible()
+  await expect(page.getByRole('button', { name: '确认发布' })).toHaveCount(0)
+})
+
 test('预检接口失败时不能跳过检查，不能生成版本', async ({ page }) => {
   const draft = { id: 'current', revision: 5, lock_version: 3, payload: model, editor_meta: {} }
   await page.route('**/api/maps/shop/draft', (route) => route.fulfill({ json: draft }))
-  await page.route('**/api/maps/shop/route-check', (route) => route.fulfill({ status: 503 }))
+  await page.route('**/api/maps/shop/draft/publish-check', (route) => route.fulfill({ status: 503 }))
   let submits = 0
   await page.route('**/api/maps/shop/draft/submit', (route) => {
     submits++
