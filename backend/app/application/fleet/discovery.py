@@ -15,6 +15,7 @@ import ssl
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -38,6 +39,9 @@ class SeenVehicle:
     position: dict[str, float] | None = None
     battery: float | None = None
     driving: bool | None = None
+    paused: bool | None = None
+    state_received: float = 0.0  # monotonic, state reports only
+    state_node: str | None = None
     errors: list[dict[str, Any]] = field(default_factory=list)
     first_seen: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
@@ -61,6 +65,7 @@ class SeenVehicle:
             "position": self.position,
             "battery": self.battery,
             "driving": self.driving,
+            "paused": self.paused,
             "errors": self.errors,
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
@@ -170,6 +175,9 @@ class VdaDiscovery:
         _props: object = None,
     ) -> None:
         self.connected = False
+        with self._lock:
+            for vehicle in self._seen.values():
+                vehicle.state_received = 0.0
         if getattr(reason_code, "value", reason_code) != 0:
             self.last_error = f"MQTT 连接断开：{reason_code}"
 
@@ -178,11 +186,19 @@ class VdaDiscovery:
         if len(parts) != 5:
             return
         interface_name, major, manufacturer, serial, kind = parts
+        # A retained status from before reconnect is never fresh movement evidence.
+        if kind == "state" and msg.retain:
+            return
         try:
             payload = json.loads(msg.payload.decode("utf-8")) if msg.payload else {}
         except Exception:
             return
-        self.record(interface_name, major, manufacturer, serial, kind, payload)
+        if not isinstance(payload, dict):
+            return
+        try:
+            self.record(interface_name, major, manufacturer, serial, kind, payload)
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            logger.warning("invalid VDA state for %s", msg.topic, exc_info=True)
 
     def record(
         self,
@@ -203,7 +219,9 @@ class VdaDiscovery:
             v.version = str(payload.get("version") or v.version)
             if kind == "connection":
                 v.connection_state = str(payload.get("connectionState") or "")
+                v.state_received = 0.0
             elif kind == "state":
+                v.state_received = 0.0
                 if not v.connection_state:
                     v.connection_state = "ONLINE"
                 v.last_node_id = payload.get("lastNodeId") or v.last_node_id
@@ -219,7 +237,47 @@ class VdaDiscovery:
                 if battery is not None:
                     v.battery = float(battery)
                 v.driving = payload.get("driving")
+                v.paused = payload.get("paused")
                 v.errors = list(payload.get("errors") or [])
+                v.state_node = payload.get("lastNodeId")
+                # MQTT delivery can lag. Never treat an old or undated packet
+                # as a fresh vehicle acknowledgement after a broker reconnect.
+                if payload.get("timestamp"):
+                    reported = datetime.fromisoformat(str(payload["timestamp"]))
+                    if reported.tzinfo and abs((datetime.now(UTC) - reported).total_seconds()) <= 5:
+                        v.state_received = time.monotonic()
+
+    def dispatch_ready(self, key: str) -> bool:
+        """Check fresh vehicle evidence independently of the kernel pause flag."""
+        with self._lock:
+            v = self._seen.get(key)
+            return (
+                self.connected and v is not None and v.connection_state == "ONLINE"
+                and v.state_received > 0 and time.monotonic() - v.state_received <= 5
+                and v.paused is False and not any(
+                    not isinstance(e, dict) or e.get("errorLevel") == "FATAL"
+                    for e in v.errors
+                )
+            )
+
+    def confirmed_pause(self, key: str, since: float) -> str | None:
+        return self.confirmed_standstill(key, since, paused=True)
+
+    def confirmed_standstill(
+        self, key: str, since: float, *, paused: bool | None = None
+    ) -> str | None:
+        """Return a node only for a fresh stationary state with the expected pause flag."""
+        with self._lock:
+            v = self._seen.get(key)
+            if (
+                not self.connected or v is None or v.connection_state != "ONLINE"
+                or v.state_received < since or time.monotonic() - v.state_received > 5
+                or v.driving is not False or not isinstance(v.paused, bool)
+                or (paused is not None and v.paused is not paused)
+                or not isinstance(v.state_node, str) or not v.state_node
+            ):
+                return None
+            return v.state_node
 
     def vehicles(self) -> list[dict[str, Any]]:
         with self._lock:

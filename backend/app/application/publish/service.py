@@ -31,7 +31,7 @@ from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import MapVersion, PublishJob
 from app.application.audit.service import AuditService
 from app.application.fleet.model_state import (
-    IN_FLIGHT_ORDER_STATES,
+    TERMINAL_ORDER_STATES,
     VehicleState,
     capture_states,
     model_for_put,
@@ -40,6 +40,8 @@ from app.application.fleet.model_state import (
 )
 from app.application.plant_model.precheck import compile_model, precheck_model
 from app.application.plant_model.reachability import analyze_map
+from app.application.plant_model.verification import verify_model
+from app.core.site_context import resolve_site_or_none
 
 logger = logging.getLogger("rcsweb.publish")
 
@@ -88,21 +90,9 @@ class PublishService:
         self._quiesce_timeout = quiesce_timeout_s
         self._quiesce_poll = quiesce_poll_s
 
-    async def create_job(
-        self,
-        version_id: uuid.UUID,
-        *,
-        strategy: str = "static_window",
-        requested_by: uuid.UUID,
-        approved_by: uuid.UUID | None = None,
-        commit: bool = True,
-    ) -> PublishJob:
-        version = await self._get_version(version_id)
-        if strategy != "static_window":
-            raise PublishError("M1 仅支持 static_window 策略（S2 实测：运行中换图会抹单）")
-
+    @staticmethod
+    def _validate_for_publish(model: dict[str, Any]) -> None:
         # 空白地图允许保存/提交，但绝不允许把空模型或半成品发布到现场。
-        model = version.payload or {}
         points = model.get("points") or []
         paths = model.get("paths") or []
         locations = model.get("locations") or []
@@ -116,18 +106,34 @@ class PublishService:
         if not linked:
             raise PublishError("地图没有可到达的库位（没有 link），不能发布")
 
-        issues = precheck_model(version.payload)
+        issues = precheck_model(model)
         if any(i["severity"] == "error" for i in issues):
             raise PublishError(f"静态预检失败: {[i['detail'] for i in issues]}")
 
         # 发布只检查地图本身；车辆能否就位是发布后的独立事项。
-        route_issues = analyze_map(version.payload)
+        route_issues = analyze_map(model)
         route_errors = [i["detail"] for i in route_issues if i["severity"] == "error"]
         if route_errors:
             raise PublishError("地图路线检查未通过：" + "；".join(route_errors))
 
+    async def create_job(
+        self,
+        version_id: uuid.UUID,
+        *,
+        strategy: str = "static_window",
+        requested_by: uuid.UUID,
+        approved_by: uuid.UUID | None = None,
+        commit: bool = True,
+    ) -> PublishJob:
+        version = await self._get_version(version_id)
+        if strategy != "static_window":
+            raise PublishError("M1 仅支持 static_window 策略（S2 实测：运行中换图会抹单）")
+
+        self._validate_for_publish(version.payload or {})
+        site_id = await self._get_map_site(version.map_id)
+        await self._require_local_site(site_id)
         job = PublishJob(
-            site_id=await self._get_map_site(version.map_id),
+            site_id=site_id,
             map_version_id=version_id,
             state="QUEUED",
             strategy=strategy,
@@ -147,6 +153,7 @@ class PublishService:
 
         async with plant_model_write_lock(self._session):
             job = await self._get_job(job_id)
+            await self._require_local_site(job.site_id)
             if worker_id is not None and job.lease_owner != worker_id:
                 raise PublishError(f"job {job_id} 租约已转移")
             if job.state != "QUEUED":
@@ -154,11 +161,18 @@ class PublishService:
             return await self._execute(job)
 
     async def _execute(self, job: PublishJob) -> PublishJob:
+        # Distinguish pre-PUT work from a v1.0.8 interruption. In that release
+        # PUBLISHING was only flushed and could roll back to QUIESCING after PUT.
+        job.pre_publish_model = {"model": {}, "vehicle_states": {}}
         job.quiesce_started_at = datetime.now(UTC)
         await self._set_state(job, "QUIESCING")
         attempted = False
         try:
             version = await self._get_version(job.map_version_id)
+            if await self._get_map_site(version.map_id) != job.site_id:
+                raise PublishError("地图版本不属于当前站点")
+            # Jobs queued before an upgrade must meet current validation rules.
+            self._validate_for_publish(version.payload or {})
             compiled = compile_model(version.payload)
             await self._wait_for_idle_orders(job)
 
@@ -166,10 +180,10 @@ class PublishService:
             model = model_for_put(await self._gateway.get_plant_model())
             if model.get("vehicles"):
                 compiled["vehicles"] = model["vehicles"]
-            states = await capture_states(self._gateway)
+            states = await capture_states(self._gateway, model=model)
             job.pre_publish_model = {"model": model, "vehicle_states": states}
             await self._session.commit()
-            await pause_and_verify(self._gateway, states)
+            await pause_and_verify(self._gateway, states, model, compiled)
             await self._require_idle()
 
             # 先提交状态再请求内核。崩溃后 QUIESCING 绝不可能已经写图。
@@ -227,7 +241,7 @@ class PublishService:
         return [
             str(o.get("name"))
             for o in await self._gateway.list_transport_orders()
-            if o.get("state") in IN_FLIGHT_ORDER_STATES
+            if o.get("state") not in TERMINAL_ORDER_STATES
         ]
 
     async def _require_idle(self) -> None:
@@ -243,65 +257,7 @@ class PublishService:
             logger.info("publish job %s: waiting for %d in-flight orders...", job.id, len(busy))
             await asyncio.sleep(min(self._quiesce_poll, max(0, deadline - loop.time())))
 
-    @staticmethod
-    def _verify(compiled: dict[str, Any], fetched: dict[str, Any]) -> dict[str, Any]:
-        """发布后核对：名字集 + 关键语义字段（坐标/端点/限速）都要一致。
-
-        kernel 会补计算字段（如 path.length 可能被重算），所以不做整模比较；
-        但只比名字集不够——把端点改掉、坐标或限速改掉，校验也会通过。
-        """
-        keys = ("points", "paths", "locations", "locationTypes", "blocks", "vehicles")
-
-        def name_set(model: dict[str, Any], key: str) -> set[str]:
-            return {str(i.get("name")) for i in (model.get(key) or []) if i.get("name")}
-
-        def semantic(model: dict[str, Any], key: str) -> dict[str, dict[str, Any]]:
-            out: dict[str, dict[str, Any]] = {}
-            for item in model.get(key) or []:
-                name = str(item.get("name"))
-                if key == "points":
-                    payload = {"position": item.get("position"), "type": item.get("type")}
-                elif key == "paths":
-                    payload = {
-                        "srcPointName": item.get("srcPointName"),
-                        "destPointName": item.get("destPointName"),
-                        "maxVelocity": item.get("maxVelocity"),
-                        "maxReverseVelocity": item.get("maxReverseVelocity"),
-                    }
-                elif key == "locations":
-                    payload = {
-                        "position": item.get("position"),
-                        "typeName": item.get("typeName"),
-                        # v1 回读会补空 allowedOperations，操作和 link 顺序无语义。
-                        "links": sorted(
-                            (link["pointName"], sorted(link.get("allowedOperations") or []))
-                            for link in item.get("links") or []
-                        ),
-                    }
-                elif key == "locationTypes":
-                    payload = {"allowedOperations": sorted(item.get("allowedOperations") or [])}
-                else:
-                    continue
-                # 用数值比较保留精度差异，同时接受 kernel 将 31000.0 原样回读成 31000。
-                out[name] = payload
-            return out
-
-        diffs = []
-        if compiled.get("name") != fetched.get("name"):
-            diffs.append("模型名称不一致")
-        for key in keys:
-            a, b = name_set(compiled, key), name_set(fetched, key)
-            if a != b:
-                diffs.append(
-                    f"{key}: 提交{len(a)}/实际{len(b)} "
-                    f"(missing={sorted(a - b)}, extra={sorted(b - a)})"
-                )
-            elif key in ("points", "paths", "locations", "locationTypes"):
-                sa, sb = semantic(compiled, key), semantic(fetched, key)
-                changed = [n for n in sa if sa[n] != sb.get(n)]
-                if changed:
-                    diffs.append(f"{key}: 内容与提交不一致 {changed[:5]}")
-        return {"ok": not diffs, "detail": "; ".join(diffs)}
+    _verify = staticmethod(verify_model)
 
     async def _supersede_previous_active(self, job: PublishJob) -> None:
         rows = (
@@ -365,13 +321,13 @@ class PublishService:
         if not self._verify(target, live)["ok"]:
             # 内核可能已重置车辆或有新订单；每次补偿写也必须重新静默。
             await self._require_idle()
-            current = await capture_states(self._gateway)
+            current = await capture_states(self._gateway, model=live)
             if not saved_states:
                 saved_states = current
                 job.pre_publish_model = {"model": target, "vehicle_states": saved_states}
                 await self._session.commit()
             try:
-                await pause_and_verify(self._gateway, current)
+                await pause_and_verify(self._gateway, current, live, target)
                 await self._require_idle()
             except Exception:
                 await restore_states(self._gateway, current, restore_levels=False)
@@ -390,13 +346,32 @@ class PublishService:
 
     async def recover(self, job: PublishJob) -> None:
         """Called under the same plant-model lock as execution, after lease expiry."""
+        await self._require_local_site(job.site_id)
+        version = await self._get_version(job.map_version_id)
+        if await self._get_map_site(version.map_id) != job.site_id:
+            raise PublishError("待恢复的地图版本不属于当前站点")
         if job.state == "QUIESCING":
-            job.error = "恢复：写入前中断，发布已取消"
-            await self._abort_before_put(job)
-        elif job.state == "ROLLING_BACK":
+            if "vehicle_states" in (job.pre_publish_model or {}):
+                job.error = "恢复：写入前中断，发布已取消"
+                await self._abort_before_put(job)
+                return
+            # Legacy QUIESCING is ambiguous. Never overwrite an unrecognized live
+            # model or discard a write which reached the kernel before DB commit.
+            live = await self._gateway.get_plant_model()
+            snapshot, _ = _snapshot(job)
+            if snapshot and self._verify(snapshot, live)["ok"]:
+                job.error = "恢复：旧版本发布中断，现场仍为原模型，请核对车辆状态"
+                await self._abort_before_put(job)
+                return
+            expected = compile_model(version.payload)
+            if snapshot.get("vehicles") or live.get("vehicles"):
+                expected["vehicles"] = snapshot.get("vehicles") or live["vehicles"]
+            if not self._verify(expected, live)["ok"]:
+                raise PublishError("旧版本发布中断，现场模型无法确认，保持联锁待人工核对")
+            await self._set_state(job, "PUBLISHING")
+        if job.state == "ROLLING_BACK":
             await self._rollback(job)
         elif job.state in ("PUBLISHING", "VERIFYING"):
-            version = await self._get_version(job.map_version_id)
             compiled = compile_model(version.payload)
             live = await self._gateway.get_plant_model()
             snapshot, _ = _snapshot(job)
@@ -415,6 +390,11 @@ class PublishService:
             else:
                 job.error = f"恢复：校验失败: {result['detail']}"
                 await self._rollback(job)
+
+    async def _require_local_site(self, site_id: uuid.UUID) -> None:
+        site = await resolve_site_or_none(self._session)
+        if site is None or site.id != site_id:
+            raise PublishError("仅允许发布或恢复当前站点的模型")
 
     async def _get_version(self, version_id: uuid.UUID) -> MapVersion:
         version = await self._session.get(MapVersion, version_id)

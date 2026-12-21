@@ -40,7 +40,10 @@ class FakeKernel:
     def __init__(self) -> None:
         self.model: dict | None = None
         self.orders: dict[str, dict] = {}
-        self.vehicles: list[dict] = [{"name": "V1", "currentPosition": "A"}]
+        self.vehicles: list[dict] = [
+            {"name": "V1", "currentPosition": "A", "state": "IDLE",
+             "paused": False, "integrationLevel": "TO_BE_UTILIZED"}
+        ]
         self.puts: list[dict] = []
         self.withdrawn: list[str] = []
         self.force_released: list[str] = []

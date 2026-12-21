@@ -17,7 +17,7 @@ from typing import Any
 
 from app.adapters.kernel_client.base import KernelGateway
 from app.application.fleet.model_state import (
-    IN_FLIGHT_ORDER_STATES,
+    TERMINAL_ORDER_STATES,
     VehicleState,
     VehicleStateError,
     capture_states,
@@ -25,11 +25,10 @@ from app.application.fleet.model_state import (
     pause_and_verify,
     restore_states,
 )
+from app.application.plant_model.verification import verify_model
 
 logger = logging.getLogger("rcsweb.fleet")
 
-# 内核自动派的停车/充电单：可随时丢弃，写入模型后内核会按需重新派
-AUTO_TYPES = ("Park", "Charge")
 VDA_ADAPTER = "org.opentcs.commadapter.vehicle.vda5050.CommAdapterFactoryImpl"
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 
@@ -178,7 +177,7 @@ class FleetService:
     async def _apply(self, old_model: dict[str, Any], new_model: dict[str, Any]) -> None:
         await self._wait_idle()
         try:
-            previous = await capture_states(self._gateway)
+            previous = await capture_states(self._gateway, model=old_model)
         except VehicleStateError as exc:
             raise FleetError(str(exc)) from exc
         old_names = {v["name"] for v in old_model.get("vehicles") or []}
@@ -187,7 +186,7 @@ class FleetService:
         applied = False
         reverted = False
         try:
-            await self._prepare_write(previous)
+            await self._prepare_write(previous, old_model, new_model)
             attempted = True
             await self._write_and_check(new_model)
             applied = True
@@ -196,7 +195,11 @@ class FleetService:
                 logger.warning("fleet apply failed, restoring previous model: %s", exc)
                 try:
                     # PUT may reset paused flags. Recheck before writing even on rollback.
-                    await self._prepare_write(await capture_states(self._gateway))
+                    await self._prepare_write(
+                        await capture_states(self._gateway),
+                        await self._gateway.get_plant_model(),
+                        old_model,
+                    )
                     await self._write_and_check(model_for_put(old_model))
                     reverted = True
                 except Exception as rollback_error:
@@ -218,8 +221,13 @@ class FleetService:
                 except Exception as exc:
                     raise FleetError(f"车辆状态恢复失败：{exc}") from exc
 
-    async def _prepare_write(self, states: dict[str, VehicleState]) -> None:
-        await pause_and_verify(self._gateway, states)
+    async def _prepare_write(
+        self,
+        states: dict[str, VehicleState],
+        source: dict[str, Any],
+        target: dict[str, Any],
+    ) -> None:
+        await pause_and_verify(self._gateway, states, source, target)
         if await self._busy_orders():
             raise FleetError("暂停车辆后检测到在途订单，已中止写入")
 
@@ -227,18 +235,15 @@ class FleetService:
         await self._gateway.put_plant_model(model)
         await self._gateway.topology_update([])
         fetched = await self._gateway.get_plant_model()
-        want = {v["name"] for v in model.get("vehicles") or []}
-        got = {v.get("name") for v in fetched.get("vehicles") or []}
-        if want != got:
-            raise FleetError(
-                f"写入后核对失败：缺少 {sorted(want - got)}，多出 {sorted(got - want)}"
-            )
+        result = verify_model(model, fetched)
+        if not result["ok"]:
+            raise FleetError(f"写入后核对失败：{result['detail']}")
 
     async def _busy_orders(self) -> list[dict[str, Any]]:
         return [
             order
             for order in await self._gateway.list_transport_orders()
-            if order.get("state") in IN_FLIGHT_ORDER_STATES and order.get("type") not in AUTO_TYPES
+            if order.get("state") not in TERMINAL_ORDER_STATES
         ]
 
     async def _wait_idle(self) -> None:
@@ -247,4 +252,4 @@ class FleetService:
         while busy := await self._busy_orders():
             if loop.time() >= deadline:
                 raise FleetError(f"还有 {len(busy)} 张订单在执行，等它们结束或撤销后再接入")
-            await asyncio.sleep(self._poll)
+            await asyncio.sleep(min(self._poll, max(0, deadline - loop.time())))

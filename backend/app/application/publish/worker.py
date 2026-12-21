@@ -27,14 +27,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import PublishJob
 from app.application.publish.service import PublishError, PublishService, record_publish_result
-from app.core.model_lock import ModelBusyError, plant_model_write_lock
+from app.core.model_lock import INTERMEDIATE_STATES, ModelBusyError, plant_model_write_lock
+from app.core.site_context import resolve_site_or_none
 
 logger = logging.getLogger("rcsweb.publish.worker")
 
 SessionFactory = Callable[[], AsyncSession]
 GatewayFactory = Callable[[], KernelGateway]
 
-INTERMEDIATE_STATES = ("QUIESCING", "PUBLISHING", "VERIFYING", "ROLLING_BACK")
 CLAIMABLE_STATES = ("QUEUED",)
 DEFAULT_LEASE_S = 600
 MAX_ATTEMPTS = 3
@@ -56,15 +56,23 @@ async def claim_job(
     session: AsyncSession, worker_id: str, lease_s: int = DEFAULT_LEASE_S
 ) -> PublishJob | None:
     """抢占一个待执行任务；抢不到返回 None（多实例安全）。"""
+    site = await resolve_site_or_none(session)
+    if site is None:
+        return None
+    site_id = site.id
     now = datetime.now(UTC)
     candidate = (
         (
             await session.execute(
                 select(PublishJob)
                 .where(
+                    PublishJob.site_id == site_id,
                     PublishJob.state.in_(CLAIMABLE_STATES),
                     ~select(PublishJob.id)
-                    .where(PublishJob.state.in_(INTERMEDIATE_STATES))
+                    .where(
+                        PublishJob.site_id == site_id,
+                        PublishJob.state.in_(INTERMEDIATE_STATES),
+                    )
                     .correlate(None)
                     .exists(),
                     (PublishJob.lease_expires_at.is_(None)) | (PublishJob.lease_expires_at < now),
@@ -83,6 +91,7 @@ async def claim_job(
         update(PublishJob)
         .where(
             PublishJob.id == candidate.id,
+            PublishJob.site_id == site_id,
             PublishJob.state.in_(CLAIMABLE_STATES),
             (PublishJob.lease_expires_at.is_(None)) | (PublishJob.lease_expires_at < now),
         )
@@ -181,8 +190,9 @@ async def _release_lease(
         await session.commit()
 
 
-def _stale_ids() -> Select[uuid.UUID]:
+def _stale_ids(site_id: uuid.UUID) -> Select[uuid.UUID]:
     return select(PublishJob.id).where(
+        PublishJob.site_id == site_id,
         PublishJob.state.in_(INTERMEDIATE_STATES),
         PublishJob.lease_expires_at.is_(None) | (PublishJob.lease_expires_at < datetime.now(UTC)),
     )
@@ -190,13 +200,19 @@ def _stale_ids() -> Select[uuid.UUID]:
 
 async def recover_stale_jobs(session: AsyncSession, gateway: KernelGateway, worker_id: str) -> int:
     """Re-read state and expiry under the same lock as normal model writes."""
+    site = await resolve_site_or_none(session)
+    if site is None:
+        return 0
+    site_id = site.id
     recovered = 0
     async with plant_model_write_lock(session, allow_recovery=True):
-        ids = (await session.scalars(_stale_ids().order_by(PublishJob.created_at))).all()
+        ids = (await session.scalars(
+            _stale_ids(site_id).order_by(PublishJob.created_at)
+        )).all()
         for job_id in ids:
             try:
                 job = await session.get(PublishJob, job_id, populate_existing=True)
-                if job is None or job.state not in INTERMEDIATE_STATES:
+                if job is None or job.site_id != site_id or job.state not in INTERMEDIATE_STATES:
                     continue
                 job.lease_owner = None
                 job.lease_expires_at = None
@@ -217,7 +233,8 @@ async def _recover_if_needed(
     # Never take the exclusive model lock on an idle poll. The probe is only a
     # hint: recover_stale_jobs checks again on a fresh session after acquiring it.
     async with session_factory() as session:
-        if await session.scalar(_stale_ids().limit(1)) is None:
+        site = await resolve_site_or_none(session)
+        if site is None or await session.scalar(_stale_ids(site.id).limit(1)) is None:
             return
     async with session_factory() as session:
         gateway = gateway_factory()

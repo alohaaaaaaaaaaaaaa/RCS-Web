@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import math
 import uuid
 from datetime import UTC, datetime
@@ -26,13 +25,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import AuditLog, User
 from app.application.audit.service import AuditService
+from app.application.fleet.activation import check_activation, set_checked_level
 from app.application.fleet.discovery import get_discovery
+from app.application.fleet.model_state import VehicleStateError
 from app.application.fleet.service import FleetError, FleetService
 from app.application.orders.service import OrderLedgerService
+from app.application.plant_model.precheck import path_velocities
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.deps import GatewayDep
-from app.core.model_lock import order_submission_lock, plant_model_write_lock
+from app.core.model_lock import ModelBusyError, order_submission_lock, plant_model_write_lock
 from app.core.rbac import require_permission
 from app.core.security import CurrentUser
 from app.core.site_context import SiteResolutionError, resolve_site
@@ -330,9 +332,13 @@ async def onboard(
             status_code=409,
             detail="该车辆未在 Broker 上出现，请确认车辆已上线后再接入",
         )
-    seen_online = str(seen.get("connection_state") or "") == "ONLINE"
-    map_id = body.map_id or (seen or {}).get("map_id") or "map"
-    version = body.version or (seen or {}).get("version") or "2.0"
+    map_id = body.map_id or seen.get("map_id") or "map"
+    version = body.version or seen.get("version") or "2.0"
+    key = _topic_prefix(body.interface_name, version, body.manufacturer, body.serial_number)
+    if key != seen["key"]:
+        raise HTTPException(status_code=409, detail="车辆接口或协议版本与车端回报不符")
+    if seen.get("map_id") and map_id != seen["map_id"]:
+        raise HTTPException(status_code=409, detail="接入地图编号与车端回报不符，请核对地图编号")
     audit_row = None
     if site is not None:
         audit_row = await AuditService(session).record(
@@ -359,57 +365,36 @@ async def onboard(
                 interface_name=body.interface_name,
                 map_id=map_id,
             )
-            if body.utilize:
-                with contextlib.suppress(Exception):
-                    await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
-    except FleetError as e:
+            # The vehicle is registered now. Keep the lock until the position,
+            # physical state and final integration level have all been checked.
+            position_adopted = False
+            utilized = False
+            warning = None
+            try:
+                await check_activation(
+                    gateway, body.name, expected_key=key, dispatch=False, wait_for_adoption=True
+                )
+                position_adopted = True
+                if body.utilize:
+                    await set_checked_level(gateway, body.name, "TO_BE_UTILIZED")
+                    utilized = True
+            except VehicleStateError as exc:
+                warning = f"车辆已登记，调度未确认启用。{exc}。核对后可在车辆管理中启用调度"
+            except Exception:
+                warning = "车辆已登记，内核回读失败，请在车辆管理中核对位置和调度状态"
+    except (FleetError, ModelBusyError) as e:
         if audit_row is not None:
             audit_row.ok = False
             audit_row.reason = str(e)[:500]
             await session.commit()
         raise HTTPException(status_code=409, detail=str(e)) from e
+    result = {"position_adopted": position_adopted, "utilized": utilized, "warning": warning}
     if audit_row is not None:
+        audit_row.after = {**(audit_row.after or {}), **result}
+        audit_row.ok = warning is None
+        audit_row.reason = warning or ""
         await session.commit()
-    # 内核 PUT /plantModel 会复位车辆状态；等车重新上报位置，
-    # 避免出现“在线但 currentPosition 为空、永远派不了单”的情况。
-    position_adopted = False
-    if seen_online:
-        for _ in range(6):
-            await asyncio.sleep(0.4)
-            state = next(
-                (v for v in await gateway.list_vehicles() if v.get("name") == body.name),
-                {},
-            )
-            if state.get("currentPosition"):
-                position_adopted = True
-                break
-        if not position_adopted and body.utilize:
-            # 再强制重挂一次通讯适配器，然后给内核一点时间采纳
-            with contextlib.suppress(Exception):
-                async with order_submission_lock(session):
-                    await gateway.set_integration_level(body.name, "TO_BE_RESPECTED")
-                    await asyncio.sleep(0.4)
-                    await gateway.set_integration_level(body.name, "TO_BE_UTILIZED")
-            for _ in range(4):
-                await asyncio.sleep(0.4)
-                state = next(
-                    (v for v in await gateway.list_vehicles() if v.get("name") == body.name),
-                    {},
-                )
-                if state.get("currentPosition"):
-                    position_adopted = True
-                    break
-    return {
-        "ok": True,
-        "vehicle": vehicle,
-        "position_adopted": position_adopted,
-        "warning": (
-            None
-            if position_adopted
-            else ("车辆已登记，但内核尚未采纳其位置；稍后重试接入或在车辆管理里重新启用"
-                  if seen_online else "该车辆当前离线，接入后不会立刻参与调度")
-        ),
-    }
+    return {"ok": True, "vehicle": vehicle, **result}
 
 
 async def _audit(
@@ -471,16 +456,26 @@ async def _dispatch_test_drive(
         raise HTTPException(status_code=409, detail=f"{name} 正在执行任务，结束后再试走")
     if state.get("integrationLevel") != "TO_BE_UTILIZED":
         raise HTTPException(status_code=409, detail=f"{name} 没有参与调度，先开启调度再试走")
+    try:
+        state = await check_activation(gateway, name)
+    except VehicleStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if state.get("paused") is not False or state.get("state") != "IDLE":
+        raise HTTPException(status_code=409, detail=f"{name} 未确认空闲或仍暂停，请核对状态")
     here = state.get("currentPosition")
     if not here:
         raise HTTPException(status_code=409, detail=f"调度系统还不知道 {name} 在哪个点")
     model = await gateway.get_plant_model()
     occupied = {v.get("currentPosition") for v in await gateway.list_vehicles()}
-    targets = [
-        p.get("destPointName")
-        for p in model.get("paths") or []
-        if p.get("srcPointName") == here and not p.get("locked")
-    ]
+    targets = []
+    for path in model.get("paths") or []:
+        forward, reverse = path_velocities(path)
+        if path.get("locked") or min(forward, reverse) < 0:
+            continue
+        if forward > 0 and path.get("srcPointName") == here:
+            targets.append(path.get("destPointName"))
+        if reverse > 0 and path.get("destPointName") == here:
+            targets.append(path.get("srcPointName"))
     target = next((t for t in targets if t not in occupied), None)
     if target is None:
         raise HTTPException(status_code=409, detail=f"{here} 周围没有空着的点可以试走")

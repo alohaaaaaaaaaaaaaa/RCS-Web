@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import User
 from app.application.audit.service import AuditService
+from app.application.fleet.activation import set_checked_level
+from app.application.fleet.model_state import VehicleStateError
 from app.core.db import get_session
 from app.core.deps import GatewayDep
 from app.core.model_lock import ModelBusyError, order_submission_lock, plant_model_write_lock
@@ -59,9 +61,13 @@ async def set_integration_level(
 
     try:
         async with order_submission_lock(session):
-            await gateway.set_integration_level(name, body.level)
-    except ModelBusyError:
-        raise
+            await set_checked_level(gateway, name, body.level)
+    except (VehicleStateError, ModelBusyError) as exc:
+        if audit_row is not None:
+            audit_row.ok = False
+            audit_row.reason = str(exc)[:500]
+            await session.commit()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         if audit_row is not None:
             audit_row.ok = False

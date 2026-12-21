@@ -47,7 +47,7 @@ class FakeKernel:
         self.model: dict | None = None
         self.orders: list[dict] = []
         self.vehicles: list[dict] = [
-            {"name": "V1", "currentPosition": "A", "paused": False,
+            {"name": "V1", "currentPosition": "A", "state": "IDLE", "paused": False,
              "integrationLevel": "TO_BE_UTILIZED"}
         ]
         self.puts: list[dict] = []
@@ -320,3 +320,53 @@ async def test_blocked_claim_does_not_consume_attempt(session_factory, monkeypat
         row = await session.get(PublishJob, job_id)
         assert row.state == "QUEUED" and row.attempts == 0
         assert row.lease_owner is None and row.lease_expires_at is None
+
+
+async def test_claim_and_recovery_do_not_cross_sites(session, monkeypatch):
+    from app.core.config import get_settings
+
+    _, _, foreign = await seed(session, "Foreign")
+    local, _, own = await seed(session, "Local")
+    monkeypatch.setattr(get_settings(), "site_id", local.code)
+    foreign.state = "VERIFYING"
+    await session.commit()
+    kernel = FakeKernel()
+    assert await recover_stale_jobs(session, kernel, "w") == 0
+    assert not kernel.puts and foreign.state == "VERIFYING"
+    assert (await claim_job(session, "w")).id == own.id
+    foreign.state = "QUEUED"
+    await session.commit()
+    assert await claim_job(session, "w2") is None
+    assert foreign.lease_owner is None and foreign.attempts == 0
+    from app.application.publish.service import PublishError
+
+    with pytest.raises(PublishError, match="当前站点"):
+        await PublishService(session, kernel).execute(foreign.id)
+    assert not kernel.puts
+
+
+@pytest.mark.parametrize("snapshot_missing", [False, True])
+async def test_legacy_quiescing_after_kernel_write_is_verified(session, snapshot_missing):
+    _, version, job = await seed(session, "New")
+    job.state = "QUIESCING"
+    job.pre_publish_model = None if snapshot_missing else payload("Old")
+    await session.commit()
+    kernel = FakeKernel()
+    kernel.model = compile_model(version.payload)
+    if not snapshot_missing:
+        kernel.model["vehicles"] = payload("Old")["vehicles"]
+    assert await recover_stale_jobs(session, kernel, "w") == 1
+    assert job.state == "ACTIVE" and not kernel.puts
+
+
+async def test_uncertain_legacy_quiescing_keeps_gate_closed(session):
+    _, _, job = await seed(session, "New")
+    job.state = "QUIESCING"
+    job.pre_publish_model = payload("Old")
+    await session.commit()
+    job_id = job.id
+    kernel = FakeKernel()
+    kernel.model = payload("Unexpected")
+    assert await recover_stale_jobs(session, kernel, "w") == 0
+    assert (await session.get(PublishJob, job_id)).state == "QUIESCING"
+    assert not kernel.puts

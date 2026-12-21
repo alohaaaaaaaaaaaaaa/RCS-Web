@@ -46,7 +46,7 @@ class FakeKernel:
         self.orders: list[dict] = []
         self.vehicles: list[dict] = [
             {
-                "name": "V1", "currentPosition": "A", "paused": False,
+                "name": "V1", "currentPosition": "A", "state": "IDLE", "paused": False,
                 "integrationLevel": "TO_BE_UTILIZED",
             }
         ]
@@ -192,16 +192,16 @@ async def test_quiesce_timeout(session):
     assert "静默窗口" in (job.error or "")
 
 
-async def test_vehicle_position_missing_does_not_block_map_publish(session):
+async def test_vehicle_position_missing_blocks_map_publish(session):
     fake = FakeKernel()
     fake.vehicles[0]["currentPosition"] = "GhostPoint"
     m = await setup_map(session)
     v = await add_version(session, m, 1, payload())
-    # 地图和车辆解耦：地图可以发布，车辆就位是发布后的独立事项。
     svc, job = await make_job(session, fake, v)
-    await svc.execute(job.id)
+    with pytest.raises(PublishError, match="GhostPoint"):
+        await svc.execute(job.id)
     await session.refresh(job)
-    assert job.state == "ACTIVE"
+    assert job.state == "FAILED" and not fake.puts
 
 
 async def test_verify_failure_rolls_back(session):
@@ -408,9 +408,10 @@ async def test_pause_failure_aborts_before_put_and_restores_partial_pause(
     monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
     fake = FakeKernel()
     fake.model = payload()
+    fake.model["vehicles"].extend([{"name": "V2"}, {"name": "V3"}])
     fake.vehicles.extend([
-        {"name": "V2", "paused": False, "integrationLevel": "TO_BE_RESPECTED"},
-        {"name": "V3", "paused": True, "integrationLevel": "TO_BE_RESPECTED"},
+        {"name": "V2", "state": "IDLE", "paused": False, "integrationLevel": "TO_BE_RESPECTED"},
+        {"name": "V3", "state": "IDLE", "paused": True, "integrationLevel": "TO_BE_RESPECTED"},
     ])
     m = await setup_map(session)
     version = await add_version(session, m, 1, payload())
@@ -526,3 +527,71 @@ async def test_ignored_level_restore_keeps_job_recoverable_without_republishing(
     assert job.state == "ACTIVE" and job.error is None
     assert len(kernel.puts) == 1
     assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"
+
+
+@pytest.mark.parametrize("field", ["paths", "locations"])
+def test_verify_rejects_unlocked_resources(field):
+    expected = payload()
+    expected[field][0]["locked"] = True
+    actual = copy.deepcopy(expected)
+    actual[field][0]["locked"] = False
+    assert not PublishService._verify(expected, actual)["ok"]
+
+
+def test_verify_checks_block_type_and_members_without_ordering():
+    expected = payload()
+    expected["blocks"] = [{"name": "Zone", "type": "SINGLE_VEHICLE_ONLY",
+                           "memberNames": ["P1", "P2"]}]
+    actual = copy.deepcopy(expected)
+    actual["blocks"][0]["memberNames"].reverse()
+    assert PublishService._verify(expected, actual)["ok"]
+    actual["blocks"][0]["memberNames"].pop()
+    assert not PublishService._verify(expected, actual)["ok"]
+    actual = copy.deepcopy(expected)
+    actual["blocks"][0]["type"] = "SAME_DIRECTION_ONLY"
+    assert not PublishService._verify(expected, actual)["ok"]
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "EXECUTING"}, {"state": "UNKNOWN"}, {"transportOrder": "O1"},
+    {"procState": "PROCESSING_ORDER"}, {"driving": True},
+])
+async def test_withdrawn_order_never_proves_vehicle_is_stationary(session, change):
+    kernel = FakeKernel()
+    kernel.model = payload()
+    kernel.vehicles[0].update(change, paused=True)
+    kernel.orders = [{"name": "O1", "state": "WITHDRAWN", "processingVehicle": "V1"}]
+    m = await setup_map(session)
+    version = await add_version(session, m, 1, payload())
+    svc, job = await make_job(session, kernel, version)
+    with pytest.raises(PublishError, match="停稳"):
+        await svc.execute(job.id)
+    assert not kernel.puts and not kernel.resumed and job.state == "FAILED"
+
+
+async def test_occupied_point_conflict_blocks_write(session):
+    kernel = FakeKernel()
+    kernel.model = payload()
+    kernel.model["vehicles"].append({"name": "V2"})
+    kernel.vehicles.append({**kernel.vehicles[0], "name": "V2"})
+    m = await setup_map(session)
+    version = await add_version(session, m, 1, payload())
+    svc, job = await make_job(session, kernel, version)
+    with pytest.raises(PublishError, match="点位.*冲突"):
+        await svc.execute(job.id)
+    assert not kernel.puts
+
+
+async def test_legacy_invalid_speeds_rejected_at_execution_even_if_already_queued(session):
+    fake = FakeKernel()
+    m = await setup_map(session)
+    v = await add_version(session, m, 1, payload())
+    svc, job = await make_job(session, fake, v)
+    closed = payload()
+    closed["paths"][0].update(maxVelocity=0, maxReverseVelocity=0)
+    v.payload = closed
+    await session.commit()
+    with pytest.raises(PublishError, match="至少一个方向大于 0"):
+        await svc.execute(job.id)
+    assert job.state == "FAILED"
+    assert not fake.puts and not fake.paused
