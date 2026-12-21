@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 
 // 所有 /api 请求均由浏览器拦截，模拟延迟、断线和写入失败，不操作实际内核。
 const point = (name: string, x: number) => ({ name, position: { x, y: 0 }, type: 'HALT_POSITION' })
@@ -70,6 +70,19 @@ async function selectDestination(page: Page, name: string) {
 const qq = '2657856050@qq.com'
 const gmail = 'pangguofeng2013@gmail.com'
 
+async function expectCenteredEmail(dialog: Locator) {
+  // 只测文字，避免把邮件图标和复制按钮算入居中区域。
+  const offset = await dialog.getByRole('link').locator('span').evaluate(async (address) => {
+    await document.fonts.ready
+    const range = document.createRange()
+    range.selectNodeContents(address)
+    const text = range.getBoundingClientRect()
+    const frame = address.closest('dialog')!.getBoundingClientRect()
+    return Math.abs((text.left + text.right - frame.left - frame.right) / 2)
+  })
+  expect(offset).toBeLessThanOrEqual(1)
+}
+
 async function mockClipboard(page: Page) {
   await page.addInitScript(() => {
     document.execCommand = () => false
@@ -93,6 +106,7 @@ test('管理末项交流反馈中文仅显示和复制 QQ 邮箱，关闭弹窗�
   await expect(dialog).not.toContainText(gmail)
   await expect(dialog.getByRole('link')).toHaveText(qq)
   await expect(dialog.getByRole('link')).toHaveAttribute('href', 'mailto:' + qq)
+  await expectCenteredEmail(dialog)
   await dialog.getByRole('button', { name: `复制邮箱地址 ${qq}` }).click()
   await expect(page.locator('body')).toHaveAttribute('data-copied', qq)
   await page.keyboard.press('/')
@@ -113,8 +127,15 @@ test('中心控制台交流反馈随语言切换，英文仅显示和复制 Gmai
   await items.last().click()
   const dialog = page.getByRole('dialog', { name: '交流反馈' })
   await expect(dialog.getByRole('link')).toHaveText(qq)
-  await dialog.getByRole('button', { name: '关闭' }).click()
+  const close = dialog.getByRole('button', { name: '关闭' })
+  await expect(close).not.toBeFocused()
+  await expect(close).toHaveCSS('outline-style', 'none')
+  await expect(close).toHaveCSS('box-shadow', 'none')
+  await close.click()
   await expect(dialog).toBeHidden()
+  const trigger = page.locator('.menu [aria-controls="contact-dialog"]')
+  await expect(trigger).not.toBeFocused()
+  await expect(trigger).toHaveCSS('outline-style', 'none')
   await page.getByRole('button', { name: 'Switch to English' }).click()
   await expect(items).toHaveText(['HQ Overview', 'Users', 'Contact & Feedback'])
   await items.last().click()
@@ -122,6 +143,9 @@ test('中心控制台交流反馈随语言切换，英文仅显示和复制 Gmai
   await expect(english.getByRole('link')).toHaveText(gmail)
   await expect(english).not.toContainText(qq)
   await expect(english.getByRole('link')).toHaveAttribute('href', 'mailto:' + gmail)
+  await expectCenteredEmail(english)
+  await page.setViewportSize({ width: 360, height: 740 })
+  await expectCenteredEmail(english)
   await english.getByRole('button', { name: `Copy email address ${gmail}` }).click()
   await expect(page.locator('body')).toHaveAttribute('data-copied', gmail)
   await expect(page).toHaveURL(/\/center$/)
@@ -135,11 +159,19 @@ test('侧栏收起时可用键盘打开交流反馈，剪贴板不可用时选�
   })
   await page.goto('/monitor')
   await expect(page.getByRole('button', { name: '展开侧栏' })).toBeVisible()
-  await page.locator('.menu [aria-haspopup="dialog"][aria-label="交流反馈"]').press('Enter')
+  const trigger = page.locator('.menu [aria-haspopup="dialog"][aria-label="交流反馈"]')
+  await trigger.press('Enter')
   const dialog = page.getByRole('dialog', { name: '交流反馈' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '关闭' })).not.toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(dialog.locator('button:focus-visible, a:focus-visible')).toHaveCSS('outline-style', 'solid')
   await dialog.getByRole('button', { name: `复制邮箱地址 ${qq}` }).click()
   await expect(page.getByText('请手动复制选中的邮箱地址')).toBeVisible()
   await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe(qq)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(trigger).toBeFocused()
 })
 
 test('派车距离只随路线起点更新，换点等待期间保留读数，无路线时清空', async ({ page }) => {

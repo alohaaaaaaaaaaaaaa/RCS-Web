@@ -15,6 +15,15 @@ function reset() {
   copyState.value = 'idle'
 }
 
+function close(event: MouseEvent) {
+  dialog.value?.close()
+  // 原生弹窗会把焦点还给入口。用鼠标或触屏关闭时，避免菜单残留焦点框。
+  const trigger = document.activeElement
+  if (event.detail > 0 && trigger instanceof HTMLElement && trigger.getAttribute('aria-controls') === dialog.value?.id) {
+    trigger.blur()
+  }
+}
+
 function selectEmail() {
   const selection = window.getSelection()
   if (!selection || !address.value) return
@@ -54,12 +63,12 @@ defineExpose({ open: () => dialog.value?.showModal() })
 <template>
   <dialog
     id="contact-dialog" ref="dialog" aria-labelledby="contact-title" aria-describedby="contact-intro"
-    @close="reset" @click.self="dialog?.close()" @keydown.stop @keyup.stop
+    @close="reset" @click.self="close" @keydown.stop @keyup.stop
   >
-    <section>
+    <section tabindex="-1" autofocus>
       <button
-        type="button" class="ghost icon-btn close" autofocus
-        :aria-label="t('common.close')" @click="dialog?.close()"
+        type="button" class="ghost icon-btn close"
+        :aria-label="t('common.close')" @click="close"
       >
         <X :size="16" />
       </button>
@@ -103,6 +112,7 @@ dialog::backdrop {
   backdrop-filter: blur(2px);
 }
 section {
+  outline: none;
   padding: 28px clamp(14px, 5vw, 24px) 24px;
   text-align: center;
 }
@@ -134,29 +144,26 @@ p {
   text-wrap: balance;
 }
 .contact-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--control-h);
   align-items: center;
-  gap: 6px;
   margin-top: 20px;
-  padding: 8px 8px 8px 14px;
+  padding: 8px;
   border-radius: 12px;
   background: var(--panel-2);
 }
 a {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 32px;
+  display: grid;
+  grid-template-columns: var(--control-h) minmax(0, 1fr);
+  place-items: center;
+  min-height: var(--control-h);
   color: var(--text);
   text-decoration: none;
   font-weight: 500;
   overflow-wrap: anywhere;
-  text-align: left;
   user-select: text;
 }
 a svg {
-  flex: none;
   color: var(--muted);
 }
 a:hover, a:hover svg {
@@ -174,7 +181,7 @@ a:focus-visible, button:focus-visible {
   clip-path: inset(50%);
 }
 @media (max-width: 374px) {
-  a { font-size: 13px; }
-  a svg { display: none; }
+  .contact-row { padding-inline: 4px; }
+  a { font-size: clamp(12px, 3.75vw, 14px); }
 }
 </style>
