@@ -14,11 +14,12 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import OrderEvent, OrderLedger, User
+from app.api.site_scope import local_site_id
+from app.application.orders.changes import changes
 from app.application.orders.service import (
     OPEN_STATES,
     DuplicateOrderName,
     OrderLedgerService,
-    _iso,
     kernel_name_filter,
 )
 from app.core.db import get_session
@@ -399,18 +400,6 @@ async def list_orders(
     }
 
 
-def _event_change(event: OrderEvent, kernel_name: str) -> dict[str, Any]:
-    payload = event.payload or {}
-    return {
-        "event_id": event.id,
-        "order": kernel_name,
-        "state": payload.get("to") or payload.get("kernel_state"),
-        "previous_state": payload.get("from"),
-        "kernel_state": payload.get("kernel_state"),
-        "at": _iso(event.occurred_at),
-    }
-
-
 @router.get("/orders/changes")
 async def order_changes(
     session: SessionDep,
@@ -420,44 +409,10 @@ async def order_changes(
     limit: int = 200,
 ) -> dict[str, Any]:
     """按游标取订单状态变化；after 不传时返回当前位置，不拉历史。"""
-    site_id = await _site_id(session, None)
-    limit = max(1, min(limit, 1000))
-    current_max = (
-        await session.execute(
-            select(func.max(OrderEvent.id)).where(OrderEvent.site_id == site_id)
-        )
-    ).scalar() or 0
-    if after is None:
-        return {"changes": [], "next": current_max}
-    rows = (
-        (
-            await session.execute(
-                select(OrderEvent)
-                .where(
-                    OrderEvent.site_id == site_id,
-                    OrderEvent.id > after,
-                    OrderEvent.event_type.in_(["state_changed", "adopted_from_kernel"]),
-                )
-                .order_by(OrderEvent.id)
-                .limit(limit)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    changes: list[dict[str, Any]] = []
-    if rows:
-        names = dict(
-            (
-                await session.execute(
-                    select(OrderLedger.id, OrderLedger.kernel_name).where(
-                        OrderLedger.id.in_({r.order_id for r in rows})
-                    )
-                )
-            ).all()
-        )
-        changes = [_event_change(r, names[r.order_id]) for r in rows]
-    return {"changes": changes, "next": rows[-1].id if rows else after}
+    site_id = await local_site_id(session)
+    if after is not None and not 0 <= after < 2**63:
+        raise HTTPException(status_code=422, detail="无效的订单游标")
+    return await changes(session, site_id, after, limit)
 
 
 _LIST_STATES = {

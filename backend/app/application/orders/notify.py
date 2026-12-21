@@ -66,7 +66,7 @@ async def _send_once(
     }
     resp = await _http().post(url, content=body, headers=headers)
     if resp.status_code >= 300:
-        raise RuntimeError(f"webhook {url} -> HTTP {resp.status_code}")
+        raise RuntimeError(f"webhook returned HTTP {resp.status_code}")
 
 
 async def _send_with_retries(url: str, secret: str, event_id: int, body: bytes) -> None:
@@ -79,7 +79,7 @@ async def _send_with_retries(url: str, secret: str, event_id: int, body: bytes) 
         except Exception as exc:
             if attempt >= len(RETRY_DELAYS):
                 logger.warning(
-                    "order webhook give up url=%s event=%s err=%s", url, event_id, exc
+                    "order webhook give up event=%s err=%s", event_id, type(exc).__name__
                 )
                 return
             await asyncio.sleep(RETRY_DELAYS[attempt])

@@ -299,3 +299,37 @@ async def test_webhook_down_endpoint_does_not_block_other(api, db, monkeypatch) 
     h2_at = next(t for k, t in timeline if k == "h2")
     h1_last_at = max(t for k, t in timeline if k == "h1")
     assert h2_at < h1_last_at
+
+
+async def test_concurrent_pollers_follow_commits_across_sequence_gaps(pg_session_factory):
+    from app.application.orders.changes import changes
+
+    async with pg_session_factory() as writer:
+        site = Site(id=uuid.uuid4(), code="north", name="North")
+        writer.add(site)
+        await writer.commit()
+        svc = OrderLedgerService(writer)
+        delayed, _ = await svc.record_order(site.id, "waiting", {})
+        quick, _ = await svc.record_order(site.id, "quick", {})
+        initial = (await changes(writer, site.id, None, 1))["next"]
+        pending = await svc._append_event(delayed, "state_changed", {"to": "DISPATCHABLE"})
+
+        async def poll(after):
+            async with pg_session_factory() as reader:
+                return await changes(reader, site.id, after, 1)
+
+        async with pg_session_factory() as another:
+            other = OrderLedgerService(another)
+            await other._append_event(quick, "state_changed", {"to": "FAILED"})
+            await another.rollback()
+            await other.sync_state(quick.id, "BEING_PROCESSED")
+            await other.sync_state(quick.id, "FINISHED")
+        first, second = await asyncio.gather(poll(initial), poll(initial))
+        assert first == second and first["changes"][0]["state"] == "DISPATCHED"
+        await writer.commit()
+        middle = await poll(first["next"])
+        last = await poll(middle["next"])
+        assert middle["changes"][0]["state"] == "FINISHED"
+        assert last["changes"][0]["event_id"] == pending.id < first["changes"][0]["event_id"]
+        assert initial < first["next"] < middle["next"] < last["next"]
+        assert await poll(last["next"]) == {"changes": [], "next": last["next"]}
