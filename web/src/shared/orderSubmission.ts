@@ -76,6 +76,7 @@ export function orderFailure(e: unknown): string {
   const { t } = useI18n()
   const err = friendlyError(e)
   // 没收到明确的拒绝时，不能断言车辆没有执行。
+  if (e instanceof HttpError && e.headers.get('X-Order-State') === 'WITHDRAWING') return t('orders.withdrawHint')
   if (isRejected(e)) return t('orders.taskSendFailed', { err })
   if (e instanceof HttpError && e.status < 500 && e.headers.get('X-Order-State') !== 'RECONCILING') {
     return t('orders.taskSendFailed', { err })

@@ -1,4 +1,5 @@
 import type { OrderState, VehicleState } from '../monitor/api'
+import type { WithdrawalResult } from './bff'
 import { useI18n } from '../i18n'
 
 /** 前端异常提示阈值；后端 stall 告警仍按自己的策略执行。 */
@@ -28,10 +29,19 @@ export function applyLedgerState(
   order: OrderState,
   ledgerStates?: Record<string, string>,
 ): OrderState {
+  if (ledgerStates?.[order.name] === 'WITHDRAWING') return { ...order, state: 'WITHDRAWING' }
   if (ledgerStates?.[order.name] === 'WITHDRAWN' && order.state !== 'FINISHED') {
     return { ...order, state: 'WITHDRAWN' }
   }
   return order
+}
+
+export function withdrawalConfirmed(result: WithdrawalResult): boolean {
+  return result.ok && !result.pending && result.state === 'WITHDRAWN'
+}
+
+export function withdrawalNotice(name: string, result: WithdrawalResult): string {
+  return useI18n().t(withdrawalConfirmed(result) ? 'orders.withdrawDone' : 'orders.withdrawPending', { name })
 }
 
 export interface BlockedStep {
@@ -173,6 +183,9 @@ export function orderInsight(
   const destination = orderDestination(order)
   const active = ACTIVE_ORDER_STATES.includes(order.state)
 
+  if (order.state === 'WITHDRAWING') {
+    return { category: 'abnormal', ageSeconds, stalled: false, reason: t('orders.withdrawHint'), destination }
+  }
   const auto = autoOrderKind(order)
   if ((auto === 'park' || auto === 'charge') && (order.state === 'FAILED' || order.state === 'WITHDRAWN')) {
     return {

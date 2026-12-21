@@ -3,10 +3,11 @@ import { request } from './http'
 import { submitOrder } from './orderSubmission'
 import type { OrderState } from '../monitor/api'
 
-export interface OrderRow {
-  name: string
-  state: string
-  processingVehicle: string | null
+export interface WithdrawalResult {
+  ok: boolean
+  state?: string
+  pending?: boolean
+  released?: string
 }
 
 export interface LedgerRow {
@@ -129,9 +130,9 @@ export interface OrderStop {
   operation: string
 }
 export interface OrderRow {
-  id: string
+  id: string | null
   name: string
-  /** 账本状态：CREATED | DISPATCHABLE | DISPATCHED | FINISHED | WITHDRAWN | FAILED | RECONCILING；LOST = 账本开着但内核里没有（原因待核实） */
+  /** 账本状态：CREATED | DISPATCHABLE | DISPATCHED | FINISHED | WITHDRAWN | FAILED | WITHDRAWING | RECONCILING；LOST = 账本开着但内核里没有（原因待核实） */
   state: string
   kernel_state: string | null
   vehicle: string | null
@@ -141,7 +142,7 @@ export interface OrderRow {
   /** 内核自动停车/充电单被新任务抢占后置为已撤销 */
   auto_cancelled?: boolean
   created_by: string | null
-  created_at: string
+  created_at: string | null
   finished_at: string | null
 }
 export interface OrderDetail extends OrderRow {
@@ -150,31 +151,31 @@ export interface OrderDetail extends OrderRow {
 }
 
 export const bff = {
-  orders: () =>
+  orders: (signal?: AbortSignal) =>
     request<{
       kernel_orders: Record<string, string>
       ledger_states?: Record<string, string>
       ledger_open: LedgerRow[]
-    }>('/orders'),
+    }>('/orders', { signal }),
 
   createOrder: (dest: string, intendedVehicle?: string, operation = 'NOP') =>
     submitOrder([{ locationName: dest, operation }], intendedVehicle),
 
   /** 调度内核算出的路线（和真正派单同一个路由器），只算不派 */
-  routes: (vehicle: string, destinations: string[], source?: string) =>
+  routes: (vehicle: string, destinations: string[], source?: string, signal?: AbortSignal) =>
     request<{ routes: { destination: string; point: string; points: string[]; costs: number }[] }>(
       `/vehicles/${encodeURIComponent(vehicle)}/routes`,
-      { method: 'POST', body: JSON.stringify({ destinations, ...(source ? { source } : {}) }) },
+      { method: 'POST', signal, timeoutMs: 15000, body: JSON.stringify({ destinations, ...(source ? { source } : {}) }) },
     ),
 
   /** 开到一个点（让行等场景），不经过库位 */
   createPointOrder: (point: string, intendedVehicle: string) =>
     submitOrder([{ locationName: point, operation: 'MOVE' }], intendedVehicle, true),
 
-  reconcile: () =>
+  reconcile: (signal?: AbortSignal) =>
     request<{ diffs: { order: string; issue: string; action: string }[] }>(
       '/orders/reconcile',
-      { method: 'POST' },
+      { method: 'POST', signal, timeoutMs: 15000 },
     ),
 
   reconcileDiscard: (orders: string[]) =>
@@ -293,10 +294,16 @@ export const bff = {
       method: 'PUT',
       body: JSON.stringify({ status }),
     }),
-  vdaVehicles: () => request<VdaDiagnostics>('/integration/vda5050/vehicles'),
-  vdaDiscovered: () => request<Discovery>('/integration/vda5050/discovered'),
+  vdaVehicles: (signal?: AbortSignal) => request<VdaDiagnostics>('/integration/vda5050/vehicles', { signal }),
+  vdaDiscovered: (signal?: AbortSignal) => request<Discovery>('/integration/vda5050/discovered', { signal }),
   vdaOnboard: (body: OnboardBody) =>
-    request<{ ok: boolean }>('/integration/vda5050/onboard', { method: 'POST', body: JSON.stringify(body) }),
+    request<{
+      ok: boolean
+      vehicle: Record<string, unknown>
+      position_adopted: boolean
+      utilized: boolean
+      warning: string | null
+    }>('/integration/vda5050/onboard', { method: 'POST', body: JSON.stringify(body) }),
   vdaRemove: (name: string) =>
     request<{ ok: boolean }>(`/integration/vda5050/vehicles/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   resyncPosition: (name: string) =>
@@ -321,14 +328,19 @@ export const bff = {
 
   kernelOrders: () => request<OrderState[]>('/kernel/v1/transportOrders'),
 
+  confirmOrderResult: (name: string, state: 'WITHDRAWN' | 'FINISHED', reason: string) =>
+    request<{ state: string; order: string }>(`/orders/${encodeURIComponent(name)}/confirm-result`, {
+      method: 'POST', body: JSON.stringify({ state, reason }),
+    }),
+
   withdrawOrder: (name: string) =>
-    request<{ ok: boolean; state?: string }>(`/orders/${encodeURIComponent(name)}/withdraw`, {
+    request<WithdrawalResult>(`/orders/${encodeURIComponent(name)}/withdraw`, {
       method: 'POST',
     }),
 
   /** 订单已结束但车辆没回报完成、一直挂在车上：让内核直接释放车辆和它占用的点位 */
   releaseStuckOrder: (name: string) =>
-    request<{ ok: boolean; released?: string }>(`/orders/${encodeURIComponent(name)}/withdraw?immediate=true`, {
+    request<WithdrawalResult>(`/orders/${encodeURIComponent(name)}/withdraw?immediate=true`, {
       method: 'POST',
     }),
 
@@ -351,15 +363,15 @@ export const bff = {
     request<{ id: string; status: string }>(`/alarms/${id}/ack`, { method: 'POST' }),
 
   /** 订单列表（账本为准，内核重启不丢） */
-  orderList: (params: { status?: string; q?: string; limit?: number; before?: string; before_name?: string }) => {
+  orderList: (params: { status?: string; q?: string; limit?: number; before?: string; before_name?: string }, signal?: AbortSignal) => {
     const qs = new URLSearchParams()
     for (const [k, v] of Object.entries(params)) if (v) qs.set(k, String(v))
     return request<{ items: OrderRow[]; more: boolean; counts: Record<'active' | 'finished' | 'failed' | 'withdrawn', number> }>(
-      `/orders/list?${qs.toString()}`,
+      `/orders/list?${qs.toString()}`, { signal },
     )
   },
 
-  orderDetail: (name: string) => request<OrderDetail>(`/orders/${encodeURIComponent(name)}/detail`),
+  orderDetail: (name: string, signal?: AbortSignal) => request<OrderDetail>(`/orders/${encodeURIComponent(name)}/detail`, { signal }),
 
   /** 多站任务：依次到每个目的地并执行对应操作 */
   createTask: submitOrder,

@@ -11,7 +11,7 @@ import { friendlyError } from '../shared/errors'
 import { orderFailure, orderNotice } from '../shared/orderSubmission'
 import { dispatchableLocations, type LocationTypeLike } from '../shared/plantModel'
 import { operationLabel } from '../shared/vehicleStatus'
-import { autoOrderLabel } from '../shared/orderInsights'
+import { autoOrderLabel, withdrawalNotice } from '../shared/orderInsights'
 import TaskEditor, { type TaskStop } from './TaskEditor.vue'
 import { useI18n } from '../i18n'
 
@@ -39,34 +39,36 @@ const more = ref(false)
 const loading = ref(false)
 const loadingMore = ref(false)
 
-let listRequest = 0
+let listRequest = new AbortController()
 async function loadOrders() {
-  const seq = ++listRequest
+  listRequest.abort()
+  listRequest = new AbortController()
+  const { signal } = listRequest
   loading.value = true
   try {
-    const r = await bff.orderList({ status: filter.value, q: query.value.trim(), limit: 50 })
-    if (seq !== listRequest) return
+    const r = await bff.orderList({ status: filter.value, q: query.value.trim(), limit: 50 }, signal)
+    if (signal.aborted) return
     rows.value = r.items
     counts.value = r.counts
     more.value = r.more
   } catch (e) {
-    message.error(tr('orders.loadFail', { err: friendlyError(e) }))
+    if (!signal.aborted) message.error(tr('orders.loadFail', { err: friendlyError(e) }))
   } finally {
-    if (seq === listRequest) loading.value = false
+    if (!signal.aborted) loading.value = false
   }
 }
 async function loadMore() {
   const last = rows.value.at(-1)
-  if (!last || loadingMore.value || loading.value) return
-  const seq = listRequest
+  if (!last?.created_at || loadingMore.value || loading.value) return
+  const { signal } = listRequest
   loadingMore.value = true
   try {
-    const r = await bff.orderList({ status: filter.value, q: query.value.trim(), limit: 50, before: last.created_at, before_name: last.name })
-    if (seq !== listRequest) return
+    const r = await bff.orderList({ status: filter.value, q: query.value.trim(), limit: 50, before: last.created_at, before_name: last.name }, signal)
+    if (signal.aborted) return
     rows.value = [...rows.value, ...r.items.filter((i) => !rows.value.some((x) => x.name === i.name))]
     more.value = r.more
   } catch (e) {
-    message.error(tr('orders.loadFail', { err: friendlyError(e) }))
+    if (!signal.aborted) message.error(tr('orders.loadFail', { err: friendlyError(e) }))
   } finally {
     loadingMore.value = false
   }
@@ -85,6 +87,7 @@ const STATE_META: Record<string, { labelKey: string; tone: string }> = {
   DISPATCHED: { labelKey: 'order.state.BEING_PROCESSED', tone: 'accent' },
   FINISHED: { labelKey: 'order.state.FINISHED', tone: 'ok' },
   FAILED: { labelKey: 'order.state.FAILED', tone: 'err' },
+  WITHDRAWING: { labelKey: 'order.state.WITHDRAWING', tone: 'warn' },
   WITHDRAWN: { labelKey: 'order.state.WITHDRAWN', tone: '' },
   LOST: { labelKey: 'orders.lostState', tone: 'warn' },
 }
@@ -92,7 +95,7 @@ function stateMeta(s: string): { label: string; tone: string } {
   const meta = STATE_META[s]
   return meta ? { label: tr(meta.labelKey), tone: meta.tone } : { label: s, tone: '' }
 }
-const isActive = (r: OrderRow) => ['CREATED', 'DISPATCHABLE', 'DISPATCHED', 'RECONCILING'].includes(r.state)
+const isActive = (r: OrderRow) => ['CREATED', 'DISPATCHABLE', 'DISPATCHED', 'RECONCILING', 'WITHDRAWING'].includes(r.state)
 
 function routeText(r: OrderRow): string {
   if (!r.destinations.length) return '—'
@@ -136,17 +139,66 @@ function duration(a: string | null | undefined, b: string | null | undefined): s
 
 const detail = ref<OrderDetail | null>(null)
 const detailLoading = ref(false)
-async function openDetail(r: OrderRow) {
+let detailRequest: AbortController | undefined
+const confirmedState = ref<'' | 'WITHDRAWN' | 'FINISHED'>('')
+const reason = ref('')
+const confirming = ref(false)
+const canConfirm = computed(() => detail.value?.in_kernel === false &&
+  ['RECONCILING', 'WITHDRAWING'].includes(detail.value.state) && !detailLoading.value)
+
+function closeDetail() {
+  detailRequest?.abort()
+  detail.value = null
+  confirmedState.value = ''
+  reason.value = ''
+}
+async function openDetail(row: OrderRow | string) {
+  const name = typeof row === 'string' ? row : row.name
+  if (detail.value?.name !== name) closeDetail()
+  detailRequest?.abort()
+  detailRequest = new AbortController()
+  const { signal } = detailRequest
   detailLoading.value = true
-  detail.value = { ...r, in_kernel: false, events: [] }
   try {
-    detail.value = await bff.orderDetail(r.name)
+    const data = await bff.orderDetail(name, signal)
+    if (!signal.aborted) detail.value = data
   } catch (e) {
-    message.error(tr('orders.detailFail', { err: friendlyError(e) }))
+    if (!signal.aborted) {
+      detail.value = null
+      message.error(tr('orders.detailFail', { err: friendlyError(e) }))
+    }
   } finally {
-    detailLoading.value = false
+    if (!signal.aborted) detailLoading.value = false
   }
 }
+
+function confirmResult() {
+  const name = detail.value?.name
+  const state = confirmedState.value
+  const note = reason.value.trim()
+  if (!name || !state || !note || !canConfirm.value || confirming.value) return
+  dialog.warning({
+    title: tr('orders.confirmTitle'),
+    content: tr('orders.confirmCheck', { name, result: stateMeta(state).label, reason: note }),
+    positiveText: tr('orders.confirmSubmit'),
+    negativeText: tr('common.cancel'),
+    onPositiveClick: async () => {
+      if (!canConfirm.value || detail.value?.name !== name || confirming.value) return
+      confirming.value = true
+      try {
+        const response = await bff.confirmOrderResult(name, state, note)
+        message.success(tr('orders.confirmDone', { name, result: stateMeta(response.state).label }))
+        if (detail.value?.name === name) closeDetail()
+        await refreshAll()
+      } catch (error) {
+        message.error(tr('orders.confirmFail', { err: friendlyError(error) }))
+      } finally {
+        confirming.value = false
+      }
+    },
+  })
+}
+
 const EVENT_LABEL: Record<string, string> = {
   created: tr('orders.createdEvent'),
   state_changed: '',
@@ -154,6 +206,7 @@ const EVENT_LABEL: Record<string, string> = {
   kernel_failed_after_withdraw: tr('orders.kernelWithdrawEvent'),
 }
 function eventText(e: OrderDetail['events'][number]): string {
+  if (e.type === 'state_changed' && e.kernel_state === 'MANUAL') return tr('orders.confirmTitle')
   if (e.type === 'state_changed') return stateMeta(KERNEL_TO_ROW[e.kernel_state ?? ''] ?? e.kernel_state ?? '').label
   return EVENT_LABEL[e.type] ?? e.type
 }
@@ -176,10 +229,11 @@ function withdraw(r: OrderRow) {
     negativeText: tr('common.cancel'),
     onPositiveClick: async () => {
       try {
-        await bff.withdrawOrder(r.name)
-        message.success(tr('orders.withdrawDone', { name: r.name }))
-        await loadOrders()
-        if (detail.value?.name === r.name) await openDetail(r)
+        const result = await bff.withdrawOrder(r.name)
+        message.warning(withdrawalNotice(r.name, result))
+        if (detail.value?.name === r.name) detail.value.state = result.pending ? 'WITHDRAWING' : result.state ?? 'WITHDRAWING'
+        await refreshAll()
+        if (detail.value?.name === r.name) await openDetail(detail.value)
       } catch (e) {
         message.error(tr('orders.withdrawFailed', { err: friendlyError(e) }))
       }
@@ -300,17 +354,22 @@ function highlight(name: string) {
 const lost = ref<string[]>([])
 const unconfirmed = ref<string[]>([])
 const checkFailed = ref(false)
-let checkRequest = 0
+let checkRequest = new AbortController()
 async function checkLost() {
-  const seq = ++checkRequest
+  checkRequest.abort()
+  checkRequest = new AbortController()
+  const { signal } = checkRequest
   try {
-    const r = await bff.reconcile()
-    if (seq !== checkRequest) return
+    const r = await bff.reconcile(signal)
+    if (signal.aborted) return
     checkFailed.value = false
-    unconfirmed.value = r.diffs.filter((d) => d.issue === 'submission_unconfirmed').map((d) => d.order)
-    lost.value = r.diffs.filter((d) => d.issue === 'ledger_open_kernel_missing').map((d) => d.order)
+    const verify = new Set(r.diffs
+      .filter((d) => d.action === 'verify' || ['submission_unconfirmed', 'withdrawal_unconfirmed', 'terminal_conflict'].includes(d.issue))
+      .map((d) => d.order))
+    unconfirmed.value = [...verify]
+    lost.value = r.diffs.filter((d) => d.issue === 'ledger_open_kernel_missing' && !verify.has(d.order)).map((d) => d.order)
   } catch {
-    if (seq === checkRequest) checkFailed.value = true
+    if (!signal.aborted) checkFailed.value = true
   }
 }
 function replayLost() {
@@ -372,15 +431,22 @@ onMounted(async () => {
   } catch {
     /* 地图读取失败时新建任务只是无库位可选 */
   }
+  if (listRequest.signal.aborted) return
   // 列表里有进行中的订单时，每 5 秒刷新一次
   timer = window.setInterval(() => {
     now.value = Date.now()
     if (!loading.value && !loadingMore.value && !query.value && (rows.value.some(isActive) || lost.value.length || unconfirmed.value.length)) {
       void refreshAll()
+      if (detail.value?.state === 'WITHDRAWING' && !detailLoading.value && !confirming.value && !reason.value && !confirmedState.value) {
+        void openDetail(detail.value)
+      }
     }
   }, 5000)
 })
 onBeforeUnmount(() => {
+  listRequest.abort()
+  checkRequest.abort()
+  detailRequest?.abort()
   if (timer) window.clearInterval(timer)
   if (searchTimer) window.clearTimeout(searchTimer)
 })
@@ -403,7 +469,9 @@ onBeforeUnmount(() => {
         <div v-if="unconfirmed.length" class="recover" role="status">
           <div class="recover-text">
             <b>{{ tr('orders.unconfirmedTitle', { n: unconfirmed.length }) }}</b>
-            <span>{{ unconfirmed.join(', ') }}</span>
+            <div class="verify-list">
+              <button v-for="name in unconfirmed" :key="name" @click="openDetail(name)">{{ name }}</button>
+            </div>
           </div>
         </div>
         <div v-if="lost.length" class="recover">
@@ -494,7 +562,7 @@ onBeforeUnmount(() => {
       <aside v-if="detail" class="detail">
         <div class="d-bar">
           <span class="d-kind">{{ tr('orders.detailTitle') }}</span>
-          <button class="ghost icon-btn" :aria-label="tr('common.close')" @click="detail = null"><X :size="16" :stroke-width="1.75" /></button>
+          <button class="ghost icon-btn" :aria-label="tr('common.close')" @click="closeDetail"><X :size="16" :stroke-width="1.75" /></button>
         </div>
         <NSpin :show="detailLoading">
           <div class="d-body">
@@ -537,7 +605,26 @@ onBeforeUnmount(() => {
               </ol>
             </div>
 
-            <div v-if="detail.state === 'LOST' || detail.state === 'RECONCILING'" class="recover">
+            <form v-if="canConfirm" class="confirm-result" @submit.prevent="confirmResult">
+              <b>{{ tr('orders.confirmTitle') }}</b>
+              <p>{{ tr('orders.confirmHelp') }}</p>
+              <label>{{ tr('orders.confirmResult') }}
+                <select v-model="confirmedState" required>
+                  <option value="" disabled>{{ tr('orders.chooseResult') }}</option>
+                  <option value="FINISHED">{{ stateMeta('FINISHED').label }}</option>
+                  <option value="WITHDRAWN">{{ stateMeta('WITHDRAWN').label }}</option>
+                </select>
+              </label>
+              <label>{{ tr('orders.confirmReason') }}
+                <textarea v-model="reason" required maxlength="500" rows="3"></textarea>
+              </label>
+              <button class="danger" type="submit" :disabled="confirming || !confirmedState || !reason.trim()">
+                {{ tr('orders.confirmTitle') }}
+              </button>
+            </form>
+            <div v-else-if="detail.state === 'WITHDRAWING'" class="recover">{{ tr('orders.withdrawHint') }}</div>
+            <div v-else-if="unconfirmed.includes(detail.name)" class="recover">{{ tr('orders.verifyHint') }}</div>
+            <div v-else-if="detail.state === 'LOST' || detail.state === 'RECONCILING'" class="recover">
               {{ tr('orders.lostHint') }}
             </div>
             <div v-else-if="isActive(detail)" class="d-actions">
@@ -594,6 +681,35 @@ onBeforeUnmount(() => {
 }
 
 /* 恢复提示 */
+.verify-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 104px;
+  overflow: auto;
+}
+.confirm-result {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  font-size: 13px;
+}
+.confirm-result p {
+  margin: 0;
+  line-height: 1.6;
+}
+.confirm-result label {
+  display: grid;
+  gap: 6px;
+}
+.confirm-result select,
+.confirm-result textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+}
 .recover {
   display: flex;
   align-items: center;

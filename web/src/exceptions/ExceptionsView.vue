@@ -4,7 +4,8 @@ import { CircleCheck, Clock, MapPin, RefreshCw, Truck } from '@lucide/vue'
 import { api } from '../monitor/api'
 import type { OrderState, VehicleState } from '../monitor/api'
 import { bff, type LedgerRow } from '../shared/bff'
-import { applyLedgerState, formatDuration, orderInsight } from '../shared/orderInsights'
+import { friendlyError } from '../shared/errors'
+import { ACTIVE_ORDER_STATES, applyLedgerState, formatDuration, orderInsight, withdrawalNotice } from '../shared/orderInsights'
 import { useI18n } from '../i18n'
 
 defineProps<{ embedded?: boolean }>()
@@ -17,6 +18,8 @@ const ready = ref(false)
 const now = ref(Date.now())
 const busy = ref(false)
 const msg = ref('')
+const withdrawalMsg = ref('')
+const lifetime = new AbortController()
 const pendingWithdraw = ref<string | null>(null)
 let refreshTimer: number | null = null
 
@@ -36,6 +39,7 @@ const failedCount = computed(
 )
 
 function stateLabel(state: string): string {
+  if (state === 'WITHDRAWING') return t('order.state.WITHDRAWING')
   const key = `exceptions.state.${state}`
   return t(key) !== key ? t(key) : state
 }
@@ -48,12 +52,13 @@ function badge(row: { order: OrderState; insight: { stalled: boolean } }): strin
 }
 
 async function refresh() {
+  if (busy.value || lifetime.signal.aborted) return
   busy.value = true
   try {
     const [os, vs, ledger] = await Promise.all([
-      api.orders(),
-      api.vehicles(),
-      bff.orders(),
+      api.orders(lifetime.signal),
+      api.vehicles(lifetime.signal),
+      bff.orders(lifetime.signal),
     ])
     // 同一份账本请求包含内核订单快照，不能把未结但已从内核消失的订单算成正常。
     pending.value = ledger.ledger_open.filter((o) => !(o.name in ledger.kernel_orders))
@@ -64,7 +69,7 @@ async function refresh() {
     msg.value = ''
   } catch (e) {
     ready.value = false
-    msg.value = t('exceptions.refreshFail', { err: String(e) })
+    msg.value = t('exceptions.refreshFail', { err: friendlyError(e) })
   } finally {
     busy.value = false
   }
@@ -75,12 +80,13 @@ async function confirmWithdraw() {
   if (!name) return
   busy.value = true
   try {
-    await bff.withdrawOrder(name)
+    const result = await bff.withdrawOrder(name)
     pendingWithdraw.value = null
-    msg.value = t('exceptions.withdrawn', { name })
+    withdrawalMsg.value = withdrawalNotice(name, result)
+    busy.value = false
     await refresh()
   } catch (e) {
-    msg.value = t('exceptions.withdrawFail', { err: String(e) })
+    withdrawalMsg.value = t('orders.withdrawFailed', { err: friendlyError(e) })
   } finally {
     busy.value = false
   }
@@ -95,6 +101,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  lifetime.abort()
   if (refreshTimer !== null) window.clearInterval(refreshTimer)
 })
 
@@ -115,6 +122,7 @@ defineExpose({ refresh })
     </header>
 
     <main class="page-body">
+      <p v-if="withdrawalMsg" role="status">{{ withdrawalMsg }}</p>
       <p v-if="embedded && msg" class="head-msg" role="alert">{{ msg }}</p>
       <div class="stat-strip">
         <div class="stat" :class="{ warnbg: stalledCount > 0 }">
@@ -141,9 +149,9 @@ defineExpose({ refresh })
         <article v-for="order in pending" :key="'pending:' + order.name" class="card xcard">
           <div class="xcard-head">
             <span class="xname">{{ order.name }}</span>
-            <span class="tag warn">{{ t(order.state === 'RECONCILING' ? 'orders.reconciling' : 'orders.lostState') }}</span>
+            <span class="tag warn">{{ t(order.state === 'WITHDRAWING' ? 'order.state.WITHDRAWING' : order.state === 'RECONCILING' ? 'orders.reconciling' : 'orders.lostState') }}</span>
           </div>
-          <p class="reason">{{ t('orders.lostHint') }}</p>
+          <p class="reason">{{ t(order.state === 'WITHDRAWING' ? 'orders.withdrawHint' : 'orders.lostHint') }}</p>
           <a href="/orders">{{ t('orders.title') }}</a>
         </article>
         <article v-for="row in rows" :key="row.order.name" class="card xcard" :class="{ stall: row.insight.stalled }">
@@ -163,7 +171,7 @@ defineExpose({ refresh })
           </div>
 
           <div class="actions">
-            <template v-if="['RAW', 'ACTIVE', 'DISPATCHABLE', 'BEING_PROCESSED'].includes(row.order.state)">
+            <template v-if="ACTIVE_ORDER_STATES.includes(row.order.state)">
               <template v-if="pendingWithdraw === row.order.name">
                 <span class="confirm-tip">{{ t('exceptions.confirmTip') }}</span>
                 <button class="ghost" :disabled="busy" @click="pendingWithdraw = null">{{ t('exceptions.cancel') }}</button>
@@ -171,7 +179,7 @@ defineExpose({ refresh })
               </template>
               <button v-else :disabled="busy" @click="pendingWithdraw = row.order.name">{{ t('exceptions.withdraw') }}</button>
             </template>
-            <span v-else class="manual">{{ t('exceptions.manualOnly') }}</span>
+            <span v-else-if="row.order.state !== 'WITHDRAWING'" class="manual">{{ t('exceptions.manualOnly') }}</span>
           </div>
         </article>
       </div>
