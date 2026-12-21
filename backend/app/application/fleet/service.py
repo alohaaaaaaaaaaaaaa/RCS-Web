@@ -150,6 +150,16 @@ class FleetService:
         await self._apply(model, new_model)
         return new_vehicle
 
+    async def resync(self, name: str) -> None:
+        """重新 PUT 当前模型（内容不变），让内核重挂适配器、重新采纳上报的位置。
+
+        用于位置被拒（点被别的车占用）之后：点释放了但适配器不会重报同一 lastNodeId。
+        """
+        model = await self._gateway.get_plant_model()
+        if not any(v.get("name") == name for v in model.get("vehicles") or []):
+            raise FleetError(f"没有找到车辆 {name}")
+        await self._apply(model, _model_for_put(model))
+
     async def remove(self, name: str) -> None:
         """从内核里注销一辆 VDA5050 车。车上还有订单时拒绝。"""
         model = await self._gateway.get_plant_model()

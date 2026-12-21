@@ -15,6 +15,7 @@ from app.adapters.persistence.models import User
 from app.application.audit.service import AuditService
 from app.core.db import get_session
 from app.core.deps import GatewayDep
+from app.core.model_lock import plant_model_write_lock
 from app.core.rbac import require_permission
 from app.core.security import CurrentUser
 from app.core.site_context import SiteResolutionError, resolve_site
@@ -117,3 +118,23 @@ async def compute_routes(
         if dest not in best or item["costs"] < best[dest]["costs"]:
             best[dest] = item
     return {"routes": [best[d] for d in body.destinations if d in best]}
+
+
+@router.post("/vehicles/{name}/resync")
+async def resync_vehicle_position(
+    name: str,
+    session: SessionDep,
+    user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
+    gateway: GatewayDep,
+) -> dict:
+    """修复“位置不明”：点已释放但适配器不重报同一位置时，重 PUT 当前模型让车重新上报。"""
+    from app.application.fleet.service import FleetError, FleetService
+
+    try:
+        async with plant_model_write_lock(session):
+            await FleetService(gateway).resync(name)
+    except FleetError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    state = next((v for v in await gateway.list_vehicles() if v.get("name") == name), {})
+    return {"ok": True, "name": name, "currentPosition": state.get("currentPosition")}
