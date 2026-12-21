@@ -201,3 +201,152 @@ async def test_completed_during_submit_survives_late_rejection(orders):
     r = await client.post("/orders", json=BODY)
     assert r.status_code == 200 and r.json()["state"] == "FINISHED"
     assert not kernel.triggered
+
+
+async def test_idempotency_includes_operation_and_original_vehicle_choice(orders):
+    client, kernel, _ = orders
+    original = (await client.post("/orders", json=BODY)).json()
+    assert (await client.post("/orders", json=BODY)).json()["reused"]
+    for override in (
+        {"intendedVehicle": original["intendedVehicle"]},
+        {"destinations": [{"locationName": "L1", "operation": "Unload cargo"}]},
+        {"destinations": DESTS + [{"locationName": "L2", "operation": "NOP"}]},
+    ):
+        changed = await client.post("/orders", json={**BODY, **override})
+        assert changed.status_code == 409 and "幂等键" in changed.json()["detail"]
+    assert list(kernel.orders) == [original["name"]]
+
+
+async def test_unconfirmed_cancel_survives_late_snapshots_and_then_completion(orders):
+    client, kernel, sessions = orders
+    await client.post("/orders", json=BODY)
+    kernel.withdraw_order = AsyncMock(side_effect=TimeoutError())
+    reply = await client.post("/orders/T-1/withdraw")
+    assert reply.json()["pending"] and reply.json()["state"] == "WITHDRAWING"
+    assert (await client.post("/orders/reconcile")).json()["diffs"][0]["action"] == "verify"
+    async with sessions() as session:
+        service = OrderLedgerService(session)
+        row = await session.scalar(select(OrderLedger))
+        await service.sync_state(row.id, "BEING_PROCESSED")
+        assert row.state == "WITHDRAWING"
+        await service.sync_state(row.id, "FINISHED")
+        assert row.state == "FINISHED"
+    kernel.orders["T-1"]["state"] = "WITHDRAWN"
+    diff = (await client.post("/orders/reconcile")).json()["diffs"][0]
+    assert diff["issue"] == "terminal_conflict" and diff["action"] == "verify"
+
+
+async def test_manual_result_requires_missing_order_idle_vehicle_and_audited_reason(orders):
+    client, kernel, sessions = orders
+    await client.post("/orders", json=BODY)
+    kernel.withdraw_order = AsyncMock()
+    await client.post("/orders/T-1/withdraw")
+    path = "/orders/T-1/confirm-result"
+    body = {"state": "FINISHED", "reason": "收到工位交接单"}
+    assert (await client.post(path, json=body)).status_code == 409
+    assert (await client.post(path, json={**body, "reason": "  "})).status_code == 422
+    lookup = kernel.get_transport_order
+    kernel.get_transport_order = AsyncMock(side_effect=TimeoutError())
+    assert (await client.get("/orders/T-1/detail")).status_code == 502
+    assert (await client.post(path, json=body)).status_code == 502
+    kernel.get_transport_order = lookup
+    kernel.orders.clear()
+    kernel.vehicles[0]["state"] = "EXECUTING"
+    assert (await client.post(path, json=body)).status_code == 409
+    kernel.vehicles[0]["state"] = "IDLE"
+    assert (await client.post(path, json=body)).json()["state"] == "FINISHED"
+    assert (await client.post(path, json=body)).status_code == 409
+    async with sessions() as session:
+        audit = await session.scalar(
+            select(AuditLog).where(AuditLog.action == "order.result_confirmed")
+        )
+        assert audit.actor and audit.reason == body["reason"]
+        assert audit.before == {"state": "WITHDRAWING"}
+
+
+async def test_vehicle_pause_is_checked_for_template_batch_and_replay(orders):
+    client, kernel, _ = orders
+    await client.post("/orders", json=BODY)
+    kernel.orders.clear()
+    template = await client.post("/order-templates", json={
+        "name": "return", "destinations": DESTS, "intendedVehicle": "V1",
+    })
+    kernel.vehicles[0]["properties"] = {"vda5050:paused": "true"}
+    for data in ({"orders": [BODY]}, {"template_id": template.json()["id"]}):
+        reply = await client.post("/orders/batch", json=data)
+        assert reply.json()["ok_count"] == 0
+    result = await client.post("/orders/reconcile/apply", json={"orders": ["T-1"]})
+    assert result.json()["failed_count"] == 1 and not kernel.orders
+    kernel.vehicles[0]["properties"].clear()
+    assert (await client.post("/orders/reconcile/apply")).json()["replayed_count"] == 0
+    assert not kernel.orders
+
+
+async def test_site_mode_hides_foreign_data_and_never_calls_local_kernel(orders):
+    from app.adapters.persistence.models import Map, Site
+
+    client, kernel, sessions = orders
+    async with sessions() as session:
+        site = Site(code="remote", name="Other site")
+        session.add(site)
+        await session.flush()
+        foreign = Map(site_id=site.id, code="floor", name="Floor")
+        session.add(foreign)
+        await OrderLedgerService(session).record_order(site.id, "remote-job", {})
+        map_id, site_id = foreign.id, site.id
+    kernel.get_transport_order = AsyncMock(side_effect=AssertionError("wrong kernel"))
+    assert len((await client.get("/sites")).json()) == 1
+    assert (await client.get(f"/maps?site_id={site_id}")).status_code == 403
+    assert (await client.get(f"/maps/{map_id}/draft")).status_code == 404
+    assert (await client.delete(f"/maps/{map_id}")).status_code == 404
+    assert (await client.get("/orders/remote-job/detail")).status_code == 404
+    assert (await client.post("/orders/remote-job/withdraw")).status_code == 404
+    assert (await client.post("/orders", json={**BODY, "site_code": "remote"})).status_code == 403
+    kernel.get_transport_order.assert_not_called()
+    assert not kernel.orders and not kernel.withdrawn
+
+
+async def test_immediate_cancel_needs_terminal_order_and_paused_idle_vehicle(orders):
+    client, kernel, _ = orders
+    await client.post("/orders", json=BODY)
+    path = "/orders/T-1/withdraw?immediate=true"
+    vehicle = kernel.vehicles[0]
+    vehicle.update(transportOrder="T-1", paused=True)
+    kernel.orders["T-1"]["processingVehicle"] = "V1"
+    assert (await client.post(path)).status_code == 409
+    kernel.orders["T-1"]["state"] = "FAILED"
+    for patch in ({"paused": False}, {"paused": True, "state": "EXECUTING"}):
+        vehicle.update(patch)
+        assert (await client.post(path)).status_code == 409
+    assert not kernel.force_released
+
+
+async def test_automatic_dispatch_skips_unconfirmed_and_faulted_vehicles(orders):
+    client, kernel, _ = orders
+    default = kernel.vehicles[0]
+    kernel.vehicles = [
+        {**default, "name": "a", "paused": True},
+        {**default, "name": "b", "state": "ERROR"},
+        {**default, "name": "c", "paused": None},
+        {**default, "name": "d", "transportOrder": "finished"},
+        {**default, "name": "e"},
+    ]
+    kernel.orders["finished"] = {"name": "finished", "state": "FINISHED"}
+    r = await client.post("/orders", json=BODY)
+    assert r.json()["intendedVehicle"] == "e"
+    for name in "abcd":
+        batch = await client.post("/orders/batch", json={
+            "orders": [{"destinations": DESTS, "intendedVehicle": name}],
+        })
+        assert batch.json()["ok_count"] == 0
+    assert set(kernel.orders) == {"finished", BODY["name"]}
+
+
+async def test_discard_cannot_close_an_order_still_on_a_vehicle(orders):
+    client, kernel, _ = orders
+    await client.post("/orders", json=BODY)
+    kernel.orders.clear()
+    kernel.vehicles[0]["transportOrder"] = BODY["name"]
+    response = await client.post("/orders/reconcile/discard", json={"orders": [BODY["name"]]})
+    assert response.status_code == 409
+    assert (await client.get("/orders/list")).json()["items"][0]["state"] == "LOST"

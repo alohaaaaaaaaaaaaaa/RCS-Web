@@ -9,10 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.kernel_client.http import KernelApiError
 from app.adapters.persistence.models import OrderLedger, Site
 from app.application.orders.service import OrderLedgerService
+from tests.fakes import FakeKernel as SimKernel
 
 
-class FakeKernel:
+class FakeKernel(SimKernel):
     def __init__(self) -> None:
+        super().__init__()
         self.orders: list[dict] = []
         self.withdrawn: list[str] = []
         self.created: list[tuple[str, dict]] = []
@@ -37,7 +39,8 @@ class FakeKernel:
 
     async def withdraw_order(self, name, immediate=False):
         self.withdrawn.append(name)
-        self.orders = [o for o in self.orders if o["name"] != name]
+        order = await self.get_transport_order(name)
+        order["state"] = "WITHDRAWN"
 
 
 async def setup(session: AsyncSession) -> Site:

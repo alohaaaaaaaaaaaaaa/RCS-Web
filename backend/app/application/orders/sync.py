@@ -41,7 +41,7 @@ async def scan_stalled_orders(
     try:
         site = await resolve_site(session)
     except SiteResolutionError:
-        site = None
+        return []
 
     settings_now = datetime.now(UTC)
     found: list[dict[str, Any]] = []
@@ -56,12 +56,16 @@ async def scan_stalled_orders(
             created_at = datetime.fromisoformat(str(creation).replace("Z", "+00:00"))
         except ValueError:
             continue
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
         name = order.get("name")
         if not isinstance(name, str) or not name:
             continue
         ledger = (
             await session.execute(
-                select(OrderLedger).where(OrderLedger.kernel_name == name)
+                select(OrderLedger).where(
+                    OrderLedger.site_id == site.id, OrderLedger.kernel_name == name
+                ).with_for_update()
             )
         ).scalars().first()
         # 无进展的计时起点 = 最后一次状态迁移，不是 creationTime：
@@ -88,7 +92,10 @@ async def scan_stalled_orders(
             # 账本标记滞留（append 事件）
             ledger_svc = OrderLedgerService(session)
             await ledger_svc._append_event(ledger, "stalled", {"kernel_state": order.get("state")})
-        if auto_withdraw:
+        if auto_withdraw and ledger is not None and ledger.state in (
+            "CREATED", "DISPATCHABLE", "DISPATCHED"
+        ):
+            await ledger_svc.begin_withdrawal(ledger, order["state"])
             try:
                 await gateway.withdraw_order(name)
             except Exception as e:
@@ -199,9 +206,19 @@ async def handle_order_event(session: AsyncSession, data: dict[str, Any]) -> boo
     state = obj.get("state")
     if not name or not state:
         return False
+    try:
+        site = await resolve_site(session)
+    except SiteResolutionError:
+        return False
+    if isinstance(state, dict):
+        state = state.get("state")
+    if not isinstance(state, str) or not isinstance(name, str):
+        return False
     ledger = (
         await session.execute(
-            select(OrderLedger).where(OrderLedger.kernel_name == name)
+            select(OrderLedger).where(
+                OrderLedger.site_id == site.id, OrderLedger.kernel_name == name
+            )
         )
     ).scalars().first()
     if ledger is None:
@@ -228,7 +245,7 @@ async def run_periodic_reconcile(
                 if diffs:
                     logger.warning("reconcile: %d diff(s)", len(diffs))
                     if auto_apply:
-                        applied = await svc.apply_reconcile(site.id)
+                        applied = await svc.apply_reconcile(site.id, automatic=True)
                         logger.info("reconcile applied: %s", applied.get("count"))
         except SiteResolutionError:
             # 尚未初始化站点，也要等待正常轮询间隔。

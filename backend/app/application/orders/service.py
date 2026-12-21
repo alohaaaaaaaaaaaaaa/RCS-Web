@@ -28,6 +28,7 @@ from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import OrderEvent, OrderLedger
 from app.application.audit.service import AuditService
 from app.application.orders.notify import dispatch as dispatch_webhook
+from app.application.orders.selection import choose_vehicle
 from app.core.model_lock import order_submission_lock
 
 logger = logging.getLogger("rcsweb.orders")
@@ -35,6 +36,23 @@ logger = logging.getLogger("rcsweb.orders")
 
 class DuplicateOrderName(ValueError):
     """订单名属于另一份请求。"""
+
+
+class IdempotencyConflict(ValueError):
+    """An idempotency key cannot select a different job."""
+
+
+def _same_intent(
+    row: OrderLedger, destinations: list[dict[str, Any]], requested: str,
+) -> None:
+    # Never compare a newly auto-selected vehicle with an old one. Before
+    # migration only the resolved vehicle was recorded, not the user's choice.
+    if row.requested_vehicle is None:
+        vehicle_matches = not requested or requested == row.payload.get("intendedVehicle")
+    else:
+        vehicle_matches = requested == row.requested_vehicle
+    if not vehicle_matches or row.payload.get("destinations", []) != destinations:
+        raise IdempotencyConflict("幂等键已用于不同的目的地、操作或指定车辆，请核对原订单")
 
 
 # kernel 状态 → 账本状态
@@ -50,7 +68,7 @@ _KERNEL_TO_LEDGER = {
 }
 
 _FINAL = ("FINISHED", "WITHDRAWN", "FAILED")
-OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING")
+OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING", "WITHDRAWING")
 
 
 class LedgerStatus(NamedTuple):
@@ -103,6 +121,24 @@ class OrderLedgerService:
             )
         ).scalars().first()
 
+    async def dispatch(
+        self, site_id: uuid.UUID, name: str, destinations: list[dict[str, Any]],
+        intended: str | None, actor: uuid.UUID, key: str | None,
+    ) -> tuple[OrderLedger, bool, str | None]:
+        """Single, bulk and template orders use identical eligibility checks."""
+        if key:
+            existing = await self.find_by_idempotency(site_id, key)
+            if existing is not None:
+                _same_intent(existing, destinations, intended or "")
+                return existing, True, await self.check_reuse(existing)
+        selected = await choose_vehicle(self._gateway, destinations, intended)
+        payload = {
+            "incompleteName": False, "destinations": destinations, "intendedVehicle": selected,
+        }
+        return await self.submit(
+            site_id, name, payload, actor, key, requested_vehicle=intended or ""
+        )
+
     async def record_order(
         self,
         site_id: uuid.UUID,
@@ -112,12 +148,21 @@ class OrderLedgerService:
         idempotency_key: str | None = None,
         *,
         commit: bool = True,
+        requested_vehicle: str | None = None,
     ) -> tuple[OrderLedger, bool]:
         """记账；幂等键重复时返回已有记录（reused=True，不重复下单）。"""
+        def reuse(row: OrderLedger) -> tuple[OrderLedger, bool]:
+            # Also enforce intent after concurrent INSERT races.
+            if requested_vehicle is not None:
+                _same_intent(row, payload.get("destinations", []), requested_vehicle)
+            elif row.payload != payload:
+                raise IdempotencyConflict("幂等键已用于另一笔订单")
+            return row, True
+
         if idempotency_key:
             existing = await self.find_by_idempotency(site_id, idempotency_key)
             if existing is not None:
-                return existing, True
+                return reuse(existing)
         ledger = OrderLedger(
             site_id=site_id,
             kernel_name=name,
@@ -126,6 +171,7 @@ class OrderLedgerService:
             state="CREATED",
             created_by=created_by,
             idempotency_key=idempotency_key,
+            requested_vehicle=requested_vehicle,
         )
         try:
             # 并发请求可能一起查不到记录。由数据库唯一索引决定哪一个获得下发权。
@@ -136,7 +182,7 @@ class OrderLedgerService:
             if idempotency_key:
                 existing = await self.find_by_idempotency(site_id, idempotency_key)
                 if existing is not None:
-                    return existing, True
+                    return reuse(existing)
             if await self._session.scalar(
                 select(OrderLedger.id).where(OrderLedger.kernel_name == name)
             ):
@@ -154,10 +200,13 @@ class OrderLedgerService:
         payload: dict[str, Any],
         created_by: uuid.UUID,
         idempotency_key: str | None,
+        *,
+        requested_vehicle: str | None = None,
     ) -> tuple[OrderLedger, bool, str | None]:
         """单笔和批量共用。调用方持有模型读锁，确认建单后再单独触发调度。"""
         ledger, reused = await self.record_order(
-            site_id, name, payload, created_by, idempotency_key, commit=False
+            site_id, name, payload, created_by, idempotency_key, commit=False,
+            requested_vehicle=requested_vehicle,
         )
         if reused:
             return ledger, True, await self.check_reuse(ledger)
@@ -214,6 +263,8 @@ class OrderLedgerService:
     def _submission_error(ledger: OrderLedger) -> str | None:
         if ledger.state == "RECONCILING":
             return f"订单 {ledger.kernel_name} 建单结果待核实，请勿重复下单"
+        if ledger.state == "WITHDRAWING":
+            return f"订单 {ledger.kernel_name} 撤销结果待确认，请勿重复下单"
         if ledger.state in ("FAILED", "WITHDRAWN"):
             return f"订单 {ledger.kernel_name} 状态为 {ledger.state}，未重新下发"
         return None
@@ -235,6 +286,19 @@ class OrderLedgerService:
             logger.warning("orders accepted, dispatcher trigger failed: %s", exc)
             return False
         return True
+
+    async def begin_withdrawal(self, ledger: OrderLedger, state: str) -> None:
+        await self._session.refresh(ledger, with_for_update=True)
+        if ledger.state not in (*_FINAL, "WITHDRAWING"):
+            await self._transition(ledger, "WITHDRAWING", state)
+
+    async def confirm_result(self, ledger: OrderLedger, state: str) -> None:
+        """The caller holds the row and site locks and has recorded the evidence."""
+        if ledger.state not in ("RECONCILING", "WITHDRAWING") or state not in (
+            "WITHDRAWN", "FINISHED"
+        ):
+            raise ValueError("invalid manual order transition")
+        await self._transition(ledger, state, "MANUAL")
 
     async def sync_state(
         self, order_id: uuid.UUID, kernel_state: str, *, operator: bool = False
@@ -267,6 +331,19 @@ class OrderLedgerService:
                     {"kernel_state": kernel_state},
                 )
                 await self._session.commit()
+            elif new_state in _FINAL and new_state != ledger.state:
+                await self._append_event(
+                    ledger, "terminal_conflict",
+                    {"kernel_state": kernel_state, "ledger_state": ledger.state},
+                )
+                await self._session.commit()
+            return ledger
+        if ledger.state == "WITHDRAWING" and new_state not in _FINAL:
+            # An active snapshot does not prove a pending cancellation failed.
+            return ledger
+        # Late SSE snapshots must not undo an assignment already observed.
+        progress = {"CREATED": 0, "DISPATCHABLE": 1, "DISPATCHED": 2}
+        if new_state in progress and progress[new_state] < progress.get(ledger.state, -1):
             return ledger
         if new_state != ledger.state:
             await self._transition(ledger, new_state, kernel_state)
@@ -330,7 +407,13 @@ class OrderLedgerService:
         for name, ledger in ledger_orders.items():
             kernel_state = kernel_orders.get(name)
             if ledger.state in _FINAL:
-                if kernel_state is not None and _KERNEL_TO_LEDGER.get(kernel_state) not in _FINAL:
+                observed = _KERNEL_TO_LEDGER.get(kernel_state or "")
+                if observed in _FINAL and observed != ledger.state and not (
+                    ledger.state == "WITHDRAWN" and observed == "FAILED"
+                ):
+                    diffs.append({"order": name, "issue": "terminal_conflict",
+                                  "kernel_state": kernel_state, "action": "verify"})
+                elif kernel_state is not None and _KERNEL_TO_LEDGER.get(kernel_state) not in _FINAL:
                     diffs.append(
                         {
                             "order": name,
@@ -339,7 +422,11 @@ class OrderLedgerService:
                         }
                     )
                 continue
-            if ledger.state == "RECONCILING" and kernel_state is None:
+            if (ledger.state == "WITHDRAWING"
+                    and _KERNEL_TO_LEDGER.get(kernel_state or "") not in _FINAL):
+                diffs.append({"order": name, "issue": "withdrawal_unconfirmed",
+                              "action": "verify", "kernel_state": kernel_state})
+            elif ledger.state == "RECONCILING" and kernel_state is None:
                 diffs.append({"order": name, "issue": "submission_unconfirmed",
                               "action": "verify", "kernel_state": None})
             elif kernel_state is None:
@@ -363,7 +450,8 @@ class OrderLedgerService:
         }
 
     async def apply_reconcile(
-        self, site_id: uuid.UUID, only_orders: set[str] | None = None
+        self, site_id: uuid.UUID, only_orders: set[str] | None = None,
+        *, automatic: bool = False,
     ) -> dict[str, Any]:
         """执行对账动作（S4 结论落地）：重放 / 撤回 / 采纳。
 
@@ -371,10 +459,10 @@ class OrderLedgerService:
         不要把其它对账差异（撤回、采纳内核独有单）一并执行。
         """
         async with order_submission_lock(self._session):
-            return await self._apply_locked(site_id, only_orders)
+            return await self._apply_locked(site_id, only_orders, automatic)
 
     async def _apply_locked(
-        self, site_id: uuid.UUID, only_orders: set[str] | None
+        self, site_id: uuid.UUID, only_orders: set[str] | None, automatic: bool
     ) -> dict[str, Any]:
         result = await self.reconcile(site_id)
         applied: list[dict[str, Any]] = []
@@ -384,6 +472,9 @@ class OrderLedgerService:
             if only_orders is not None and name not in only_orders:
                 continue
             action = diff["action"]
+            # A missing order may have already moved cargo before a kernel restart.
+            if automatic and action in ("replay", "withdraw_kernel_order"):
+                continue
             try:
                 if action == "verify":
                     # POST 结果不明，没有新的内核证据前不得再次 POST。
@@ -397,7 +488,7 @@ class OrderLedgerService:
                             ).with_for_update().execution_options(populate_existing=True)
                         )
                     ).scalars().first()
-                    if ledger is None or ledger.state in (*_FINAL, "RECONCILING"):
+                    if ledger is None or ledger.state in (*_FINAL, "RECONCILING", "WITHDRAWING"):
                         continue
                     # 对账快照可能已过时，例如另一名操作员已经重放了同一订单。
                     try:
@@ -407,6 +498,13 @@ class OrderLedgerService:
                             raise
                     else:
                         continue
+                    # Never replay stale instructions to a paused/broken truck.
+                    # Keep the original assignment if one was already resolved.
+                    selected = await choose_vehicle(
+                        self._gateway, ledger.payload.get("destinations", []),
+                        ledger.payload.get("intendedVehicle"),
+                    )
+                    ledger.payload = {**ledger.payload, "intendedVehicle": selected}
                     ledger.state = "RECONCILING"
                     await self._session.commit()
                     error = await self._submit_reserved(ledger)
@@ -415,8 +513,15 @@ class OrderLedgerService:
                     replayed += 1
                     applied.append({**diff, "result": "replayed"})
                 elif action == "withdraw_kernel_order":
+                    current = await self._read_kernel_state(name)
+                    if not current or _KERNEL_TO_LEDGER.get(current) in _FINAL:
+                        continue
                     await self._gateway.withdraw_order(name)
-                    applied.append({**diff, "result": "withdrawn"})
+                    confirmed = await self._read_kernel_state(name)
+                    applied.append({
+                        **diff,
+                        "result": "withdrawn" if confirmed == "WITHDRAWN" else "pending",
+                    })
                 elif action == "adopt_kernel_state":
                     ledger = (
                         await self._session.execute(
@@ -445,6 +550,7 @@ class OrderLedgerService:
                     await self._append_adopted(site_id, name, diff.get("kernel_state") or "CREATED")
                     applied.append({**diff, "result": "adopted_with_alert"})
             except Exception as e:
+                await self._session.rollback()
                 failed += 1
                 applied.append({**diff, "result": f"error: {e}"})
         return {

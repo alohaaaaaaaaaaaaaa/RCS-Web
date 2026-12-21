@@ -19,7 +19,7 @@ async def test_force_release_stuck_withdrawn_order(api, db) -> None:  # noqa: F8
     headers = await _login(client)
 
     kernel.orders["T1"] = {"name": "T1", "state": "WITHDRAWN", "processingVehicle": "V1"}
-    kernel.vehicles = [{"name": "V1", "transportOrder": "T1"}]
+    kernel.vehicles = [{"name": "V1", "transportOrder": "T1", "paused": True, "state": "IDLE"}]
 
     # 普通撤单仍然拒绝终态订单
     r = await client.post("/api/orders/T1/withdraw", headers=headers)

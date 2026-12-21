@@ -26,7 +26,7 @@ async def test_auto_rejects_vehicle_outside_map(api, db) -> None:  # noqa: F811
         {
             "name": "V1",
             "currentPosition": "A",
-            "integrationLevel": "TO_BE_UTILIZED",
+            "integrationLevel": "TO_BE_UTILIZED", "paused": False, "state": "IDLE",
             "precisePosition": {"x": 999999, "y": 999999, "z": 0},
         }
     ]
@@ -52,7 +52,7 @@ async def test_auto_sets_intended_vehicle_on_valid_candidate(api, db) -> None:  
         {
             "name": "V1",
             "currentPosition": "A",
-            "integrationLevel": "TO_BE_UTILIZED",
+            "integrationLevel": "TO_BE_UTILIZED", "paused": False, "state": "IDLE",
             "precisePosition": {"x": 0, "y": 0, "z": 0},
         }
     ]
@@ -72,13 +72,13 @@ async def _two_usable_vehicles(kernel) -> None:
         {
             "name": "V1",
             "currentPosition": "A",
-            "integrationLevel": "TO_BE_UTILIZED",
+            "integrationLevel": "TO_BE_UTILIZED", "paused": False, "state": "IDLE",
             "precisePosition": {"x": 0, "y": 0, "z": 0},
         },
         {
             "name": "V2",
             "currentPosition": "B",
-            "integrationLevel": "TO_BE_UTILIZED",
+            "integrationLevel": "TO_BE_UTILIZED", "paused": False, "state": "IDLE",
             "precisePosition": {"x": 1000, "y": 0, "z": 0},
         },
     ]
@@ -156,7 +156,7 @@ async def test_auto_avoids_contested_paths(api, db) -> None:  # noqa: F811
         {
             "name": "V3",
             "currentPosition": "A",
-            "integrationLevel": "TO_BE_UTILIZED",
+            "integrationLevel": "TO_BE_UTILIZED", "paused": False, "state": "IDLE",
             "procState": "PROCESSING_ORDER",
             "claimedResources": ["path-0"],
         }

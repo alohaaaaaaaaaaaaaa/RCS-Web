@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Annotated, Any
 
@@ -11,7 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import OrderTemplate, User
-from app.application.orders.service import DuplicateOrderName, OrderLedgerService
+from app.application.orders.selection import SelectionError
+from app.application.orders.service import (
+    DuplicateOrderName,
+    IdempotencyConflict,
+    OrderLedgerService,
+)
 from app.core.db import get_session
 from app.core.deps import GatewayDep
 from app.core.model_lock import order_submission_lock
@@ -100,7 +106,7 @@ async def delete_template(
     _perm: Annotated[User, Depends(require_permission("order:create"))],
 ) -> dict[str, Any]:
     row = await session.get(OrderTemplate, template_id)
-    if row is None:
+    if row is None or row.site_id != await _site_id(session):
         raise HTTPException(status_code=404, detail="模板不存在")
     await session.delete(row)
     await session.commit()
@@ -145,6 +151,8 @@ async def _batch_create_locked(
     needs_dispatch = False
     for idx, order in enumerate(orders):
         name = f"B-{batch_key}-{idx + 1}"
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", name):
+            name = f"B-{uuid.uuid4().hex}"
         destinations = order.get("destinations") or []
         if (
             not isinstance(destinations, list)
@@ -153,17 +161,15 @@ async def _batch_create_locked(
         ):
             results.append({"index": idx, "ok": False, "error": "destinations 缺失或格式错误"})
             continue
-        payload: dict[str, Any] = {
-            "incompleteName": False,
-            "destinations": destinations,
-        }
-        if order.get("intendedVehicle"):
-            payload["intendedVehicle"] = order["intendedVehicle"]
+        intended = order.get("intendedVehicle")
+        if intended is not None and not isinstance(intended, str):
+            results.append({"index": idx, "ok": False, "error": "指定车辆格式错误"})
+            continue
         try:
-            ledger, reused, error = await svc.submit(
-                site_id, name, payload, user.id, idempotency_key=f"{batch_key}:{idx}"
+            ledger, reused, error = await svc.dispatch(
+                site_id, name, destinations, intended, user.id, f"{batch_key}:{idx}"
             )
-        except DuplicateOrderName as exc:
+        except (DuplicateOrderName, IdempotencyConflict, SelectionError) as exc:
             results.append({"index": idx, "ok": False, "name": name, "error": str(exc)})
             continue
         results.append({
