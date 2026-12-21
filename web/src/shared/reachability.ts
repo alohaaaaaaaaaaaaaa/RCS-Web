@@ -2,6 +2,7 @@
 // 只做有向图 BFS；不替代内核的路径规划，用于提前告诉用户"哪里走不通"。
 import type { OrderState, PlantModel, VehicleState } from '../monitor/api'
 import { orderDestination } from './orderInsights'
+import { useI18n } from '../i18n'
 
 export type RouteTone = 'warn' | 'err'
 export interface RouteProblem {
@@ -56,6 +57,7 @@ export function vehicleRouteProblem(
   vehicle: VehicleState,
   orders: OrderState[],
 ): RouteProblem | null {
+  const { t } = useI18n()
   if (!model || !model.points.length) return null
   const points = new Map(model.points.map((p) => [p.name, p.position]))
   const precise = vehicle.precisePosition
@@ -69,9 +71,9 @@ export function vehicleRouteProblem(
       precise.y > bounds.maxY + margin
     if (outside) {
       return {
-        label: '位置不匹配',
+        label: t('reach.posMismatch'),
         tone: 'err',
-        text: `车辆上报坐标 ${Math.round(precise.x)}, ${Math.round(precise.y)} 不在当前地图范围内`,
+        text: t('reach.posOutside', { x: Math.round(precise.x), y: Math.round(precise.y) }),
       }
     }
   }
@@ -80,9 +82,9 @@ export function vehicleRouteProblem(
   if (!start) return null
   if (!points.has(start)) {
     return {
-      label: '位置不匹配',
+      label: t('reach.posMismatch'),
       tone: 'err',
-      text: `车辆当前点 ${start} 不在当前地图里`,
+      text: t('reach.posNotInMap', { point: start }),
     }
   }
 
@@ -96,18 +98,18 @@ export function vehicleRouteProblem(
       .flatMap((l) => l.links.map((link) => link.pointName))
     if (links.length && !links.some((p) => reach.has(p))) {
       return {
-        label: '路线不通',
+        label: t('reach.noRoute'),
         tone: 'err',
-        text: `从 ${start} 到 ${destination} 没有可走路线`,
+        text: t('reach.noRouteDetail', { start, destination }),
       }
     }
   }
 
   if ((graph.get(start)?.size ?? 0) === 0) {
     return {
-      label: '无法出发',
+      label: t('reach.cantStart'),
       tone: 'warn',
-      text: `${start} 没有驶出的路线`,
+      text: t('reach.noExit', { point: start }),
     }
   }
   return null

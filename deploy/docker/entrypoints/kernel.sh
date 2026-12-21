@@ -39,7 +39,7 @@ if [ -n "${KERNEL_API_KEY:-}" ]; then
 fi
 mv "$CONF.tmp" "$CONF"
 
-JAVA_OPTS=""
+JAVA_OPTS="-Xmx${OPENTCS_KERNEL_XMX:-512m}"
 if [ "${MQTT_ENCRYPTED}" = "true" ] && [ -n "${MQTT_TRUSTSTORE}" ]; then
   JAVA_OPTS="-Djavax.net.ssl.trustStore=${MQTT_TRUSTSTORE} -Djavax.net.ssl.trustStorePassword=${MQTT_TRUSTSTORE_PASSWORD} -Djavax.net.ssl.trustStoreType=PKCS12"
 fi

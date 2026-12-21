@@ -142,13 +142,14 @@ export function orderAgeSeconds(order: OrderState, now = Date.now()): number {
 }
 
 export function formatDuration(totalSeconds: number): string {
+  const { t } = useI18n()
   const s = Math.max(0, Math.floor(totalSeconds))
-  if (s < 60) return `${s} 秒`
+  if (s < 60) return t('oi.seconds', { n: s })
   const m = Math.floor(s / 60)
   const rest = s % 60
-  if (m < 60) return rest ? `${m} 分 ${rest} 秒` : `${m} 分`
+  if (m < 60) return rest ? t('oi.minutesSeconds', { m, s: rest }) : t('oi.minutes', { m })
   const h = Math.floor(m / 60)
-  return `${h} 小时 ${m % 60} 分`
+  return t('oi.hoursMinutes', { h, m: m % 60 })
 }
 
 /** 前几个路径点里找占用者，解释订单为什么不动。 */
@@ -167,6 +168,7 @@ export function orderInsight(
   vehicles: VehicleState[],
   now = Date.now(),
 ): OrderInsight {
+  const { t } = useI18n()
   const ageSeconds = orderAgeSeconds(order, now)
   const destination = orderDestination(order)
   const active = ACTIVE_ORDER_STATES.includes(order.state)
@@ -177,15 +179,15 @@ export function orderInsight(
       category: 'withdrawn',
       ageSeconds,
       stalled: false,
-      reason: auto === 'park' ? '自动停车被新任务替换' : '自动充电被新任务替换',
+      reason: auto === 'park' ? t('oi.autoParkReplaced') : t('oi.autoChargeReplaced'),
       destination,
     }
   }
   if (order.state === 'FAILED') {
-    return { category: 'abnormal', ageSeconds, stalled: false, reason: '执行失败', destination }
+    return { category: 'abnormal', ageSeconds, stalled: false, reason: t('oi.failed'), destination }
   }
   if (order.state === 'UNROUTABLE') {
-    return { category: 'abnormal', ageSeconds, stalled: false, reason: '无法规划路线', destination }
+    return { category: 'abnormal', ageSeconds, stalled: false, reason: t('oi.unroutable'), destination }
   }
   if (order.state === 'WITHDRAWN') {
     return { category: 'withdrawn', ageSeconds, stalled: false, reason: '', destination }
@@ -200,7 +202,7 @@ export function orderInsight(
       category: active && ageSeconds >= STALL_WARN_SECONDS ? 'abnormal' : 'active',
       ageSeconds,
       stalled: active && ageSeconds >= STALL_WARN_SECONDS,
-      reason: `前方 ${blocker.point} 被 ${blocker.vehicle} 占用`,
+      reason: t('oi.blockedBy', { point: blocker.point, vehicle: blocker.vehicle }),
       destination,
     }
   }
@@ -211,7 +213,7 @@ export function orderInsight(
       category: stalled ? 'abnormal' : 'active',
       ageSeconds,
       stalled,
-      reason: order.state === 'DISPATCHABLE' ? '等待可用车辆' : '等待派车',
+      reason: order.state === 'DISPATCHABLE' ? t('oi.waitingVehicle') : t('oi.waitingDispatch'),
       destination,
     }
   }
@@ -222,12 +224,12 @@ export function orderInsight(
       category: active && ageSeconds >= STALL_WARN_SECONDS ? 'abnormal' : 'active',
       ageSeconds,
       stalled: active && ageSeconds >= STALL_WARN_SECONDS,
-      reason: `车辆 ${order.processingVehicle} 状态获取中`,
+      reason: t('oi.vehicleStatusLoading', { vehicle: order.processingVehicle }),
       destination,
     }
   }
   if (vehicle.state === 'EXECUTING') {
-    return { category: 'active', ageSeconds, stalled: false, reason: `${vehicle.name} 执行中`, destination }
+    return { category: 'active', ageSeconds, stalled: false, reason: t('oi.executing', { vehicle: vehicle.name }), destination }
   }
   if (vehicle.procState === 'PROCESSING_ORDER' && vehicle.state === 'IDLE') {
     const stalled = active && ageSeconds >= STALL_WARN_SECONDS
@@ -235,7 +237,7 @@ export function orderInsight(
       category: stalled ? 'abnormal' : 'active',
       ageSeconds,
       stalled,
-      reason: `${vehicle.name} 等待中`,
+      reason: t('oi.waiting', { vehicle: vehicle.name }),
       destination,
     }
   }

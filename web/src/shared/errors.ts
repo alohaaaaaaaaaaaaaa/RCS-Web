@@ -1,3 +1,5 @@
+import { useI18n } from '../i18n'
+
 // 把接口错误翻译成用户能看懂、知道下一步怎么做的一句话。
 // shared/http.ts 抛出的错误格式为 "<status> <body>"，body 可能是 FastAPI 的 {"detail": ...}。
 
@@ -20,28 +22,29 @@ function detailOf(body: string): string {
 }
 
 export function friendlyError(e: unknown): string {
+  const { t } = useI18n()
   const raw = String(e instanceof Error ? e.message : e).replace(/^Error:\s*/, '')
-  if (/Failed to fetch|NetworkError|Load failed/i.test(raw)) return '无法连接服务器，请检查网络或服务是否在运行'
-  if (raw.includes('登录已过期')) return '登录已过期，请重新登录'
+  if (/Failed to fetch|NetworkError|Load failed/i.test(raw)) return t('errors.network')
+  if (raw.includes('登录已过期')) return t('errors.expired')
   const m = /^(\d{3})\s*([\s\S]*)$/.exec(raw)
   if (!m) return raw
   const status = Number(m[1])
   const detail = detailOf(m[2])
   switch (status) {
     case 400:
-      return detail || '请求内容不正确'
+      return detail || t('errors.badRequest')
     case 401:
-      return '登录已过期，请重新登录'
+      return t('errors.expired')
     case 403:
-      return detail ? `没有权限：${detail}` : '当前账号没有权限执行这个操作'
+      return detail ? t('errors.forbiddenPrefix', { detail }) : t('errors.forbidden')
     case 404:
-      return detail || '对象不存在，可能已被删除'
+      return detail || t('errors.notFound')
     case 409:
-      return detail || '与当前状态冲突，请刷新后重试'
+      return detail || t('errors.conflict')
     case 422:
-      return detail ? `提交的数据不正确：${detail}` : '提交的数据不正确'
+      return detail ? t('errors.unprocessablePrefix', { detail }) : t('errors.unprocessable')
     default:
-      if (status >= 500) return detail ? `服务出错（${status}）：${detail}` : `服务出错（${status}），请稍后重试`
+      if (status >= 500) return detail ? t('errors.serverPrefix', { status, detail }) : t('errors.server', { status })
       return detail || raw
   }
 }
