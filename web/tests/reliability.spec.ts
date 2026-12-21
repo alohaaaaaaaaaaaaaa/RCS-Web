@@ -68,6 +68,83 @@ async function selectDestination(page: Page, name: string) {
   await page.getByRole('button', { name, exact: true }).click()
 }
 
+test('派车距离只随路线起点更新，换点等待期间保留读数，无路线时清空', async ({ page }) => {
+  await page.route('**/api/kernel/v1/plantModel', (route) => route.fulfill({ json: {
+    ...model,
+    points: [point('P0', -8000), ...model.points],
+    paths: [{ ...model.paths[0], name: 'Approach', srcPointName: 'P0', destPointName: 'P1' }, ...model.paths],
+  } }))
+  const sources: string[] = []
+  let finish!: () => void
+  const delayed = new Promise<void>((resolve) => { finish = resolve })
+  await page.route('**/api/vehicles/*/routes', async (route) => {
+    const { source } = route.request().postDataJSON()
+    sources.push(source)
+    if (source === 'P1') await delayed
+    const points = source === 'P0' ? ['P0', 'P1', 'P2'] : ['P1', 'P2']
+    return route.fulfill({ json: { routes: source === 'P2' ? [] : [{ points }] } })
+  })
+  const move = (currentPosition: string, x: number, name = vehicle.name) =>
+    page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
+      JSON.stringify({ currentObjectState: {
+        ...vehicle, name, currentPosition, state: 'EXECUTING', procState: 'PROCESSING_ORDER', precisePosition: { x, y: 0 },
+      } }))
+
+  await page.goto('/monitor')
+  await expect(page.locator('.conn')).toHaveText('实时')
+  await move('P0', -8000)
+  await selectDestination(page, 'Goods out 02')
+  await page.locator('.dispatch .veh').click()
+  await page.locator('.veh-menu .m-item', { hasText: vehicle.name }).click()
+  const distance = page.locator('.dispatch .dist')
+  await expect(distance).toHaveText('11 m')
+
+  await move('P0', -7100)
+  await move('P2', 3000, 'AGV-02')
+  await move('P0', -1200)
+  await move('P1', 0)
+  await expect.poll(() => sources).toContain('P1')
+  expect(sources).toEqual(['P0', 'P1'])
+  await expect(distance).toHaveText('11 m')
+  finish()
+  await expect(distance).toHaveText('3.0 m')
+  await move('P2', 3000)
+  await expect(distance).toHaveCount(0)
+  expect(sources).toEqual(['P0', 'P1', 'P2'])
+})
+
+test('换车立即清空旧距离，取消选择后不显示迟到的查路结果', async ({ page }) => {
+  await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({
+    json: [vehicle, { ...vehicle, name: 'AGV-02' }],
+  }))
+  let finish!: () => void
+  const delayed = new Promise<void>((resolve) => { finish = resolve })
+  await page.route('**/api/vehicles/*/routes', async (route) => {
+    if (route.request().url().includes('AGV-02')) await delayed
+    return route.fulfill({ json: { routes: [{ points: ['P1', 'P2'] }] } })
+  })
+  const pick = async (name: string) => {
+    await page.locator('.dispatch .veh').click()
+    await page.locator('.veh-menu .m-item', { hasText: name }).click()
+  }
+  await page.goto('/monitor')
+  await expect(page.locator('.conn')).toHaveText('实时')
+  await selectDestination(page, 'Goods out 02')
+  await pick('AGV-01')
+  const distance = page.locator('.dispatch .dist')
+  await expect(distance).toHaveText('3.0 m')
+  const pending = page.waitForRequest('**/api/vehicles/AGV-02/routes')
+  await pick('AGV-02')
+  const request = await pending
+  await expect(distance).toHaveCount(0)
+
+  const cancelled = page.waitForEvent('requestfailed', (r) => r === request)
+  await page.locator('.dispatch .clear').click()
+  finish()
+  await cancelled
+  await expect(distance).toHaveCount(0)
+})
+
 test('窄屏派车：改变搜索、无匹配与取消使旧目标失效，键盘选择后才提交', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 768 })
   const sent: string[] = []

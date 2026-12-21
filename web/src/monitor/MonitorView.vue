@@ -510,29 +510,34 @@ const pickedLocationMeta = computed(() => {
   }
 })
 
-const dispatchPreview = ref<{ points: string[]; length: number } | null>(null)
-let previewSeq = 0
+const dispatchVehicle = computed(() => vehicles.find((v) => v.name === selectedVehicle.value))
+const dispatchSource = computed(() => dispatchVehicle.value?.currentPosition)
+const dispatchPreview = ref<{ source: string; points: string[]; length: number } | null>(null)
+// 实时推送会替换车辆对象。逐项监听查路参数，避免坐标、电量等更新重复查路。
 watch(
-  () => [dest.value, selectedVehicle.value, vehicles.find((x) => x.name === selectedVehicle.value)?.currentPosition] as const,
-  async ([d, name, at], _, onCleanup) => {
-    const seq = ++previewSeq
-    dispatchPreview.value = null
-    if (!d || !name || !at || !plantModel.value) return
+  [dest, selectedVehicle, dispatchSource, plantModel],
+  async ([d, name, at, model], [oldDest, oldName, , oldModel], onCleanup) => {
+    if (!d || !name || !at || !model) {
+      dispatchPreview.value = null
+      return
+    }
+    // 仅起点变化时保留上次距离，等新路线返回后替换。换车、换库位或换地图则立即清空。
+    if (d !== oldDest || name !== oldName || model !== oldModel) dispatchPreview.value = null
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
     try {
-      const controller = new AbortController()
-      onCleanup(() => controller.abort())
       const r = (await bff.routes(name, [d], at, controller.signal)).routes[0]
-      if (seq !== previewSeq) return
-      dispatchPreview.value = r ? { points: r.points, length: routeLength(plantModel.value, r.points) } : null
+      if (controller.signal.aborted) return
+      dispatchPreview.value = r ? { source: at, points: r.points, length: routeLength(model, r.points) } : null
     } catch {
-      if (seq === previewSeq) dispatchPreview.value = null
+      if (!controller.signal.aborted) dispatchPreview.value = null
     }
   },
 )
 const dispatchIntent = ref(false)
-watch([dispatchPreview, dispatchIntent], ([r, on]) => {
-  const v = vehicles.find((x) => x.name === selectedVehicle.value)
-  renderer?.setPreviewRoute(on && r && v ? { points: r.points, color: VEHICLE_STATUS[vehicleStatus(v)].color } : null)
+const dispatchColor = computed(() => dispatchVehicle.value && VEHICLE_STATUS[vehicleStatus(dispatchVehicle.value)].color)
+watch([dispatchPreview, dispatchIntent, dispatchSource, dispatchColor], ([r, on, at, color]) => {
+  renderer?.setPreviewRoute(on && r && r.source === at && color ? { points: r.points, color } : null)
 })
 const dispatchDistance = computed(() => (dispatchPreview.value ? formatDistance(dispatchPreview.value.length) : null))
 watch(dest, (d) => renderer?.setPreviewDest(d || null))
