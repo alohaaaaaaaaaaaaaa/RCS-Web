@@ -1109,7 +1109,7 @@ const dict: Record<string, { zh: string; en: string }> = {
   'approvals.approveHint': { zh: '批准后会立即创建发布任务并开始发布。', en: 'Approving creates a publish job and starts publishing immediately.' },
   'approvals.approveAndPublish': { zh: '通过并发布', en: 'Approve and publish' },
   'approvals.emptyTitle': { zh: '没有待你审批的发布', en: 'No publishes waiting for you' },
-  'approvals.emptyHint': { zh: '地图发布前需要另一位有发布权限的同事确认；发起后会出现在这里。', en: 'Map publishing needs confirmation from another user with publish permission. Requests will appear here.' },
+  'approvals.emptyHint': { zh: '为地图发布开启审批后，申请会显示在这里，等待另一位有发布权限的同事确认。', en: 'When approval is enabled for map publishing, requests appear here for another user with publish permission to review.' },
 
   'users.subtitle': { zh: '账号与访问权限', en: 'Accounts and access' },
   'users.new': { zh: '新建账号', en: 'New account' },
