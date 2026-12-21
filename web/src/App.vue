@@ -21,6 +21,7 @@ import {
   Languages,
   LogOut,
   Map as MapIcon,
+  MessagesSquare,
   PanelLeftClose,
   PanelLeftOpen,
   ShieldCheck,
@@ -33,6 +34,7 @@ import { SOURCE_URL } from './shared/about'
 import { request } from './shared/http'
 import { endSession, initSession, session } from './shared/auth'
 import { themeOverrides } from './shared/theme'
+import ContactDialog from './shared/ContactDialog.vue'
 import LoginGate from './shared/LoginGate.vue'
 
 const { t, locale, toggle } = useI18n()
@@ -182,9 +184,9 @@ const icons: Record<Tab, Component> = {
   audit: FileClock,
   users: Users,
 }
-const groups: { label: string; keys: Tab[] }[] = [
+const groups: { label: string; keys: (Tab | 'contact')[] }[] = [
   { label: 'shell.groupRun', keys: ['monitor', 'orders', 'vehicles', 'ops', 'editor'] },
-  { label: 'shell.groupManage', keys: ['approvals', 'center', 'audit', 'users'] },
+  { label: 'shell.groupManage', keys: ['approvals', 'center', 'audit', 'users', 'contact'] },
 ]
 const renderIcon = (c: Component) => () => h(c, { size: 18, strokeWidth: 1.75 })
 
@@ -196,8 +198,9 @@ const menuOptions = computed<MenuOption[]>(() => {
       key: g.label,
       label: t(g.label),
       children: g.keys
-        .filter((k) => visible.has(k))
+        .filter((k) => k === 'contact' || visible.has(k))
         .map((k): MenuOption => {
+          if (k === 'contact') return { key: k, label: t('nav.contact'), icon: renderIcon(MessagesSquare) }
           return { key: k, label: t(allTabs.find((x) => x.key === k)!.label), icon: renderIcon(icons[k]) }
         }),
     }))
@@ -205,8 +208,28 @@ const menuOptions = computed<MenuOption[]>(() => {
 })
 const menuValue = computed(() => tab.value)
 const expandedKeys = ref<string[]>([])
+const contactDialog = ref<InstanceType<typeof ContactDialog> | null>(null)
+
+function menuNodeProps(option: MenuOption) {
+  if (option.key !== 'contact') return {}
+  return {
+    tabindex: 0,
+    'aria-haspopup': 'dialog' as const,
+    'aria-controls': 'contact-dialog',
+    'aria-label': t('nav.contact'),
+  }
+}
+
+function onMenuKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  if (!(event.target instanceof HTMLElement) || event.target.getAttribute('aria-controls') !== 'contact-dialog') return
+  event.preventDefault()
+  event.stopPropagation()
+  contactDialog.value?.open()
+}
 
 function onMenuSelect(key: string) {
+  if (key === 'contact') return contactDialog.value?.open()
   go(key as Tab)
 }
 
@@ -269,6 +292,7 @@ function logout() {
               <NMenu
                 class="menu"
                 :options="menuOptions"
+                :node-props="menuNodeProps"
                 :value="menuValue"
                 :collapsed="collapsed"
                 :collapsed-width="64"
@@ -277,6 +301,7 @@ function logout() {
                 :indent="16"
                 :root-indent="12"
                 v-model:expanded-keys="expandedKeys"
+                @keydown="onMenuKeydown"
                 @update:value="onMenuSelect"
               />
 
@@ -343,6 +368,7 @@ function logout() {
             <AuditView v-else-if="tab === 'audit'" />
             <UsersView v-else />
           </main>
+          <ContactDialog ref="contactDialog" />
         </NLayout>
       </NDialogProvider>
     </NMessageProvider>
@@ -416,6 +442,11 @@ function logout() {
 }
 .menu :deep(.n-menu-item-content) {
   position: relative;
+}
+.menu :deep(.n-menu-item:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
 }
 .menu :deep(.n-menu-item-content--selected .n-menu-item-content-header) {
   font-weight: 600;

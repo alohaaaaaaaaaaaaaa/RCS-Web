@@ -67,6 +67,81 @@ async function selectDestination(page: Page, name: string) {
   await page.getByRole('button', { name, exact: true }).click()
 }
 
+const qq = '2657856050@qq.com'
+const gmail = 'pangguofeng2013@gmail.com'
+
+async function mockClipboard(page: Page) {
+  await page.addInitScript(() => {
+    document.execCommand = () => false
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (text: string) => { document.body.dataset.copied = text } },
+    })
+  })
+}
+
+test('管理末项交流反馈中文仅显示和复制 QQ 邮箱，关闭弹窗保留派车目标', async ({ page }) => {
+  await mockClipboard(page)
+  await page.goto('/monitor')
+  await expect(page.locator('.conn')).toHaveText('实时')
+  await selectDestination(page, 'Goods out 02')
+  const items = page.locator('.n-menu-item-content')
+  await expect(items.nth(-2)).toHaveText('用户管理')
+  await expect(items.last()).toHaveText('交流反馈')
+  await items.last().click()
+  const dialog = page.getByRole('dialog', { name: '交流反馈' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog).not.toContainText(gmail)
+  await expect(dialog.getByRole('link')).toHaveText(qq)
+  await expect(dialog.getByRole('link')).toHaveAttribute('href', 'mailto:' + qq)
+  await dialog.getByRole('button', { name: `复制邮箱地址 ${qq}` }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', qq)
+  await page.keyboard.press('/')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(page).toHaveURL(/\/monitor$/)
+  await expect(page.locator('.dispatch .chosen')).toHaveText('Goods out 02')
+})
+
+test('中心控制台交流反馈随语言切换，英文仅显示和复制 Gmail', async ({ page }) => {
+  await mockClipboard(page)
+  await page.route('**/api/auth/status', (route) => route.fulfill({ json: { mode: 'center' } }))
+  await page.route('**/api/center/overview', (route) => route.fulfill({ json: { sites: [], online: 0, total: 0 } }))
+  await page.route('**/api/center/alarms?**', (route) => route.fulfill({ json: [] }))
+  await page.goto('/center')
+  const items = page.locator('.n-menu-item-content')
+  await expect(items).toHaveText(['中心视图', '用户管理', '交流反馈'])
+  await items.last().click()
+  const dialog = page.getByRole('dialog', { name: '交流反馈' })
+  await expect(dialog.getByRole('link')).toHaveText(qq)
+  await dialog.getByRole('button', { name: '关闭' }).click()
+  await expect(dialog).toBeHidden()
+  await page.getByRole('button', { name: 'Switch to English' }).click()
+  await expect(items).toHaveText(['HQ Overview', 'Users', 'Contact & Feedback'])
+  await items.last().click()
+  const english = page.getByRole('dialog', { name: 'Contact & Feedback' })
+  await expect(english.getByRole('link')).toHaveText(gmail)
+  await expect(english).not.toContainText(qq)
+  await expect(english.getByRole('link')).toHaveAttribute('href', 'mailto:' + gmail)
+  await english.getByRole('button', { name: `Copy email address ${gmail}` }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', gmail)
+  await expect(page).toHaveURL(/\/center$/)
+})
+
+test('侧栏收起时可用键盘打开交流反馈，剪贴板不可用时选中邮箱方便手动复制', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('rcs_sider_collapsed', '1')
+    Object.defineProperty(navigator, 'clipboard', { value: undefined })
+    document.execCommand = () => false
+  })
+  await page.goto('/monitor')
+  await expect(page.getByRole('button', { name: '展开侧栏' })).toBeVisible()
+  await page.locator('.menu [aria-haspopup="dialog"][aria-label="交流反馈"]').press('Enter')
+  const dialog = page.getByRole('dialog', { name: '交流反馈' })
+  await dialog.getByRole('button', { name: `复制邮箱地址 ${qq}` }).click()
+  await expect(page.getByText('请手动复制选中的邮箱地址')).toBeVisible()
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe(qq)
+})
+
 test('派车距离只随路线起点更新，换点等待期间保留读数，无路线时清空', async ({ page }) => {
   await page.route('**/api/kernel/v1/plantModel', (route) => route.fulfill({ json: {
     ...model,

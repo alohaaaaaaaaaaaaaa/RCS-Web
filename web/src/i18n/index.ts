@@ -18,6 +18,13 @@ const dict: Record<string, { zh: string; en: string }> = {
   'nav.center': { zh: '中心视图', en: 'HQ Overview' },
   'nav.audit': { zh: '审计日志', en: 'Audit Log' },
   'nav.users': { zh: '用户管理', en: 'Users' },
+  'nav.contact': { zh: '交流反馈', en: 'Contact & Feedback' },
+  'contact.email': { zh: '2657856050@qq.com', en: 'pangguofeng2013@gmail.com' },
+  'contact.intro': { zh: '项目合作、技术交流或问题反馈，欢迎来信。', en: 'Email us to discuss a partnership, ask a technical question, or share feedback.' },
+  'contact.write': { zh: '写邮件给 {email}', en: 'Email {email}' },
+  'contact.copy': { zh: '复制邮箱地址 {email}', en: 'Copy email address {email}' },
+  'contact.copied': { zh: '邮箱地址已复制', en: 'Email address copied' },
+  'contact.manual': { zh: '请手动复制选中的邮箱地址', en: 'Please copy the selected email address.' },
 
   'common.refresh': { zh: '刷新', en: 'Refresh' },
   'common.login': { zh: '登录', en: 'Sign in' },
