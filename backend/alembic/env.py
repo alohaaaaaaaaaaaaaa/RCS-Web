@@ -10,13 +10,15 @@ import sys
 from logging.config import fileConfig
 from pathlib import Path
 
-from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from alembic import context
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.adapters.persistence.models import Base  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
 
 config = context.config
@@ -24,9 +26,26 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+# ConfigParser treats percent-encoded URL credentials as interpolation syntax.
+config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))
 
-target_metadata = None
+target_metadata = Base.metadata
+
+# Created by 0001, with map_asset renamed in 0008. Only these five tables
+# are maintained by hand-written revisions without a corresponding ORM model.
+_DDL_ONLY_TABLES = {
+    "site_credential",
+    "approval_policy",
+    "map_asset_legacy",
+    "kernel_profile",
+    "adapter_registry",
+}
+
+
+def include_name(name: str | None, type_: str, parent_names: object) -> bool:
+    if type_ == "table" and name in _DDL_ONLY_TABLES:
+        return name in target_metadata.tables
+    return True
 
 
 def run_migrations_offline() -> None:
@@ -40,8 +59,16 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        include_name=include_name,
+        compare_type=True,
+    )
     with context.begin_transaction():
+        if connection.dialect.name == "postgresql":
+            # Site and center may start against the same DB simultaneously.
+            connection.execute(text("SELECT pg_advisory_xact_lock(7217800365678997)"))
         context.run_migrations()
 
 
@@ -57,7 +84,11 @@ async def run_async_migrations() -> None:
 
 
 def run_migrations_online() -> None:
-    asyncio.run(run_async_migrations())
+    connection = config.attributes.get("connection")
+    if connection is not None:
+        do_run_migrations(connection)
+    else:
+        asyncio.run(run_async_migrations())
 
 
 if context.is_offline_mode():

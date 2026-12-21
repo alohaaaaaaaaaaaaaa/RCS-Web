@@ -5,7 +5,7 @@ Revises:
 Create Date: 2026-12-03
 """
 
-from alembic import op
+from app.adapters.persistence.migration_sql import execute_script
 
 revision = "0001"
 down_revision = None
@@ -315,24 +315,9 @@ DROP TABLE IF EXISTS site;
 """
 
 
-def _iter_statements(sql: str):
-    """把多语句 DDL 拆成单条执行。
-
-    原因：asyncpg 的 prepared statement 不允许一次多条命令
-    （否则报 "cannot insert multiple commands into a prepared statement"）。
-    本迁移的 DDL 不含函数体/字符串内分号，按 ';' 拆分是安全的。
-    """
-    for raw in sql.split(";"):
-        stmt = raw.strip()
-        if stmt:
-            yield stmt
-
-
 def upgrade() -> None:
-    for stmt in _iter_statements(UPGRADE_SQL):
-        op.execute(stmt)
+    execute_script(UPGRADE_SQL)
 
 
 def downgrade() -> None:
-    for stmt in _iter_statements(DOWNGRADE_SQL):
-        op.execute(stmt)
+    execute_script(DOWNGRADE_SQL)

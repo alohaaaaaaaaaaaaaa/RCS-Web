@@ -11,7 +11,7 @@ pre-publish kernel model on the job before PUT and use it as the rollback
 target when no previous ACTIVE version exists.
 """
 
-from alembic import op
+from app.adapters.persistence.migration_sql import execute_script
 
 revision = "0007"
 down_revision = "0006"
@@ -28,18 +28,9 @@ ALTER TABLE publish_job DROP COLUMN IF EXISTS pre_publish_model;
 """
 
 
-def _iter_statements(sql: str):
-    for raw in sql.split(";"):
-        stmt = raw.strip()
-        if stmt:
-            yield stmt
-
-
 def upgrade() -> None:
-    for stmt in _iter_statements(UPGRADE_SQL):
-        op.execute(stmt)
+    execute_script(UPGRADE_SQL)
 
 
 def downgrade() -> None:
-    for stmt in _iter_statements(DOWNGRADE_SQL):
-        op.execute(stmt)
+    execute_script(DOWNGRADE_SQL)

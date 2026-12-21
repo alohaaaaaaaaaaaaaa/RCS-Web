@@ -9,10 +9,9 @@ Why:
   改为数据库租约队列（attempts/lease_owner/lease_expires_at）+ 启动恢复。
 - 增加 refresh_token 表：访问令牌 15 分钟，没有刷新机制会逼操作员频繁重登。
 
-NOTE: keep SQL ASCII-only; multi-statement DDL is split before execution.
 """
 
-from alembic import op
+from app.adapters.persistence.migration_sql import execute_script
 
 revision = "0002"
 down_revision = "0001"
@@ -48,18 +47,9 @@ ALTER TABLE publish_job DROP COLUMN IF EXISTS attempts;
 """
 
 
-def _iter_statements(sql: str):
-    for raw in sql.split(";"):
-        stmt = raw.strip()
-        if stmt:
-            yield stmt
-
-
 def upgrade() -> None:
-    for stmt in _iter_statements(UPGRADE_SQL):
-        op.execute(stmt)
+    execute_script(UPGRADE_SQL)
 
 
 def downgrade() -> None:
-    for stmt in _iter_statements(DOWNGRADE_SQL):
-        op.execute(stmt)
+    execute_script(DOWNGRADE_SQL)

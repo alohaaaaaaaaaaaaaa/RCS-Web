@@ -10,7 +10,7 @@ Revises: 0004
 Create Date: 2026-12-05
 """
 
-from alembic import op
+from app.adapters.persistence.migration_sql import execute_script
 
 revision = "0005"
 down_revision = "0004"
@@ -35,16 +35,8 @@ DOWNGRADE_SQL = """
 """
 
 
-def _iter_statements(sql: str):
-    for raw in sql.split(";"):
-        stmt = raw.strip()
-        if stmt:
-            yield stmt
-
-
 def upgrade() -> None:
-    for stmt in _iter_statements(UPGRADE_SQL):
-        op.execute(stmt)
+    execute_script(UPGRADE_SQL)
 
 
 def downgrade() -> None:

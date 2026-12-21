@@ -9,7 +9,7 @@ Why: POST /orders 双击/重试会重复建单（ADR-015）。
 相同 key 的重复请求返回第一次创建的订单。
 """
 
-from alembic import op
+from app.adapters.persistence.migration_sql import execute_script
 
 revision = "0003"
 down_revision = "0002"
@@ -28,18 +28,9 @@ ALTER TABLE order_ledger DROP COLUMN IF EXISTS idempotency_key;
 """
 
 
-def _iter_statements(sql: str):
-    for raw in sql.split(";"):
-        stmt = raw.strip()
-        if stmt:
-            yield stmt
-
-
 def upgrade() -> None:
-    for stmt in _iter_statements(UPGRADE_SQL):
-        op.execute(stmt)
+    execute_script(UPGRADE_SQL)
 
 
 def downgrade() -> None:
-    for stmt in _iter_statements(DOWNGRADE_SQL):
-        op.execute(stmt)
+    execute_script(DOWNGRADE_SQL)

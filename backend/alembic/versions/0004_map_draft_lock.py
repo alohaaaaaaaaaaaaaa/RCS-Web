@@ -9,7 +9,7 @@ Why: 两个编辑者同时保存草稿，后写覆盖先写（ADR-008）。
 不匹配返回 409；每次成功保存 +1。
 """
 
-from alembic import op
+from app.adapters.persistence.migration_sql import execute_script
 
 revision = "0004"
 down_revision = "0003"
@@ -25,18 +25,9 @@ ALTER TABLE map_draft DROP COLUMN IF EXISTS lock_version;
 """
 
 
-def _iter_statements(sql: str):
-    for raw in sql.split(";"):
-        stmt = raw.strip()
-        if stmt:
-            yield stmt
-
-
 def upgrade() -> None:
-    for stmt in _iter_statements(UPGRADE_SQL):
-        op.execute(stmt)
+    execute_script(UPGRADE_SQL)
 
 
 def downgrade() -> None:
-    for stmt in _iter_statements(DOWNGRADE_SQL):
-        op.execute(stmt)
+    execute_script(DOWNGRADE_SQL)

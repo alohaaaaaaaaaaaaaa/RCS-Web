@@ -5,7 +5,7 @@ Revises: 0007
 Create Date: 2026-12-06
 """
 
-from alembic import op
+from app.adapters.persistence.migration_sql import execute_script
 
 revision = "0008"
 down_revision = "0007"
@@ -50,15 +50,9 @@ ALTER TABLE IF EXISTS map_asset_legacy RENAME TO map_asset;
 """
 
 
-def _execute_many(sql: str) -> None:
-    for statement in (part.strip() for part in sql.split(";")):
-        if statement:
-            op.execute(statement)
-
-
 def upgrade() -> None:
-    _execute_many(UPGRADE_SQL)
+    execute_script(UPGRADE_SQL)
 
 
 def downgrade() -> None:
-    _execute_many(DOWNGRADE_SQL)
+    execute_script(DOWNGRADE_SQL)

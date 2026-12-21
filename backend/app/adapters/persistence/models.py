@@ -1,6 +1,6 @@
-"""持久层 ORM 模型（SQLAlchemy 2.0，与 alembic/versions/0001 表结构一致）。
+"""持久层 ORM 模型（SQLAlchemy 2.0，对齐 Alembic 最新版本）。
 
-通用类型（Uuid/JSON）+ Python 侧时间默认值：保证单元测试可用 SQLite 跑；生产为 PostgreSQL。
+生产使用 PostgreSQL 的 JSONB 和 bigint identity，SQLite 使用兼容的 JSON 和 INTEGER 主键。
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     String,
@@ -23,7 +24,11 @@ from sqlalchemy import (
     Uuid,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+_JSON = JSON().with_variant(JSONB(), "postgresql")
+_IDENTITY_TYPE = BigInteger().with_variant(Integer(), "sqlite")
 
 
 class Base(DeclarativeBase):
@@ -51,11 +56,11 @@ class Site(Base):
     __tablename__ = "site"
 
     id: Mapped[uuid.UUID] = uuid_pk()
-    code: Mapped[str] = mapped_column(String, unique=True)
-    name: Mapped[str] = mapped_column(String)
-    timezone: Mapped[str] = mapped_column(String, default="Asia/Shanghai")
-    status: Mapped[str] = mapped_column(String, default="pending")
-    agent_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    code: Mapped[str] = mapped_column(Text, unique=True)
+    name: Mapped[str] = mapped_column(Text)
+    timezone: Mapped[str] = mapped_column(Text, default="Asia/Shanghai")
+    status: Mapped[str] = mapped_column(Text, default="pending")
+    agent_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = now_col()
     updated_at: Mapped[datetime] = updated_col()
@@ -67,10 +72,10 @@ class Map(Base):
 
     id: Mapped[uuid.UUID] = uuid_pk()
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
-    code: Mapped[str] = mapped_column(String)
-    name: Mapped[str] = mapped_column(String)
+    code: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
     floor: Mapped[int] = mapped_column(Integer, default=0)
-    status: Mapped[str] = mapped_column(String, default="draft")  # draft|active|archived
+    status: Mapped[str] = mapped_column(Text, default="draft")  # draft|active|archived
     # 内置地图模板：可编辑、可作为新图来源，但不可删除
     is_template: Mapped[bool] = mapped_column(Boolean, default=False)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
@@ -85,9 +90,9 @@ class MapDraft(Base):
     id: Mapped[uuid.UUID] = uuid_pk()
     map_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("map.id", ondelete="CASCADE"))
     revision: Mapped[int] = mapped_column(Integer)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON)  # 编辑器超集模型
-    editor_meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    state: Mapped[str] = mapped_column(String, default="EDITING")
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON)  # 编辑器超集模型
+    editor_meta: Mapped[dict[str, Any]] = mapped_column(_JSON, default=dict)
+    state: Mapped[str] = mapped_column(Text, default="EDITING")
     # EDITING|SUBMITTED|APPROVED|PUBLISHED|REJECTED
     locked_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     lock_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -144,9 +149,9 @@ class MapVersion(Base):
     id: Mapped[uuid.UUID] = uuid_pk()
     map_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("map.id", ondelete="CASCADE"))
     revision: Mapped[int] = mapped_column(Integer)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON)  # 编译后的 kernel PlantModel 结构
-    sha256: Mapped[str] = mapped_column(String)
-    precheck: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON)  # 编译后的 kernel PlantModel 结构
+    sha256: Mapped[str] = mapped_column(Text)
+    precheck: Mapped[dict[str, Any]] = mapped_column(_JSON, default=dict)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = now_col()
 
@@ -166,22 +171,25 @@ PUBLISH_STATES = (
 
 class PublishJob(Base):
     __tablename__ = "publish_job"
-    __table_args__ = (Index("ix_publish_job_state", "site_id", "state"),)
+    __table_args__ = (
+        Index("ix_publish_job_state", "site_id", "state"),
+        Index("ix_publish_job_lease", "state", "lease_expires_at"),
+    )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
     map_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("map_version.id"))
-    state: Mapped[str] = mapped_column(String, default="QUEUED")
-    strategy: Mapped[str] = mapped_column(String, default="static_window")
+    state: Mapped[str] = mapped_column(Text, default="QUEUED")
+    strategy: Mapped[str] = mapped_column(Text, default="static_window")
     requested_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     approved_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     quiesce_started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     kernel_put_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    verify_result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    verify_result: Mapped[dict[str, Any] | None] = mapped_column(_JSON, nullable=True)
     # 发布前从内核读回的模型快照：首次发布没有上一 ACTIVE 版本时用于回滚
-    pre_publish_model: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    pre_publish_model: Mapped[dict[str, Any] | None] = mapped_column(_JSON, nullable=True)
     rollback_to_version_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("map_version.id"), nullable=True
     )
@@ -230,13 +238,15 @@ class OrderLedger(Base):
 
     id: Mapped[uuid.UUID] = uuid_pk()
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
-    kernel_name: Mapped[str] = mapped_column(String, unique=True)
+    kernel_name: Mapped[str] = mapped_column(Text, unique=True)
+    # 空串代表自动选车，NULL 代表迁移前的老记录。
+    requested_vehicle: Mapped[str | None] = mapped_column(String, nullable=True)
     # 幂等键（ADR-015）：site 内唯一，可空；重复请求返回同一订单
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    kind: Mapped[str] = mapped_column(String, default="transport")  # transport|sequence
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
-    state: Mapped[str] = mapped_column(String, default="CREATED")
-    # CREATED|DISPATCHABLE|DISPATCHED|FINISHED|WITHDRAWN|FAILED|RECONCILING
+    kind: Mapped[str] = mapped_column(Text, default="transport")  # transport|sequence
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON)
+    state: Mapped[str] = mapped_column(Text, default="CREATED")
+    # CREATED|DISPATCHABLE|DISPATCHED|FINISHED|WITHDRAWN|FAILED|RECONCILING|WITHDRAWING
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = now_col()
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -246,14 +256,27 @@ class OrderEvent(Base):
     """订单事件（append-only，恢复与回放依据）。"""
 
     __tablename__ = "order_event"
-    __table_args__ = (UniqueConstraint("order_id", "seq"),)
+    __table_args__ = (
+        UniqueConstraint("order_id", "seq"),
+        Index("uq_event_delivery", "site_id", "delivery_cursor", unique=True),
+        Index(
+            "ix_event_pending",
+            "site_id",
+            "id",
+            postgresql_where=text("delivery_cursor IS NULL"),
+            sqlite_where=text("delivery_cursor IS NULL"),
+        ),
+    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # 补拉游标在事务提交可见后分配，event.id 仍是 webhook 的去重标识。
+    delivery_cursor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    id: Mapped[int] = mapped_column(_IDENTITY_TYPE, Identity(always=True), primary_key=True)
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("order_ledger.id", ondelete="CASCADE"))
     seq: Mapped[int] = mapped_column(Integer)
-    event_type: Mapped[str] = mapped_column(String)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    event_type: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON, default=dict)
     occurred_at: Mapped[datetime] = now_col()
 
 
@@ -265,8 +288,8 @@ class OrderTemplate(Base):
 
     id: Mapped[uuid.UUID] = uuid_pk()
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
-    name: Mapped[str] = mapped_column(String)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    name: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = now_col()
 
@@ -292,14 +315,14 @@ class Alarm(Base):
 
     id: Mapped[uuid.UUID] = uuid_pk()
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
-    severity: Mapped[str] = mapped_column(String, default="warning")  # info|warning|critical
-    source: Mapped[str] = mapped_column(String)  # kernel|bff|agent|bridge
-    code: Mapped[str] = mapped_column(String)
-    title: Mapped[str] = mapped_column(String)
-    detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    severity: Mapped[str] = mapped_column(Text, default="warning")  # info|warning|critical
+    source: Mapped[str] = mapped_column(Text)  # kernel|bff|agent|bridge
+    code: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    detail: Mapped[dict[str, Any]] = mapped_column(_JSON, default=dict)
     # 去重键独立成列：可索引、可做唯一约束（JSON 里的 key 既扫全表也拦不住并发重复）
     dedup_key: Mapped[str] = mapped_column(String, default="", server_default="")
-    status: Mapped[str] = mapped_column(String, default="open")  # open|acked|resolved
+    status: Mapped[str] = mapped_column(Text, default="open")  # open|acked|resolved
     acked_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = now_col()
@@ -308,17 +331,18 @@ class Alarm(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_log"
+    __table_args__ = (Index("ix_audit_log_time", "site_id", text("created_at DESC")),)
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_IDENTITY_TYPE, Identity(always=True), primary_key=True)
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
     actor: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    action: Mapped[str] = mapped_column(String)
-    target_type: Mapped[str] = mapped_column(String)
-    target_id: Mapped[str] = mapped_column(String)
-    before: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    after: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    reason: Mapped[str] = mapped_column(String, default="")
-    ip: Mapped[str | None] = mapped_column(String, nullable=True)
+    action: Mapped[str] = mapped_column(Text)
+    target_type: Mapped[str] = mapped_column(Text)
+    target_id: Mapped[str] = mapped_column(Text)
+    before: Mapped[dict[str, Any] | None] = mapped_column(_JSON, nullable=True)
+    after: Mapped[dict[str, Any] | None] = mapped_column(_JSON, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    ip: Mapped[str | None] = mapped_column(Text, nullable=True)
     ok: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = now_col()
 
@@ -329,17 +353,17 @@ class ApprovalRequest(Base):
 
     id: Mapped[uuid.UUID] = uuid_pk()
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
-    action: Mapped[str] = mapped_column(String)
-    target_type: Mapped[str] = mapped_column(String)
+    action: Mapped[str] = mapped_column(Text)
+    target_type: Mapped[str] = mapped_column(Text)
     target_id: Mapped[uuid.UUID] = mapped_column(Uuid)
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    status: Mapped[str] = mapped_column(String, default="pending")
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON, default=dict)
+    status: Mapped[str] = mapped_column(Text, default="pending")
     # pending|approved|rejected|expired
     requested_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     decided_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id"), nullable=True
     )
-    reason: Mapped[str] = mapped_column(String, default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = now_col()
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -349,13 +373,22 @@ class SyncOutbox(Base):
     """现场→中心上行队列（断网不丢）。"""
 
     __tablename__ = "sync_outbox"
-    __table_args__ = (UniqueConstraint("site_id", "seq"),)
+    __table_args__ = (
+        UniqueConstraint("site_id", "seq"),
+        Index(
+            "ix_sync_outbox_pending",
+            "site_id",
+            "sent_at",
+            postgresql_where=text("sent_at IS NULL"),
+            sqlite_where=text("sent_at IS NULL"),
+        ),
+    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_IDENTITY_TYPE, Identity(always=True), primary_key=True)
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("site.id", ondelete="CASCADE"))
-    seq: Mapped[int] = mapped_column(Integer)
-    type: Mapped[str] = mapped_column(String)  # heartbeat|stats|alarm|audit
-    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    seq: Mapped[int] = mapped_column(BigInteger)
+    type: Mapped[str] = mapped_column(Text)  # heartbeat|stats|alarm|audit
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON, default=dict)
     created_at: Mapped[datetime] = now_col()
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -366,7 +399,7 @@ class SyncCheckpoint(Base):
     site_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("site.id", ondelete="CASCADE"), primary_key=True
     )
-    last_seq: Mapped[int] = mapped_column(Integer, default=0)
+    last_seq: Mapped[int] = mapped_column(BigInteger, default=0)
     updated_at: Mapped[datetime] = updated_col()
 
 
@@ -376,12 +409,12 @@ class User(Base):
     __tablename__ = "users"
 
     id: Mapped[uuid.UUID] = uuid_pk()
-    username: Mapped[str] = mapped_column(String, unique=True)
-    display_name: Mapped[str] = mapped_column(String, default="")
-    password_hash: Mapped[str | None] = mapped_column(String, nullable=True)
-    email: Mapped[str | None] = mapped_column(String, nullable=True)
-    status: Mapped[str] = mapped_column(String, default="active")
-    sso_sub: Mapped[str | None] = mapped_column(String, nullable=True)
+    username: Mapped[str] = mapped_column(Text, unique=True)
+    display_name: Mapped[str] = mapped_column(Text, default="")
+    password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    email: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, default="active")
+    sso_sub: Mapped[str | None] = mapped_column(Text, nullable=True)
     editor_mode: Mapped[str] = mapped_column(String, default="simple")
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = now_col()
@@ -391,17 +424,17 @@ class Role(Base):
     __tablename__ = "role"
 
     id: Mapped[uuid.UUID] = uuid_pk()
-    code: Mapped[str] = mapped_column(String, unique=True)
-    name: Mapped[str] = mapped_column(String)
-    description: Mapped[str] = mapped_column(String, default="")
+    code: Mapped[str] = mapped_column(Text, unique=True)
+    name: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text, default="")
 
 
 class Permission(Base):
     __tablename__ = "permission"
 
-    code: Mapped[str] = mapped_column(String, primary_key=True)  # 例: map:publish
-    name: Mapped[str] = mapped_column(String)
-    description: Mapped[str] = mapped_column(String, default="")
+    code: Mapped[str] = mapped_column(Text, primary_key=True)  # 例: map:publish
+    name: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text, default="")
 
 
 class UserRole(Base):
@@ -435,4 +468,4 @@ class UserSiteScope(Base):
     site_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("site.id", ondelete="CASCADE"), primary_key=True
     )
-    scope_type: Mapped[str] = mapped_column(String, default="site")
+    scope_type: Mapped[str] = mapped_column(Text, default="site")
