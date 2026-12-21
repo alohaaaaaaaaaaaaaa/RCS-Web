@@ -116,6 +116,7 @@ services:
     restart: unless-stopped
     environment:
       RCS_DEMO: "${RCS_DEMO:-false}"
+      OPENTCS_SEED_MODEL: "${OPENTCS_SEED_MODEL:-sample}"
       OPENTCS_AUTO_ENABLE_DRIVERS: "${OPENTCS_AUTO_ENABLE_DRIVERS:-}"
       OPENTCS_AUTO_PARK: "${OPENTCS_AUTO_PARK:-}"
       OPENTCS_AUTO_RECHARGE: "${OPENTCS_AUTO_RECHARGE:-}"

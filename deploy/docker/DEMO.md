@@ -17,7 +17,7 @@ Caddy certificates and the built images are not reset.
 ## One-command install
 
 ```bash
-./install.sh                    # clean site: empty database, setup wizard
+./install.sh                    # new site with a sample map and setup wizard
 ./install.sh --demo             # replace demo data with the bundled snapshot
 ./install.sh --demo --reset     # public demo: also reset every day at 04:00
 ```

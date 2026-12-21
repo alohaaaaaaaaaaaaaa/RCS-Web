@@ -19,7 +19,7 @@ MQTT_KEYSTORE_PASSWORD="${OPENTCS_KERNEL_MQTT_KEYSTORE_PASSWORD:-}"
 
 cd "$HOME_DIR"
 
-# Site installs start empty. Demo mode only seeds an uninitialized volume.
+# Seed new volumes only. Existing sites keep the published model.
 DEMO=${RCS_DEMO:-false}
 AUTO_DRIVERS=${OPENTCS_AUTO_ENABLE_DRIVERS:-$DEMO}
 AUTO_PARK=${OPENTCS_AUTO_PARK:-$DEMO}
@@ -28,8 +28,15 @@ for setting in "$DEMO" "$AUTO_DRIVERS" "$AUTO_PARK" "$AUTO_RECHARGE" "$MQTT_ENCR
   case "$setting" in true|false) ;; *) echo "Expected true or false for kernel flags" >&2; exit 1 ;; esac
 done
 if [ ! -e data/model.xml ]; then
-  seed=Empty.xml
-  if [ "$DEMO" = true ]; then seed=Demo-01.xml; fi
+  if [ "$DEMO" = true ]; then
+    seed=Demo-01.xml
+  else
+    case "${OPENTCS_SEED_MODEL:-sample}" in
+      sample) seed=Site.xml ;;
+      empty) seed=Empty.xml ;;
+      *) echo "OPENTCS_SEED_MODEL must be sample or empty" >&2; exit 1 ;;
+    esac
+  fi
   cp "seed/$seed" data/model.xml.tmp
   mv data/model.xml.tmp data/model.xml
 fi

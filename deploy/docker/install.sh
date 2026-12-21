@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install RCS-Web on a Docker host.
 #
-#   ./install.sh                    empty site with an administrator setup wizard
+#   ./install.sh                    site with a sample map and administrator setup
 #   ./install.sh --demo             restore the demo seed, replacing demo data
 #   ./install.sh --demo --reset     also install the daily demo reset timer
 #   ./install.sh --domain NAME      enable HTTPS for a DNS name

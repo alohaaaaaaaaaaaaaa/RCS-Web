@@ -5,7 +5,7 @@
 #   OPENTCS_DIST  kernel 发行版目录（installDist 产物，含 startKernel.sh/lib/config）
 #   KERNEL_HOME   运行目录（默认 $HOME/rcs-web/kernel；首次自动初始化）
 #   KERNEL_PORT   Web API 端口（默认 18080）
-#   SEED_MODEL    首次初始化用的地图 xml（默认 deploy/kernel/seed/Empty.xml）
+#   SEED_MODEL    首次初始化用的地图 XML（默认采用去除示例车辆的 Demo-01）
 #   BRIDGE_JAR    可选：桥接适配器 jar 路径（放到 lib/openTCS-extensions/）
 set -e
 umask 077
@@ -14,7 +14,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DIST=${OPENTCS_DIST:-$REPO_ROOT/kernel}
 HOME_DIR=${KERNEL_HOME:-$HOME/rcs-web/kernel}
 PORT=${KERNEL_PORT:-18080}
-SEED=${SEED_MODEL:-$REPO_ROOT/deploy/kernel/seed/Empty.xml}
+SEED_DIR="$REPO_ROOT/deploy/kernel/seed"
 JAR=${BRIDGE_JAR:-}
 
 if [ ! -d "$DIST/lib" ]; then
@@ -69,9 +69,15 @@ mv "$HOME_DIR/config/opentcs-kernel.properties.tmp" "$HOME_DIR/config/opentcs-ke
 if [ -f "$JAR" ]; then cp "$JAR" "$HOME_DIR/lib/openTCS-extensions/"; fi
 
 # 首次种子模型（不覆盖已有）
-if [ ! -f "$HOME_DIR/data/model.xml" ] && [ -f "$SEED" ]; then
-  echo "[kernel] seeding model from $SEED"
-  cp "$SEED" "$HOME_DIR/data/model.xml"
+if [ ! -e "$HOME_DIR/data/model.xml" ]; then
+  if [ -n "${SEED_MODEL:-}" ]; then
+    echo "[kernel] seeding model from $SEED_MODEL"
+    cp "$SEED_MODEL" "$HOME_DIR/data/model.xml.tmp"
+  else
+    echo "[kernel] seeding Demo-01 without vehicles"
+    sed -f "$SEED_DIR/site-model.sed" "$SEED_DIR/Demo-01.xml" > "$HOME_DIR/data/model.xml.tmp"
+  fi
+  mv "$HOME_DIR/data/model.xml.tmp" "$HOME_DIR/data/model.xml"
 fi
 
 cd "$HOME_DIR"

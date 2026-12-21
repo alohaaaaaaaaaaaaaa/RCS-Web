@@ -37,7 +37,9 @@ FILES = (
     "deploy/native/package_native.py",
     "deploy/kernel/config/logging.config",
     "deploy/kernel/config/opentcs-kernel.properties",
+    "deploy/kernel/seed/Demo-01.xml",
     "deploy/kernel/seed/Empty.xml",
+    "deploy/kernel/seed/site-model.sed",
 )
 SOURCE_TREES = {
     "backend/app": {".py"},

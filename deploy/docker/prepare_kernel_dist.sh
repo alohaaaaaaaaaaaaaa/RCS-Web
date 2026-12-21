@@ -81,7 +81,9 @@ mv "$work/dist" "$OUT"
 echo "[kernel-dist] applying config overlay"
 cp "$REPO_ROOT/deploy/kernel/config/opentcs-kernel.properties" "$OUT/config/"
 cp "$REPO_ROOT/deploy/kernel/config/logging.config" "$OUT/config/"
-cp "$REPO_ROOT/deploy/kernel/seed/Empty.xml" "$REPO_ROOT/deploy/kernel/seed/Demo-01.xml" "$OUT/seed/"
+seed_dir="$REPO_ROOT/deploy/kernel/seed"
+cp "$seed_dir/Empty.xml" "$seed_dir/Demo-01.xml" "$OUT/seed/"
+sed -f "$seed_dir/site-model.sed" "$OUT/seed/Demo-01.xml" > "$OUT/seed/Site.xml"
 # VDA5050 适配器 jar：本地构建产物（如有）一并带走；官方发行包含则跳过
 VDA_JAR=$(find "$REPO_ROOT/deploy" -name 'opentcs-commadapter-vda5050*.jar' 2>/dev/null | head -1)
 if [ -n "$VDA_JAR" ] && ! find "$OUT/lib" -name 'opentcs-commadapter-vda5050*.jar' | grep -q .; then
