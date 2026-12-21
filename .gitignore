@@ -31,21 +31,21 @@ backend/dev.db
 web/test-results/
 web/playwright-report/
 *.tsbuildinfo
-# ²âÊÔÖ¤ÊéË½Ô¿£¨ÏÖ³¡ÓÃ gen_test_certs.sh ×Ô¼ºÉú³É£©
+# æµ‹è¯•è¯ä¹¦ç§é’¥ï¼ˆç°åœºç”¨ gen_test_certs.sh è‡ªå·±ç”Ÿæˆï¼‰
 deploy/native/certs/
 
-# ¿ª·¢µ÷ÊÔÑéÖ¤½Å±¾£¨»·¾³Ïà¹Ø£¬Ôİ²»ÉÏ´«£©
+# å¼€å‘è°ƒè¯•éªŒè¯è„šæœ¬ï¼ˆç¯å¢ƒç›¸å…³ï¼Œæš‚ä¸ä¸Šä¼ ï¼‰
 spike/
 
-# ÑİÊ¾½ØÍ¼
+# æ¼”ç¤ºæˆªå›¾
 screenshots/
-# ÎÄµµÔİ²»ÉÏ´«£¨ºóĞø°´Ğè git add -f Ö¸¶¨ÎÄ¼ş£©
+# æ–‡æ¡£æš‚ä¸ä¸Šä¼ ï¼ˆåç»­æŒ‰éœ€ git add -f æŒ‡å®šæ–‡ä»¶ï¼‰
 docs/
-# ÈÕÖ¾/±¸·İ/Ò»´ÎĞÔµ÷ÊÔ½Å±¾
+# æ—¥å¿—/å¤‡ä»½/ä¸€æ¬¡æ€§è°ƒè¯•è„šæœ¬
 *.log
 *.bak
 backend/data/
-# ±¾µØ¿ª·¢¹¤¾ß£¨impeccable skill ÓëÔËĞĞÊ±£©
+# æœ¬åœ°å¼€å‘å·¥å…·ï¼ˆimpeccable skill ä¸è¿è¡Œæ—¶ï¼‰
 .dsh/
 .impeccable/
 .vendor-impeccable/

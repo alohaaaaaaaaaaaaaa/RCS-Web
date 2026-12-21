@@ -61,7 +61,7 @@ if [ ! -f "$CERTS/truststore.p12" ]; then
       -keystore "$CERTS/truststore.p12" -storetype PKCS12 -storepass "$TRUST_PASS"
   else
     docker run --rm -v "$CERTS:/certs" --entrypoint /opt/java/openjdk/bin/keytool \
-      rcs-web/kernel:latest -importcert -noprompt -alias mqtt-ca -file /certs/ca.crt \
+      "${IMAGE_PREFIX:-rcs-web}/kernel:${IMAGE_TAG:-latest}" -importcert -noprompt -alias mqtt-ca -file /certs/ca.crt \
       -keystore /certs/truststore.p12 -storetype PKCS12 -storepass "$TRUST_PASS"
   fi
 fi

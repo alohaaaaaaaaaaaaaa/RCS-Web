@@ -131,6 +131,7 @@ const mapCtl = {
 let es: EventSource | null = null
 let resizeObserver: ResizeObserver | null = null
 let sseRetryTimer: number | null = null
+let sseRetryDelay = 1500
 let clockTimer: number | null = null
 let sseConnecting = false
 let leavingPage = false
@@ -870,14 +871,14 @@ function hoverText(sel: MapSelection): { text: string; sub?: string } {
   return { text: sel.name, sub: t('monitor.pointType') }
 }
 
-const LAYER_ITEMS: { key: keyof MapLayers; label: string }[] = [
+const LAYER_ITEMS = computed<{ key: keyof MapLayers; label: string }[]>(() => [
   { key: 'vehicleLabels', label: t('monitor.layer.vehicleLabels') },
   { key: 'locationLabels', label: t('monitor.layer.locationLabels') },
   { key: 'pointNames', label: t('monitor.layer.pointNames') },
   { key: 'directions', label: t('monitor.layer.directions') },
   { key: 'blocks', label: t('monitor.layer.blocks') },
   { key: 'envelopes', label: t('monitor.layer.envelopes') },
-]
+])
 
 function previewDest(name: string | null) {
   renderer?.setPreviewDest(name ?? (dest.value || null))
@@ -970,10 +971,13 @@ function closeRealtime() {
 
 function scheduleSseReconnect() {
   if (leavingPage || sseRetryTimer !== null || !loggedIn.value) return
+  // 指数退避 + 抖动（1.5s → 30s 封顶），避免断线时每 1.5s 反复换票据
+  const delay = sseRetryDelay + Math.floor(Math.random() * 500)
   sseRetryTimer = window.setTimeout(() => {
     sseRetryTimer = null
     if (!leavingPage && loggedIn.value) void connectSse()
-  }, 1500)
+  }, delay)
+  sseRetryDelay = Math.min(sseRetryDelay * 2, 30000)
 }
 
 async function connectSse() {
@@ -1008,6 +1012,7 @@ async function connectSse() {
   source.addEventListener('/events/transportOrders', (e) => handleEvent(e as MessageEvent))
   source.onopen = () => {
     if (es === source) {
+      sseRetryDelay = 1500 // 连上了就重置退避
       connState.value = 'live'
       connDetail.value = ''
     }

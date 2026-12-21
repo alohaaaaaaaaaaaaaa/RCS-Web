@@ -39,7 +39,10 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-COMPOSE_FILES="-f docker-compose.yml -f docker-compose.mqtt-secure.yml"
+COMPOSE_FILES="-f docker-compose.yml"
+if [ -f mqtt-secure/passwd ] && [ -f mqtt-secure/certs/server.key ]; then
+  COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.mqtt-secure.yml"
+fi
 if [ "${MINIO_TLS:-false}" = "true" ] || [ -f minio-tls/certs/ca.crt ]; then
   COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.minio-tls.yml"
 fi

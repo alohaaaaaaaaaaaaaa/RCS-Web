@@ -4,6 +4,7 @@ FROM eclipse-temurin:21-jre
 ARG KERNEL_DIST=build/kernel-dist
 
 # 基础镜像已占用 UID 1000（ubuntu），不要写死 -u 1000，否则构建失败
+RUN apt-get update && apt-get install -y --no-install-recommends wget && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -s /bin/sh opentcs
 WORKDIR /opt/opentcs-kernel
 COPY --chown=opentcs:opentcs ${KERNEL_DIST}/ ./

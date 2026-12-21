@@ -23,9 +23,13 @@ check() {
   fi
 }
 
-check "MinIO server" minio-tls/certs/public.crt
-check "MQTT server" mqtt-secure/certs/server.crt
-check "MQTT client" mqtt-secure/certs/client.crt
+if [ -f minio-tls/certs/public.crt ]; then check "MinIO server" minio-tls/certs/public.crt; else echo "SKIP     MinIO TLS not configured"; fi
+if [ -f mqtt-secure/certs/server.crt ]; then
+  check "MQTT server" mqtt-secure/certs/server.crt
+  check "MQTT client" mqtt-secure/certs/client.crt
+else
+  echo "SKIP     MQTT TLS not configured"
+fi
 if [ -n "${WEB_TLS_CERT:-}" ]; then
   check "Web TLS" "$WEB_TLS_CERT"
 fi
