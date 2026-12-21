@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import tempfile
@@ -83,14 +84,18 @@ def assemble(stage: Path, kernel: Path | None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="local")
+    parser.add_argument("--version", help="Override the version from web/package.json")
     parser.add_argument("--platform", choices=["win-x64", "linux-x64"], required=True)
     parser.add_argument("--kernel-dist", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", args.version):
+    version = args.version
+    if version is None:
+        metadata = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
+        version = metadata.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version):
         parser.error("Invalid version")
-    name = "rcs-web-" + args.version
+    name = "rcs-web-" + version
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / name

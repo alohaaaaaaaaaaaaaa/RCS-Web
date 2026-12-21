@@ -7,14 +7,19 @@ set -eu
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DOCKER_DIR="$REPO_ROOT/deploy/docker"
 OUT_DIR="$DOCKER_DIR/dist"
-export IMAGE_PREFIX=rcs-web IMAGE_TAG="${IMAGE_TAG:-local}"
+if [ -z "${IMAGE_TAG:-}" ]; then
+  version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$REPO_ROOT/backend/pyproject.toml")
+  [ -n "$version" ] || { echo "Missing backend project version" >&2; exit 1; }
+  IMAGE_TAG="v$version"
+fi
+export IMAGE_PREFIX=rcs-web IMAGE_TAG
 TAG=$IMAGE_TAG
 export MINIO_IMAGE="${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}"
 
 echo "== 1) 组装 kernel 发行目录（需要 OPENTCS_DIST 或 OPENTCS_RELEASE_URL）=="
 sh "$DOCKER_DIR/prepare_kernel_dist.sh"
 
-echo "== 2) 构建镜像（tag=$TAG）=="
+echo "== 2) 构建镜像（tag=${TAG}）=="
 cd "$REPO_ROOT"
 docker compose --env-file /dev/null -f deploy/docker/docker-compose.yml pull db minio mqtt
 docker compose --env-file /dev/null -f deploy/docker/docker-compose.yml build \

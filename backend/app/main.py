@@ -10,13 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import tomllib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
+
+with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as project:
+    APP_VERSION: str = tomllib.load(project)["project"]["version"]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -246,7 +251,7 @@ async def _heartbeat_loop() -> None:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="RCS-Web", version="1.0.8", lifespan=lifespan)
+    app = FastAPI(title="RCS-Web", version=APP_VERSION, lifespan=lifespan)
 
     # 请求 ID（纯 ASGI，不缓冲响应，兼容 SSE）
     from app.core.request_context import RequestContextMiddleware
@@ -359,8 +364,6 @@ def create_app() -> FastAPI:
 
     # 单进程部署：托管前端构建产物（/api/* 已在上方注册，不会冲突）
     if settings.serve_static:
-        from pathlib import Path
-
         from app.core.spa_static import SPAStaticFiles
 
         dist = Path(settings.web_dist) if settings.web_dist else (
