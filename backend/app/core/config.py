@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     # 桥接适配器共享密钥（空 = 不校验）
     bridge_token: str = ""
 
-    # 发布是否需要双人审批（产品默认开；本地演示可关）
+    # 发布是否需要审批（产品默认开；本地演示可关）
     require_publish_approval: bool = False
 
     # 多现场：现场上报中心（site 模式）与中心接收（center 模式）

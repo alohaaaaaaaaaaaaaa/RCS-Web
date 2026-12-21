@@ -32,6 +32,6 @@ EXT
     -CAcreateserial -out "$CERTS/public.crt" -days 3650 -sha256 -extfile "$CERTS/server.ext"
 fi
 
-chmod 644 "$CERTS/ca.crt" "$CERTS/public.crt" "$CERTS/private.key" 2>/dev/null || true
-chmod 600 "$CERTS/ca.key" 2>/dev/null || true
+chmod 644 "$CERTS/ca.crt" "$CERTS/public.crt" 2>/dev/null || true
+chmod 600 "$CERTS/private.key" "$CERTS/ca.key" 2>/dev/null || true
 echo "MinIO TLS material ready: $CERTS/{ca.crt,public.crt,private.key}"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -69,7 +70,9 @@ async def agent_heartbeat(
     x_agent_token: str | None = Header(default=None),
 ) -> dict:
     settings = get_settings()
-    if x_agent_token != settings.agent_token:
+    if not x_agent_token or not secrets.compare_digest(
+        x_agent_token.encode("utf-8"), settings.agent_token.encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="invalid agent token")
 
     try:

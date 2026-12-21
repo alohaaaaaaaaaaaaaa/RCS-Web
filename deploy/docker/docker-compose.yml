@@ -59,6 +59,7 @@ services:
       - ./config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - mqttdata:/mosquitto/data
     ports:
+      # 只在 loopback 发布；.env.example 的 MQTT_PORT 自带 127.0.0.1: 前缀
       - "${MQTT_PORT:-1883}:1883"
 
   vda-sim:

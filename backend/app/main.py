@@ -65,6 +65,15 @@ async def lifespan(app: FastAPI):
             "SECRET_KEY is missing/default/too short. Set a random SECRET_KEY, "
             "e.g. openssl rand -hex 32"
         )
+    # AGENT_TOKEN 是现场↔中心之间的共享密钥：默认值/空值一律拒绝启动，避免"默认口令"上线。
+    insecure_agent_tokens = {"dev-agent-token", "change-me", "change-me-agent-token"}
+    if not settings.debug and (
+        not settings.agent_token or settings.agent_token in insecure_agent_tokens
+    ):
+        raise RuntimeError(
+            "AGENT_TOKEN is missing/default. Set a random AGENT_TOKEN, "
+            "e.g. openssl rand -hex 24"
+        )
     if not settings.bootstrap_token:
         logger.warning(
             "BOOTSTRAP_TOKEN is empty: first-run bootstrap is open to anyone who can "

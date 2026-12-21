@@ -66,8 +66,19 @@ if [ ! -f "$CERTS/truststore.p12" ]; then
   fi
 fi
 
-chmod 644 "$DIR/passwd" "$CERTS/ca.crt" "$CERTS/server.crt" "$CERTS/server.key" "$CERTS/client.crt" "$CERTS/client.key" "$CERTS/client.p12" "$CERTS/truststore.p12" 2>/dev/null || true
+# 私钥/口令只给需要读它的容器用户：
+#   mosquitto (1883) 读 server.key / passwd；kernel (1001) 读 client.p12 / truststore.p12
+chmod 644 "$CERTS/ca.crt" "$CERTS/server.crt" "$CERTS/client.crt" 2>/dev/null || true
+chmod 600 "$CERTS/server.key" "$CERTS/client.key" "$CERTS/client.p12" "$CERTS/truststore.p12" "$DIR/passwd" 2>/dev/null || true
 chmod 600 "$CERTS/ca.key" 2>/dev/null || true
+if [ "$(id -u)" = "0" ]; then
+  chown 1883:1883 "$DIR/passwd" "$CERTS/server.key" 2>/dev/null || true
+  chown 1001:1001 "$CERTS/client.p12" "$CERTS/truststore.p12" 2>/dev/null || true
+else
+  echo "WARNING: 未以 root 运行；请执行以下命令，否则容器读不到密钥：" >&2
+  echo "  sudo chown 1883:1883 '$DIR/passwd' '$CERTS/server.key'" >&2
+  echo "  sudo chown 1001:1001 '$CERTS/client.p12' '$CERTS/truststore.p12'" >&2
+fi
 echo "secure MQTT material ready:"
 echo "  username: $USERNAME"
 echo "  password: $PASSWORD"

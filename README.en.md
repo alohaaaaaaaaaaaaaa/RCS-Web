@@ -119,9 +119,9 @@ Map editing is isolated from live operations; changes go through a complete publ
 
 ### 3.6 Approvals
 
-High-risk operations support dual approval; they execute only after approval.
+High-risk operations support approval; they execute only after approval.
 
-- Approval policies can be configured for high-risk operations such as map publishing
+- Approval can be enabled for high-risk operations such as map publishing
 - Approval status and results are recorded
 - The operation does not execute until approved
 

@@ -1,4 +1,4 @@
-"""审批流服务（M4）：发布等危险操作的双人审批。"""
+"""审批流服务（M4）：发布等危险操作的审批。"""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class ApprovalService:
         req = await self._get(approval_id)
         self._check_pending(req)
         if req.requested_by == approver:
-            raise ApprovalError("不能审批自己发起的请求（双人审批）")
+            raise ApprovalError("不能审批自己发起的请求")
         req.status = "approved"
         req.decided_by = approver
         req.decided_at = datetime.now(UTC)

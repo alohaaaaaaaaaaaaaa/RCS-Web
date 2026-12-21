@@ -36,7 +36,7 @@ async def test_self_approval_rejected(session: AsyncSession) -> None:
     site, u1, _ = await setup(session)
     svc = ApprovalService(session)
     req = await svc.request(site.id, "map.publish", "map_version", uuid.uuid4(), u1.id)
-    with pytest.raises(ApprovalError, match="双人审批"):
+    with pytest.raises(ApprovalError, match="不能审批自己发起的请求"):
         await svc.approve(req.id, u1.id)
 
 
