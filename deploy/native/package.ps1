@@ -1,7 +1,7 @@
 # 构建 Windows 交付包：dist\rcs-web-<version>-win-x64.zip
-# 用法：powershell -ExecutionPolicy Bypass -File deploy\native\package.ps1 [-Version 1.0.6] [-KernelDist D:\opentcs-dist]
+# 用法：powershell -ExecutionPolicy Bypass -File deploy\native\package.ps1 [-Version 1.0.7] [-KernelDist D:\opentcs-dist]
 param(
-  [string]$Version = "1.0.6",
+  [string]$Version = "1.0.7",
   [string]$KernelDist = ""
 )
 
