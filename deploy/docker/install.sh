@@ -2,7 +2,7 @@
 # Install RCS-Web on a Docker host.
 #
 #   ./install.sh                    empty site with an administrator setup wizard
-#   ./install.sh --demo             demo with simulated vehicles
+#   ./install.sh --demo             restore the demo seed, replacing demo data
 #   ./install.sh --demo --reset     also install the daily demo reset timer
 #   ./install.sh --domain NAME      enable HTTPS for a DNS name
 #   ./install.sh --source           always build the checked-out code
@@ -15,11 +15,12 @@ umask 077
 fail() { echo "[install] $*" >&2; exit 1; }
 MODE=auto
 DEMO=0
+RESTORE_DEMO=0
 RESET=0
 DOMAIN=${DEMO_DOMAIN:-}
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --demo) DEMO=1 ;;
+    --demo) DEMO=1; RESTORE_DEMO=1 ;;
     --prebuilt|--source)
       [ "$MODE" = auto ] || fail "Choose one of --prebuilt and --source"
       MODE=${1#--} ;;
@@ -190,15 +191,10 @@ for _ in $(seq 1 60); do
 done
 [ "$ready" -eq 1 ] || fail "API unavailable. Check docker compose logs backend web"
 
-if [ "$DEMO" -eq 1 ]; then
-  # Retrying an install must not discard orders, users or changes to the demo.
-  populated=$(compose exec -T db psql -XAtq -U opentcs -d opentcs -v ON_ERROR_STOP=1 \
-    -c 'SELECT EXISTS (SELECT FROM users) OR EXISTS (SELECT FROM site)')
-  case "$populated" in
-    f) DEMO_SNAPSHOT_DIR="$PWD/demo-seed" ./demo-reset.sh ;;
-    t) echo "[install] keeping existing demo data" ;;
-    *) fail "Could not confirm the database is empty. Skipping demo restore." ;;
-  esac
+if [ "$RESTORE_DEMO" -eq 1 ]; then
+  # Only an explicit --demo replaces data. The saved profile alone is not enough.
+  echo "[install] replacing demo data with the bundled snapshot"
+  DEMO_SNAPSHOT_DIR="$PWD/demo-seed" ./demo-reset.sh
 fi
 
 if [ "$RESET" -eq 1 ]; then
@@ -244,7 +240,7 @@ else
 fi
 if [ "$DEMO" -eq 1 ]; then
   echo "Demo access is shared. Use simulated vehicles and test data only."
-  if [ "$populated" = f ]; then echo "Demo login: admin / admin123"; fi
+  if [ "$RESTORE_DEMO" -eq 1 ]; then echo "Demo login: admin / admin123"; fi
 elif [ "$(compose exec -T db psql -XAtq -U opentcs -d opentcs -c 'SELECT EXISTS (SELECT FROM users)')" = f ]; then
   echo "Create the first administrator in the setup wizard."
   if [ -t 1 ] && [ "${CI:-}" != true ]; then

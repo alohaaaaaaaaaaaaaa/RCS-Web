@@ -18,7 +18,7 @@ Caddy certificates and the built images are not reset.
 
 ```bash
 ./install.sh                    # clean site: empty database, setup wizard
-./install.sh --demo             # load the demo seed, start vda + center
+./install.sh --demo             # replace demo data with the bundled snapshot
 ./install.sh --demo --reset     # public demo: also reset every day at 04:00
 ```
 
@@ -27,8 +27,10 @@ clients in the host firewall and cloud security group. For HTTPS, point a DNS
 name at the server and run `./install.sh --demo --domain demo.example.com`.
 
 The demo account is public. Use only simulated vehicles and test data.
-Reinstalling keeps existing data. The optional daily reset requires
-`RCS_DEMO=true` and replaces the database and device state with the demo seed.
+Every explicit `--demo` install restores the bundled snapshot, including maps,
+accounts, orders and device state. To restart an existing demo and keep its
+changes, run `./install.sh` without `--demo` or restart its containers.
+The optional `--reset` flag also schedules a daily restore.
 
 The installer looks for images matching a clean GitHub checkout and builds
 from source if needed. Use `--source` to force a build. To use a specific
