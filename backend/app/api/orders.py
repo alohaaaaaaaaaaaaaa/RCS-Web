@@ -602,7 +602,11 @@ async def list_order_history(
     if status in _LIST_STATES:
         stmt = stmt.where(OrderLedger.state.in_(_LIST_STATES[status]))
     if before:
-        stmt = stmt.where(OrderLedger.created_at < datetime.fromisoformat(before))
+        try:
+            before_dt = datetime.fromisoformat(before)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="before 不是合法的 ISO 时间") from e
+        stmt = stmt.where(OrderLedger.created_at < before_dt)
     fetch = limit * 4 if q else limit + 1
     stmt = stmt.order_by(OrderLedger.created_at.desc()).limit(fetch)
     rows = list((await session.execute(stmt)).scalars())

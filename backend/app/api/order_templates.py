@@ -120,7 +120,11 @@ async def batch_create(
     site_id = await _site_id(session)
     orders = body.orders
     if body.template_id:
-        tpl = await session.get(OrderTemplate, uuid.UUID(body.template_id))
+        try:
+            template_uuid = uuid.UUID(body.template_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="template_id 不是合法的 UUID") from e
+        tpl = await session.get(OrderTemplate, template_uuid)
         if tpl is None:
             raise HTTPException(status_code=404, detail="模板不存在")
         orders = [dict(tpl.payload)]

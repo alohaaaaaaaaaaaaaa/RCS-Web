@@ -58,6 +58,11 @@ async def create_map(
     _perm: Annotated[User, Depends(require_permission("map:edit"))],
 ):
     svc = MapService(session)
+    from app.core.site_context import resolve_site_or_none
+
+    current_site = await resolve_site_or_none(session)
+    if current_site is not None and current_site.id != body.site_id:
+        raise HTTPException(status_code=403, detail="site_id 与当前站点不一致")
     m = await svc.create_map(body.site_id, body.code, body.name)
 
     from app.application.audit.service import AuditService

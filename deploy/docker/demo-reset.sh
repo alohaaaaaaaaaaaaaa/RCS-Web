@@ -20,6 +20,9 @@ PROJECT=$(demo_project)
 MINIO_VOLUME="${PROJECT}_miniodata"
 KERNEL_VOLUME="${PROJECT}_kerneldata"
 MQTT_VOLUME="${PROJECT}_mqttdata"
+if [ -z "${MINIO_BUCKET:-}" ] && [ -f .env ]; then
+  MINIO_BUCKET=$(sed -n 's/^MINIO_BUCKET=//p' .env | tail -1)
+fi
 MINIO_BUCKET="${MINIO_BUCKET:-rcs-assets}"
 DB_USER="${POSTGRES_USER:-opentcs}"
 DB_NAME="${POSTGRES_DB:-opentcs}"

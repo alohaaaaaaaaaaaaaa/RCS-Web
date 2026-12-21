@@ -19,7 +19,7 @@ from app.adapters.persistence.models import User
 from app.core.config import get_settings
 from app.core.rbac import require_permission
 from app.core.realtime import TicketError, issue_realtime_ticket, verify_realtime_ticket
-from app.core.security import CurrentUser, decode_access_token
+from app.core.security import CurrentUser
 
 logger = logging.getLogger("rcsweb.api.kernel_proxy")
 router = APIRouter(tags=["kernel-proxy"])
@@ -60,18 +60,15 @@ async def realtime_ticket(user: CurrentUser) -> dict:
 
 @router.get("/events")
 async def events(
-    request: Request, token: str | None = None, ticket: str | None = None
+    request: Request, ticket: str | None = None
 ) -> EventSourceResponse:
-    # 优先短时票据（ADR-016）；兼容旧的 token 方式（过渡期后移除）
-    if ticket:
-        try:
-            verify_realtime_ticket(ticket)
-        except TicketError as e:
-            raise HTTPException(status_code=401, detail=str(e)) from e
-    elif token:
-        decode_access_token(token)
-    else:
+    # 只接受 30s 一次性短时票据（ADR-016）；不接受 JWT query 参数，避免长期令牌进日志
+    if not ticket:
         raise HTTPException(status_code=401, detail="缺少票据")
+    try:
+        verify_realtime_ticket(ticket)
+    except TicketError as e:
+        raise HTTPException(status_code=401, detail=str(e)) from e
 
     settings = get_settings()
 
