@@ -82,6 +82,7 @@ async def compute_routes(
     name: str,
     body: RouteQueryBody,
     _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:read"))],
     gateway: GatewayDep,
 ) -> dict:
     """让调度内核算出车辆到各目的地的路线（和真正派单时用同一个路由器），只算不派。"""

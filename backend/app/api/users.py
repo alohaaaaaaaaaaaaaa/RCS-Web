@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.persistence.models import Role, User, UserRole
+from app.adapters.persistence.models import RefreshToken, Role, User, UserRole
 from app.core.db import get_session
 from app.core.rbac import require_permission
 from app.core.security import hash_password
@@ -160,6 +161,8 @@ async def reset_password(
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
     user.password_hash = hash_password(body.new_password)
+    # 改密后旧会话立即失效（否则被改密的账号还能用旧 refresh 续期最长 7 天）
+    await _revoke_user_sessions(session, user_id)
 
     from app.application.audit.service import AuditService
 
@@ -196,6 +199,8 @@ async def set_status(
             await _ensure_not_last_admin(session, user_id)
     previous = user.status
     user.status = body.status
+    if body.status == "disabled":
+        await _revoke_user_sessions(session, user_id)
 
     from app.application.audit.service import AuditService
 
@@ -212,6 +217,15 @@ async def set_status(
         )
     await session.commit()
     return {"id": str(user_id), "status": body.status}
+
+
+async def _revoke_user_sessions(session: AsyncSession, user_id: uuid.UUID) -> None:
+    """吊销该用户全部未吊销的 refresh token（改密/停用时调用）。"""
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC))
+    )
 
 
 async def _has_role(session: AsyncSession, user_id: uuid.UUID, code: str) -> bool:

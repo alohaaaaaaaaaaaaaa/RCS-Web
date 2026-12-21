@@ -77,7 +77,12 @@ async def create_map(
 
 
 @router.get("/maps")
-async def list_maps(site_id: uuid.UUID, session: SessionDep, _user: CurrentUser):
+async def list_maps(
+    site_id: uuid.UUID,
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
+):
     svc = MapService(session)
     maps = await svc.list_maps(site_id)
     return [
@@ -164,7 +169,12 @@ async def delete_map(
 
 
 @router.get("/maps/{map_id}/draft")
-async def get_draft(map_id: uuid.UUID, session: SessionDep, _user: CurrentUser):
+async def get_draft(
+    map_id: uuid.UUID,
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
+):
     svc = MapService(session)
     d = await svc.get_or_create_draft(map_id)
     return {
@@ -209,7 +219,7 @@ async def precheck_draft(
     map_id: uuid.UUID,
     session: SessionDep,
     _user: CurrentUser,
-    _perm: Annotated[User, Depends(require_permission("map:edit"))],
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
 ):
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
@@ -229,7 +239,7 @@ async def route_check(
     map_id: uuid.UUID,
     session: SessionDep,
     _user: CurrentUser,
-    _perm: Annotated[User, Depends(require_permission("map:edit"))],
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
 ):
     """给发布弹窗用：只检查地图本身，不依赖当前车辆。"""
     draft = await MapService(session).get_or_create_draft(map_id)
@@ -280,7 +290,12 @@ async def submit_draft(
 
 
 @router.get("/maps/{map_id}/versions")
-async def list_versions(map_id: uuid.UUID, session: SessionDep, _user: CurrentUser):
+async def list_versions(
+    map_id: uuid.UUID,
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
+):
     svc = MapService(session)
     versions = await svc.list_versions(map_id)
     version_ids = [v.id for v in versions]
@@ -320,7 +335,7 @@ async def publish_version(
     _perm: Annotated[User, Depends(require_permission("map:publish"))],
     gateway: GatewayDep,
 ):
-    # 需要双人审批时：创建审批请求，等待审批后由 /approvals/{id}/approve 触发发布
+    # 需要审批时：创建审批请求，等待审批后由 /approvals/{id}/approve 触发发布
     if get_settings().require_publish_approval:
         from app.application.approvals.service import ApprovalService
         from app.application.audit.service import AuditService
@@ -386,7 +401,12 @@ async def publish_version(
 
 
 @router.get("/publishes/{job_id}")
-async def get_publish(job_id: uuid.UUID, session: SessionDep, _user: CurrentUser):
+async def get_publish(
+    job_id: uuid.UUID,
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
+):
     job = await session.get(PublishJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="发布任务不存在")
@@ -404,7 +424,12 @@ async def get_publish(job_id: uuid.UUID, session: SessionDep, _user: CurrentUser
 
 
 @router.get("/versions/{version_id}")
-async def get_version(version_id: uuid.UUID, session: SessionDep, _user: CurrentUser):
+async def get_version(
+    version_id: uuid.UUID,
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("map:read"))],
+):
     version = await session.get(MapVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="版本不存在")

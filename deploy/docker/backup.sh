@@ -52,6 +52,8 @@ compose() {
 COMPOSE_PROJECT=$(compose config --format json 2>/dev/null \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
 MINIO_VOLUME="${MINIO_VOLUME:-${COMPOSE_PROJECT}_miniodata}"
+KERNEL_VOLUME="${KERNEL_VOLUME:-${COMPOSE_PROJECT}_kerneldata}"
+MQTT_VOLUME="${MQTT_VOLUME:-${COMPOSE_PROJECT}_mqttdata}"
 DB_USER="${POSTGRES_USER:-opentcs}"
 DB_NAME="${POSTGRES_DB:-opentcs}"
 
@@ -59,11 +61,15 @@ echo "[backup] postgres -> $OUT_DIR/opentcs.dump"
 compose exec -T db pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc > "$OUT_DIR/opentcs.dump"
 
 echo "[backup] minio volume $MINIO_VOLUME -> $OUT_DIR/minio-data.tar.gz"
-docker run --rm \
-  -v "$MINIO_VOLUME":/data:ro \
-  -v "$OUT_ABS":/backup:rw \
-  postgres:16-alpine \
-  tar czf /backup/minio-data.tar.gz -C /data .
+for pair in "$MINIO_VOLUME minio-data.tar.gz" "$KERNEL_VOLUME kernel-data.tar.gz" "$MQTT_VOLUME mqtt-data.tar.gz"; do
+  set -- $pair
+  echo "[backup] volume $1 -> $OUT_DIR/$2"
+  docker run --rm \
+    -v "$1":/data:ro \
+    -v "$OUT_ABS":/backup:rw \
+    postgres:16-alpine \
+    tar czf "/backup/$2" -C /data .
+done
 
 cat > "$OUT_DIR/metadata.txt" <<EOF
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -71,16 +77,18 @@ host=$(hostname)
 database=$DB_NAME
 postgres_user=$DB_USER
 minio_volume=$MINIO_VOLUME
+kernel_volume=$KERNEL_VOLUME
+mqtt_volume=$MQTT_VOLUME
 compose_files=$COMPOSE_FILES
 EOF
 
 if command -v sha256sum >/dev/null 2>&1; then
-  ( cd "$OUT_DIR" && sha256sum opentcs.dump minio-data.tar.gz > SHA256SUMS )
+  ( cd "$OUT_DIR" && sha256sum opentcs.dump minio-data.tar.gz kernel-data.tar.gz mqtt-data.tar.gz > SHA256SUMS )
 else
-  ( cd "$OUT_DIR" && shasum -a 256 opentcs.dump minio-data.tar.gz > SHA256SUMS )
+  ( cd "$OUT_DIR" && shasum -a 256 opentcs.dump minio-data.tar.gz kernel-data.tar.gz mqtt-data.tar.gz > SHA256SUMS )
 fi
 ( cd "$OUT_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1 || shasum -a 256 -c SHA256SUMS >/dev/null )
-chmod 600 "$OUT_DIR/opentcs.dump" "$OUT_DIR/minio-data.tar.gz" "$OUT_DIR/metadata.txt" "$OUT_DIR/SHA256SUMS"
+chmod 600 "$OUT_DIR/opentcs.dump" "$OUT_DIR/minio-data.tar.gz" "$OUT_DIR/kernel-data.tar.gz" "$OUT_DIR/mqtt-data.tar.gz" "$OUT_DIR/metadata.txt" "$OUT_DIR/SHA256SUMS"
 
 if [ -n "${BACKUP_REMOTE:-}" ]; then
   command -v rsync >/dev/null 2>&1 || { echo "[backup] rsync missing" >&2; exit 1; }

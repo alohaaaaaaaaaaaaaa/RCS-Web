@@ -10,6 +10,10 @@ if [ "${1:-}" = "" ]; then
 fi
 BACKUP_DIR=$(cd "$1" && pwd)
 COMPOSE_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$BACKUP_DIR/SHA256SUMS" ]; then
+  ( cd "$BACKUP_DIR" && { sha256sum -c SHA256SUMS 2>/dev/null || shasum -a 256 -c SHA256SUMS; } ) \
+    || { echo "[drill] SHA256SUMS 校验失败" >&2; exit 1; }
+fi
 NAME="rcs-restore-drill-$$"
 VOLUME="rcs-restore-drill-data-$$"
 PASSWORD="drill-$$"

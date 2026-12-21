@@ -43,7 +43,9 @@ class BatchBody(BaseModel):
 
 @router.get("/order-templates")
 async def list_templates(
-    session: SessionDep, _user: CurrentUser
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("order:read"))],
 ) -> list[dict]:
     site_id = await _site_id(session)
     rows = (

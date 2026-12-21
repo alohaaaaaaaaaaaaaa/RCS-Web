@@ -31,6 +31,7 @@ class DecisionBody(BaseModel):
 async def list_approvals(
     session: SessionDep,
     user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("map:publish"))],
     status: str = "pending",
     site_id: uuid.UUID | None = None,
 ) -> list[dict]:

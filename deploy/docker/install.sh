@@ -12,12 +12,13 @@ cd "$(dirname "$0")"
 DEMO=0
 RESET=0
 DOMAIN="${DEMO_DOMAIN:-:80}"
+DOMAIN_SET=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --demo) DEMO=1 ;;
     --reset) RESET=1 ;;
-    --domain) shift; [ "$#" -gt 0 ] || { echo "--domain needs a value" >&2; exit 1; }; DOMAIN="$1" ;;
-    --domain=*) DOMAIN="${1#--domain=}" ;;
+    --domain) shift; [ "$#" -gt 0 ] || { echo "--domain needs a value" >&2; exit 1; }; DOMAIN="$1"; DOMAIN_SET=1 ;;
+    --domain=*) DOMAIN="${1#--domain=}"; DOMAIN_SET=1 ;;
     -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -58,6 +59,11 @@ else
   echo "[install] using existing .env"
 fi
 
+# 不显式传 --domain 时沿用 .env 里已有的 DEMO_DOMAIN（否则重跑会把 HTTPS 静默降级成 :80）
+if [ "$DOMAIN_SET" -eq 0 ]; then
+  OLD_DOMAIN=$(sed -n 's/^DEMO_DOMAIN=//p' .env | tail -1)
+  [ -n "$OLD_DOMAIN" ] && DOMAIN="$OLD_DOMAIN"
+fi
 # Keep the requested domain/IP mode explicit without rewriting user edits.
 if grep -q '^DEMO_DOMAIN=' .env; then
   sed -i "s|^DEMO_DOMAIN=.*|DEMO_DOMAIN=${DOMAIN}|" .env
@@ -82,7 +88,13 @@ echo "[install] starting stack"
 compose up -d
 
 echo "[install] waiting for backend"
-HEALTH_URL="${DEMO_HEALTH_URL:-http://127.0.0.1:8090/api/readyz}"
+WEB_PORT_VALUE=$(sed -n 's/^WEB_PORT=//p' .env | tail -1)
+case "$WEB_PORT_VALUE" in
+  "") HOSTPORT="127.0.0.1:8090" ;;
+  *:*) HOSTPORT="$WEB_PORT_VALUE" ;;
+  *) HOSTPORT="127.0.0.1:$WEB_PORT_VALUE" ;;
+esac
+HEALTH_URL="${DEMO_HEALTH_URL:-http://$HOSTPORT/api/readyz}"
 ready=0
 for _ in $(seq 1 60); do
   if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then ready=1; break; fi
@@ -90,11 +102,25 @@ for _ in $(seq 1 60); do
 done
 [ "$ready" -eq 1 ] || { echo "[install] backend did not become ready; check: docker compose logs backend" >&2; exit 1; }
 
+echo "[install] waiting for kernel"
+KERNEL_PORT_VALUE=$(sed -n 's/^KERNEL_PORT=//p' .env | tail -1)
+KERNEL_PORT_VALUE=${KERNEL_PORT_VALUE:-55200}
+kready=0
+for _ in $(seq 1 60); do
+  if compose exec -T kernel wget -q -O /dev/null \
+      "http://127.0.0.1:${KERNEL_PORT_VALUE}/v1/kernel/version" >/dev/null 2>&1; then
+    kready=1
+    break
+  fi
+  sleep 2
+done
+[ "$kready" -eq 1 ] || { echo "[install] kernel did not become ready; check: docker compose logs kernel" >&2; exit 1; }
+
 if [ "$DEMO" -eq 1 ]; then
   BASELINE=/var/lib/rcs-demo/baseline
   echo "[install] installing demo seed into $BASELINE"
   sudo mkdir -p "$BASELINE"
-  sudo cp -n demo-seed/opentcs.dump demo-seed/minio-data.tar.gz demo-seed/kernel-data.tar.gz demo-seed/mqtt-data.tar.gz demo-seed/SHA256SUMS "$BASELINE"/
+  sudo cp -f demo-seed/opentcs.dump demo-seed/minio-data.tar.gz demo-seed/kernel-data.tar.gz demo-seed/mqtt-data.tar.gz demo-seed/SHA256SUMS "$BASELINE"/
   echo "[install] loading demo baseline"
   sudo DEMO_SNAPSHOT_DIR="$BASELINE" ./demo-reset.sh
 fi
