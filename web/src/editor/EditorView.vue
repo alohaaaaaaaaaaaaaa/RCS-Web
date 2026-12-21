@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, onActivated, onBeforeUnmount, onMounted, reactive, ref, toRaw, watch } from 'vue'
 import { bff, getToken, type DraftRef } from './api'
 import {
   ArrowLeftRight,
@@ -39,7 +39,8 @@ import {
   X,
 } from '@lucide/vue'
 import { useI18n } from '../i18n'
-import { NInputNumber, NPopover, NSelect, NSlider, NSwitch, NTooltip, useDialog, useMessage } from 'naive-ui'
+import { NInputNumber, NPopover, NSelect, NSlider, NSwitch, NTooltip, useDialog, useMessage, type SelectOption } from 'naive-ui'
+import { distanceToSegment } from '../shared/mapPaint'
 import { createViewport, syncCanvasSize } from '../shared/mapViewport'
 import { friendlyError } from '../shared/errors'
 import { HttpError } from '../shared/http'
@@ -198,13 +199,14 @@ interface LayerState {
   locked: boolean
 }
 const layers = ref<LayerState[]>([])
+const layersById = computed(() => new Map(layers.value.map((layer) => [layer.id, layer])))
 const currentLayer = ref(0)
 const showEnvelopes = ref(true)
 const showLocationNames = ref(true)
 const showPointNames = ref(false)
 
 function ensureLayer(id: number): LayerState {
-  let layer = layers.value.find((l) => l.id === id)
+  let layer = layersById.value.get(id)
   if (!layer) {
     // 存默认名，展示时由 layerLabel 按当前语言渲染
     layer = { id, name: `图层 ${id}`, visible: true, locked: false }
@@ -341,6 +343,8 @@ async function loadVersions() {
   }
 }
 const model = ref<MModel | null>(null)
+// 只依赖点名及数组成员，拖动点位无需重建索引。
+const pointsByName = computed(() => new Map((model.value?.points ?? []).map((point) => [point.name, point])))
 type Tool = 'select' | 'link' | 'add' | 'addloc' | 'envelope'
 const tool = ref<Tool>('select')
 let linkFrom: string | null = null
@@ -581,7 +585,7 @@ function clearBasemap() {
 }
 
 const selectedPoint = computed(() =>
-  model.value?.points.find((p) => p.name === selected.value) ?? null,
+  selected.value ? pointsByName.value.get(selected.value) ?? null : null,
 )
 const selectedPathObj = computed(() =>
   model.value?.paths.find((p) => p.name === selectedPath.value) ?? null,
@@ -628,15 +632,22 @@ function locKindColor(typeName?: string) {
 }
 /** 毫米 ↔ 米：模型单位是 mm，面板用 m 更好读 */
 function mm(v: number | undefined) {
-  return v == null ? '' : (v / 1000).toFixed(2)
+  return v == null ? '' : (v / 1000).toFixed(v % 10 === 0 ? 2 : 3)
 }
 function setMm(target: Record<string, unknown>, key: string, e: Event) {
-  const n = Number((e.target as HTMLInputElement).value)
-  if (Number.isFinite(n)) {
-    pushHistory()
-    target[key] = Math.round(n * 1000)
-    draw()
+  const input = e.target as HTMLInputElement
+  const n = Math.round(input.valueAsNumber * 1000)
+  const speed = key === 'maxVelocity' || key === 'maxReverseVelocity'
+  const otherSpeed = key === 'maxVelocity' ? target.maxReverseVelocity : target.maxVelocity
+  if (!Number.isSafeInteger(n) || (speed && (n < 0 || (n === 0 && !Number(otherSpeed))))) {
+    input.value = mm(target[key] as number | undefined)
+    message.warning(t('editor.invalidNumber'))
+    return
   }
+  if (target[key] === n) return
+  pushHistory()
+  target[key] = n
+  draw()
 }
 function locationsForPoint(pointName: string) {
   return (model.value?.locations ?? []).filter((l) => (l.links ?? []).some((k) => k.pointName === pointName))
@@ -653,8 +664,12 @@ const reversible = computed({
   set: (on: boolean) => {
     const p = selectedPathObj.value
     if (!p) return
+    if (!on && p.maxVelocity === 0) {
+      message.warning(t('editor.invalidNumber'))
+      return
+    }
     pushHistory()
-    p.maxReverseVelocity = on ? p.maxVelocity ?? 1000 : 0
+    p.maxReverseVelocity = on ? p.maxVelocity || 1000 : 0
     draw()
   },
 })
@@ -731,8 +746,12 @@ const toolHint = computed(() => {
 
 function pushHistory() {
   if (!model.value) return
-  history.push(JSON.stringify(model.value))
-  if (history.length > 20) history.shift()
+  history.push(JSON.stringify(toRaw(model.value)))
+  // 限制历史快照的总字符数（UTF-16 最多约 32 MiB），超大图仍保留一次撤销。
+  let chars = history.reduce((total, entry) => total + entry.length, 0)
+  while (history.length > 1 && (history.length > 20 || chars > 16 * 1024 * 1024)) {
+    chars -= history.shift()!.length
+  }
 }
 
 /** 撤销历史只对当前地图有意义；切图时必须清空，避免把上一张图恢复进来。 */
@@ -807,7 +826,32 @@ function toModel(px: number, py: number): { x: number; y: number } {
   return vp!.toWorld(px, py)
 }
 
+// 鼠标高频移动只处理本帧的最后一个位置。拖动结束时同步提交最后一步。
+let paintFrame: number | null = null
+let pendingHover: MouseEvent | null = null
+let pendingMove: MouseEvent | null = null
+let needsPaint = false
+let disposed = false
+function scheduleFrame() {
+  if (paintFrame !== null || disposed) return
+  paintFrame = window.requestAnimationFrame(() => {
+    flushMove()
+    if (pendingHover) {
+      updateHover(pendingHover)
+      pendingHover = null
+    }
+    paintFrame = null
+    if (needsPaint) paint()
+    needsPaint = false
+  })
+}
+
 function draw() {
+  needsPaint = true
+  scheduleFrame()
+}
+
+function paint() {
   const c = canvasEl.value
   if (!c || !vp) return
   const ctx = c.getContext('2d')!
@@ -817,7 +861,7 @@ function draw() {
     return
   }
   paintEditor(ctx, vp, {
-    model: model.value,
+    model: toRaw(model.value),
     pathAlpha: (p) => layerAlpha(p as MPath),
     pointAlpha: (p) => layerAlpha(p as MPoint),
     locAlpha: (l) => layerAlpha(l as MLocation),
@@ -871,33 +915,16 @@ function hitTest(px: number, py: number): string | null {
   return best
 }
 
-function distToSegment(
-  px: number,
-  py: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-): number {
-  const dx = x2 - x1
-  const dy = y2 - y1
-  const len2 = dx * dx + dy * dy
-  if (len2 === 0) return Math.hypot(px - x1, py - y1)
-  let t = ((px - x1) * dx + (py - y1) * dy) / len2
-  t = Math.max(0, Math.min(1, t))
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
-}
-
 function hitPath(px: number, py: number): string | null {
   if (!model.value) return null
   let best: string | null = null
   let bestD = 7
   for (const p of model.value.paths) {
     if (!isLayerVisible(layerOf(p)) || isLayerLocked(layerOf(p))) continue // 隐藏/锁定图层不可选
-    const a = model.value.points.find((q) => q.name === p.srcPointName)
-    const b = model.value.points.find((q) => q.name === p.destPointName)
+    const a = pointsByName.value.get(p.srcPointName)
+    const b = pointsByName.value.get(p.destPointName)
     if (!a || !b) continue
-    const d = distToSegment(px, py, sx(a.position.x), sy(a.position.y), sx(b.position.x), sy(b.position.y))
+    const d = distanceToSegment(px, py, sx(a.position.x), sy(a.position.y), sx(b.position.x), sy(b.position.y))
     if (d < bestD) {
       best = p.name
       bestD = d
@@ -970,6 +997,7 @@ function deleteLocation() {
 }
 
 function onDown(e: MouseEvent) {
+  pendingHover = null
   const rect = canvasEl.value!.getBoundingClientRect()
   const px = e.clientX - rect.left
   const py = e.clientY - rect.top
@@ -1336,17 +1364,25 @@ function onPanUp() {
 /** 画布上的悬停：更新光标位置与悬停对象（工具预览、高亮） */
 function onHover(e: MouseEvent) {
   if (dragging || panning || !model.value) return
-  const rect = canvasEl.value!.getBoundingClientRect()
+  pendingHover = e
+  scheduleFrame()
+}
+function updateHover(e: MouseEvent) {
+  if (dragging || panning || !model.value || !canvasEl.value || !vp) return
+  const rect = canvasEl.value.getBoundingClientRect()
   const px = e.clientX - rect.left
   const py = e.clientY - rect.top
   cursor.value = { x: px, y: py }
   const pt = hitTest(px, py)
   const loc = pt ? null : hitLoc(px, py)
   const path = pt || loc ? null : hitPath(px, py)
-  hover.value = pt ? { kind: 'point', name: pt } : loc ? { kind: 'location', name: loc } : path ? { kind: 'path', name: path } : null
+  const next: typeof hover.value = pt ? { kind: 'point', name: pt } : loc ? { kind: 'location', name: loc } : path ? { kind: 'path', name: path } : null
+  if (next?.name === hover.value?.name && next?.kind === hover.value?.kind && tool.value === 'select') return
+  hover.value = next
   draw()
 }
 function onLeave() {
+  pendingHover = null
   cursor.value = null
   hover.value = null
   draw()
@@ -1364,7 +1400,13 @@ function pendingDragStart(x: number, y: number) {
 }
 
 function onMove(e: MouseEvent) {
-  if (!dragging || !model.value) return
+  pendingMove = e
+  scheduleFrame()
+}
+function flushMove() {
+  const e = pendingMove
+  pendingMove = null
+  if (!e || !dragging || !model.value) return
   const rect = canvasEl.value!.getBoundingClientRect()
   const px = e.clientX - rect.left
   const py = e.clientY - rect.top
@@ -1383,7 +1425,7 @@ function onMove(e: MouseEvent) {
     const dx = Math.round(pos.x - multiDragFrom.x)
     const dy = Math.round(pos.y - multiDragFrom.y)
     for (const s of multiDragSnap) {
-      const pt = model.value.points.find((p) => p.name === s.name)
+      const pt = pointsByName.value.get(s.name)
       if (pt) pt.position = { ...pt.position, x: s.x + dx, y: s.y + dy }
     }
     draw()
@@ -1398,7 +1440,7 @@ function onMove(e: MouseEvent) {
     return
   }
   if (!dragPoint) return
-  const pt = model.value.points.find((p) => p.name === dragPoint)
+  const pt = pointsByName.value.get(dragPoint)
   if (pt) {
     pt.position = { ...pt.position, x: Math.round(pos.x), y: Math.round(pos.y) }
     draw()
@@ -1406,6 +1448,7 @@ function onMove(e: MouseEvent) {
 }
 
 function onUp() {
+  flushMove()
   if (marquee.value && marqueeStart && model.value) {
     const a = toModel(marquee.value.x1, marquee.value.y1)
     const b = toModel(marquee.value.x2, marquee.value.y2)
@@ -1716,10 +1759,10 @@ async function openMap() {
 
 function localDraft() {
   return {
-    payload: model.value,
+    payload: toRaw(model.value),
     editor_meta: {
-      layers: { current: currentLayer.value, items: layers.value },
-      ...(basemap.value ? { basemap: basemap.value } : {}),
+      layers: { current: currentLayer.value, items: toRaw(layers.value) },
+      ...(basemap.value ? { basemap: toRaw(basemap.value) } : {}),
     },
   }
 }
@@ -1778,6 +1821,10 @@ async function persistDraft(auto: boolean): Promise<boolean> {
   clearAutoSave()
   const base = draftBase
   const snapshotBefore = editorSnapshot()
+  if (auto && snapshotBefore === savedSnapshot) {
+    dirty.value = false
+    return true
+  }
   saving.value = true
   saveError.value = ''
   if (!auto) busy.value = true
@@ -2241,6 +2288,15 @@ onActivated(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  if (paintFrame !== null) window.cancelAnimationFrame(paintFrame)
+  flushMove()
+  onPanUp()
+  window.removeEventListener('mousemove', onMove)
+  window.removeEventListener('mouseup', onUp)
+  replaceBasemapObjectUrl(null)
+  clearAutoSave()
+  if (getToken() && dirty.value) void persistDraft(true)
   publishJob.value = ''
   window.removeEventListener('beforeunload', onBeforeUnload)
   ro?.disconnect()
@@ -2250,7 +2306,7 @@ onBeforeUnmount(() => {
 
 watch([model, basemap, layers, currentLayer], () => {
   if (!model.value) return
-  if (editorSnapshot() === savedSnapshot) return
+  if (!dirty.value && editorSnapshot() === savedSnapshot) return
   dirty.value = true
   if (!saveConflict.value) saveError.value = ''
   scheduleAutoSave()
@@ -2602,7 +2658,7 @@ watch(
             </div>
             <div class="field">
               <span class="field-label">{{ t('editor.speedLimit') }} <small>m/s</small></span>
-              <input :value="mm(selectedPathObj.maxVelocity)" type="number" step="0.1" min="0" @change="setMm(selectedPathObj, 'maxVelocity', $event)" />
+              <input :value="mm(selectedPathObj.maxVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxVelocity', $event)" />
             </div>
             <div class="switch-field" @click="reversible = !reversible">
               <span><b>{{ t('editor.allowReverse') }}</b><small>{{ t('editor.allowReverseHint') }}</small></span>
@@ -2610,7 +2666,7 @@ watch(
             </div>
             <div v-if="reversible" class="field">
               <span class="field-label">{{ t('editor.reverseSpeedLimit') }} <small>m/s</small></span>
-              <input :value="mm(selectedPathObj.maxReverseVelocity)" type="number" step="0.1" min="0" @change="setMm(selectedPathObj, 'maxReverseVelocity', $event)" />
+              <input :value="mm(selectedPathObj.maxReverseVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxReverseVelocity', $event)" />
             </div>
             <div class="switch-field" @click="pushHistory(); selectedPathObj!.locked = !selectedPathObj!.locked; draw()">
               <span><b>{{ t('editor.lockPath') }}</b><small>{{ t('editor.lockPathHint') }}</small></span>
@@ -2643,7 +2699,7 @@ watch(
               <NSelect
                 :value="selectedLocObj.typeName"
                 :options="(model.locationTypes ?? []).map((lt) => ({ label: lt.name, value: lt.name, ops: joinLabels((lt.allowedOperations ?? []).filter((o) => o !== 'NOP').map(operationLabel)) }))"
-                :render-label="(o: any) => h('div', { class: 'opt2' }, [h('span', o.label), h('small', o.ops || t('editor.arriveOnly'))])"
+                :render-label="(o: SelectOption) => h('div', { class: 'opt2' }, [h('span', String(o.label)), h('small', String(o.ops || t('editor.arriveOnly')))])"
                 @update:value="(v: string) => { pushHistory(); selectedLocObj!.typeName = v; draw() }"
               />
             </div>

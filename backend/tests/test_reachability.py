@@ -109,3 +109,19 @@ def test_route_issues_carry_params_for_translation() -> None:
     )
     m1 = next(i for i in issues if i["code"] == "M1")
     assert m1["params"] == {"location": "L-B", "point": "B"}
+
+
+def test_locked_and_zero_speed_directions_never_supply_a_route():
+    from app.application.plant_model.reachability import analyze_map
+
+    m = model(reverse=True)
+    m["locations"] = [
+        {"name": "L-A", "links": [{"pointName": "A"}]},
+        {"name": "L-B", "links": [{"pointName": "B"}]},
+    ]
+    assert not [i for i in analyze_map(m) if i["severity"] == "error"]
+    m["paths"][0]["locked"] = True
+    assert len([i for i in analyze_map(m) if i["code"] == "M2"]) == 2
+    m["paths"][0].update(locked=False, maxVelocity=0)
+    assert [i["params"]["location"] for i in analyze_map(m) if i["code"] == "M2"] == ["L-A"]
+    assert any(i["code"] == "R4" for i in analyze_routes(m, [vehicle()]))

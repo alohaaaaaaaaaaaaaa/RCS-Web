@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
+from app.application.plant_model.precheck import path_velocities
+
 Issue = dict[str, Any]
 
 
@@ -24,11 +26,15 @@ def _build_graph(model: dict[str, Any]) -> tuple[dict[str, set[str]], set[str]]:
     for path in model.get("paths") or []:
         src = str(path.get("srcPointName") or "")
         dst = str(path.get("destPointName") or "")
-        if src not in points or dst not in points:
+        if path.get("locked") or src not in points or dst not in points:
             continue
-        adj[src].add(dst)
+        forward, reverse = path_velocities(path)
+        if min(forward, reverse) < 0:
+            continue
+        if forward > 0:
+            adj[src].add(dst)
         # openTCS can traverse a path in reverse only when the model allows it.
-        if int(path.get("maxReverseVelocity") or 0) > 0:
+        if reverse > 0:
             adj[dst].add(src)
     return adj, points
 

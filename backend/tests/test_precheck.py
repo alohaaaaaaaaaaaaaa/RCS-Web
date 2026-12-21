@@ -116,3 +116,23 @@ def test_issues_carry_code_and_params_for_translation() -> None:
     p6 = next(i for i in issues if i["code"] == "P6")
     assert p6["params"] == {"location": "Fire door 01"}
     assert "Fire door 01" in p6["detail"]
+
+
+@pytest.mark.parametrize(("forward", "reverse"), [
+    (0, 0), (-1, 100), (100, -1), (True, 0), (None, 100), ("unknown", 0), (1.2, 0),
+])
+def test_path_speeds_must_explicitly_allow_at_least_one_direction(forward, reverse):
+    m = base_model()
+    m["paths"][0].update(maxVelocity=forward, maxReverseVelocity=reverse)
+    for model in (m, compile_model(m)):
+        issue = next(i for i in precheck_model(model) if i["code"] == "P10")
+        assert issue["severity"] == "error"
+        assert issue["params"] == {"path": "A-B"}
+
+
+def test_reverse_only_path_passes_precheck_without_enabling_forward_direction():
+    m = base_model()
+    m["paths"][0].update(maxVelocity=0, maxReverseVelocity=500)
+    compiled = compile_model(m)
+    assert compiled["paths"][0]["maxVelocity"] == 0
+    assert precheck_model(compiled) == []

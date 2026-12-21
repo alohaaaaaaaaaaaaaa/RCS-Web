@@ -154,3 +154,13 @@ def test_location_link_operation_restrictions_survive_recompile() -> None:
     model["locations"] = [{"name": "L", "links": [link]}]
     compiled = compile_model(compile_model(model))
     assert compiled["locations"][0]["links"] == [link]
+
+
+def test_zero_velocities_survive_compile_and_recompile():
+    m = _min()
+    m["paths"] = [{"name": "p", "srcPointName": "A", "destPointName": "B",
+                   "maxVelocity": 0, "maxReverseVelocity": 0}]
+    m["vehicles"] = [{"name": "v", "maxVelocity": 0, "maxReverseVelocity": 0}]
+    compiled = compile_model(compile_model(m))
+    for group in ("paths", "vehicles"):
+        assert compiled[group][0]["maxVelocity"] == compiled[group][0]["maxReverseVelocity"] == 0

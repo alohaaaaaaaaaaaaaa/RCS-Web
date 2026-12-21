@@ -95,6 +95,7 @@ export interface Seg {
 export interface LaneSeg extends Seg {
   locked?: boolean
   hot?: boolean
+  forward?: boolean
   reversible?: boolean
   /** 0–1，锁定图层等场景淡化 */
   alpha?: number
@@ -178,7 +179,7 @@ export function paintLanes(p: Painter, segs: LaneSeg[], directions: boolean) {
     const my = (g.y1 + g.y2) / 2
     const color = g.locked ? MAP_COLORS.locked : MAP_COLORS.chevron
     ctx.globalAlpha = g.alpha ?? 1
-    paintChevron(p, mx, my, Math.atan2(g.y2 - g.y1, g.x2 - g.x1), color)
+    if (g.forward !== false) paintChevron(p, mx, my, Math.atan2(g.y2 - g.y1, g.x2 - g.x1), color)
     if (g.reversible) paintChevron(p, mx, my, Math.atan2(g.y1 - g.y2, g.x1 - g.x2), color)
     ctx.globalAlpha = 1
   }
@@ -504,12 +505,32 @@ export function paintVehicle(
   return R
 }
 
+// 标签通常只有一行高。只在相邻的水平带内检查碰撞，保留原有优先级和精确矩形判定。
+function rectIndex() {
+  const bands = new Map<number, Rect[]>()
+  function visit(rect: Rect, insert: boolean) {
+    const first = Math.floor(rect.y / 32)
+    const last = Math.floor((rect.y + rect.h) / 32)
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) return false
+    for (let y = first; y <= last; y++) {
+      const row = bands.get(y)
+      if (insert) {
+        if (row) row.push(rect)
+        else bands.set(y, [rect])
+      } else if (row?.some((other) => overlaps(other, rect))) return true
+    }
+    return false
+  }
+  return { add: (rect: Rect) => visit(rect, true), hits: (rect: Rect) => visit(rect, false) }
+}
+
 /** 标签：按优先级排布；重叠时换位置，仍放不下的低优先级标签不画 */
 export function paintLabels(p: Painter) {
   const { ctx } = p
-  const placed: Rect[] = []
-  const blocked = p.obstacles ?? []
-  const hits = (r: Rect) => placed.some((q) => overlaps(q, r)) || blocked.some((q) => overlaps(q, r))
+  const placed = rectIndex()
+  const blocked = rectIndex()
+  for (const rect of p.obstacles ?? []) blocked.add(rect)
+  const hits = (r: Rect) => placed.hits(r) || blocked.hits(r)
   const queue = p.labels.sort((a, b) => b.priority - a.priority)
   p.labels = []
   for (const l of queue) {
@@ -540,10 +561,10 @@ export function paintLabels(p: Painter) {
     // 选中 / 悬停的（优先级 ≥ 9）一定显示；车辆名（≥ 6）只避让其他标签，可以压在库位图标上；
     // 其余放不下就隐藏，悬停时再显示
     if (l.priority < 9) {
-      const clash = l.priority >= 6 ? placed.some((q) => overlaps(q, rect)) : hits(rect)
+      const clash = l.priority >= 6 ? placed.hits(rect) : hits(rect)
       if (clash) continue
     }
-    placed.push({ x: rect.x - 2, y: rect.y - 1, w: rect.w + 4, h: rect.h + 2 })
+    placed.add({ x: rect.x - 2, y: rect.y - 1, w: rect.w + 4, h: rect.h + 2 })
     ctx.textBaseline = 'middle'
     ctx.textAlign = 'left'
     const cy = rect.y + bh / 2

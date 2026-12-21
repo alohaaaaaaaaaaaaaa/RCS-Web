@@ -27,6 +27,7 @@ export interface EdPath {
   name: string
   srcPointName: string
   destPointName: string
+  maxVelocity?: number
   maxReverseVelocity?: number
   locked?: boolean
   vehicleEnvelopes?: { vertices: { x: number; y: number }[] }[]
@@ -107,13 +108,14 @@ export function paintEditor(ctx: CanvasRenderingContext2D, vp: Viewport, scene: 
   paintBasemap(ctx, vp, scene)
 
   // 互斥区始终显示：编辑器里需要看到它们
+  const pathsByName = m.blocks?.length ? new Map(m.paths.map((path) => [path.name, path])) : null
   paintBlocks(
     p,
     (m.blocks ?? []).map((b) => ({
       name: b.name,
       color: b.layout?.color,
       segs: b.memberNames
-        .map((name) => m.paths.find((x) => x.name === name))
+        .map((name) => pathsByName?.get(name))
         .map((path) => (path ? segOf(path.srcPointName, path.destPointName) : null))
         .filter((g): g is Seg => g !== null),
     })),
@@ -137,6 +139,7 @@ export function paintEditor(ctx: CanvasRenderingContext2D, vp: Viewport, scene: 
       alpha,
       locked: !!path.locked,
       hot: scene.hover?.kind === 'path' && scene.hover.name === path.name,
+      forward: (path.maxVelocity ?? 1) > 0,
       reversible: (path.maxReverseVelocity ?? 0) > 0,
     })
   }

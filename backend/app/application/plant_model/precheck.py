@@ -9,6 +9,7 @@
   P6 库位没有 link（无路可达）
   P7 block 成员重叠（同一路径出现在多个 block，语义冲突）
   P9 拓扑连通：所有库位 link 点应属于同一连通分量（多分量=局部断网，警告级）
+  P10 路径正反向限速应为非负整数，至少一个方向可通行
 
 输出：issue 列表 [{severity: error|warning, code, detail}]；存在 error 时禁止发布。
 """
@@ -23,6 +24,19 @@ Issue = dict[str, Any]
 
 def _names(items: list[dict[str, Any]]) -> set[str]:
     return {str(i.get("name")) for i in items if i.get("name")}
+
+
+def path_velocities(path: dict[str, Any]) -> tuple[int, int]:
+    """A zero disables one direction. Invalid values must never open a route."""
+    def speed(value: Any) -> int:
+        if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+            return -1
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return -1
+
+    return speed(path.get("maxVelocity", 1000)), speed(path.get("maxReverseVelocity", 0))
 
 
 def precheck_model(model: dict[str, Any]) -> list[Issue]:
@@ -147,7 +161,16 @@ def precheck_model(model: dict[str, Any]) -> list[Issue]:
     adj: dict[str, set[str]] = defaultdict(set)
     for p in paths:
         s, d = p.get("srcPointName"), p.get("destPointName")
-        if s and d:
+        forward, reverse = path_velocities(p)
+        if min(forward, reverse) < 0 or max(forward, reverse) == 0:
+            issues.append({
+                "severity": "error",
+                "code": "P10",
+                "detail": f"路径 '{p.get('name')}' 的正反向限速须为非负整数，且至少一个方向大于 0",
+                "params": {"path": str(p.get("name"))},
+            })
+            continue
+        if s and d and not p.get("locked"):
             adj[s].add(d)
             adj[d].add(s)
     link_points = [
@@ -270,13 +293,14 @@ def compile_model(draft_payload: dict[str, Any]) -> dict[str, Any]:
             a = point_pos.get(str(p.get("srcPointName")))
             b = point_pos.get(str(p.get("destPointName")))
             length = max(1, int(round(math.hypot(b[0] - a[0], b[1] - a[1])))) if a and b else 1
+        forward, reverse = path_velocities(p)
         path: dict[str, Any] = {
             "name": p["name"],
             "srcPointName": p["srcPointName"],
             "destPointName": p["destPointName"],
             "length": length,
-            "maxVelocity": int(p.get("maxVelocity", 1000) or 1000),
-            "maxReverseVelocity": int(p.get("maxReverseVelocity", 0) or 0),
+            "maxVelocity": forward,
+            "maxReverseVelocity": reverse,
             "locked": bool(p.get("locked", False)),
             "properties": _props(p.get("properties")),
         }
@@ -346,8 +370,8 @@ def compile_model(draft_payload: dict[str, Any]) -> dict[str, Any]:
     for v in draft_payload.get("vehicles") or []:
         veh: dict[str, Any] = {
             "name": v["name"],
-            "maxVelocity": int(v.get("maxVelocity", 1000) or 1000),
-            "maxReverseVelocity": int(v.get("maxReverseVelocity", 1000) or 1000),
+            "maxVelocity": int(v.get("maxVelocity", 1000) or 0),
+            "maxReverseVelocity": int(v.get("maxReverseVelocity", 1000) or 0),
             "properties": _props(v.get("properties")),
         }
         env = v.get("envelopeKey")
