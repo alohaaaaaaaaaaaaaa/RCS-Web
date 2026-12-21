@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,12 +29,23 @@ router = APIRouter(tags=["orders"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
+_ORDER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+
+
 class CreateOrderBody(BaseModel):
     destinations: list[dict]
     intendedVehicle: str | None = None
     name: str | None = None
     site_code: str | None = None
     idempotency_key: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str | None) -> str | None:
+        # 名称会拼进 kernel URL：和车辆名同一份白名单，禁止 / .. 等路径字符
+        if value is not None and not _ORDER_NAME_RE.match(value):
+            raise ValueError("订单名称只能用字母、数字、- _ .，最长 64 个字符")
+        return value
 
 
 class ReconcileApplyBody(BaseModel):
@@ -315,6 +327,20 @@ async def create_order(
     gateway: GatewayDep,
 ) -> dict:
     site_id = await _site_id(session, body.site_code)
+    # 幂等重试要能在选车之前短路：没有可用车时也应返回首次创建的订单，
+    # 而不是 409「没有可执行的车辆」。
+    if body.idempotency_key:
+        existing = await OrderLedgerService(session, gateway).find_by_idempotency(
+            site_id, body.idempotency_key
+        )
+        if existing is not None:
+            return {
+                "id": str(existing.id),
+                "name": existing.kernel_name,
+                "state": existing.state,
+                "reused": True,
+                "intendedVehicle": (existing.payload or {}).get("intendedVehicle"),
+            }
     # 自动选车不能交给内核盲选：先由 BFF 按当前位置/路线筛出可执行车辆。
     chosen_vehicle, _ = await _choose_vehicle(
         gateway, body.destinations, body.intendedVehicle
@@ -360,7 +386,12 @@ async def create_order(
 
 
 @router.get("/orders")
-async def list_orders(session: SessionDep, _user: CurrentUser, gateway: GatewayDep) -> dict:
+async def list_orders(
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("order:read"))],
+    gateway: GatewayDep,
+) -> dict:
     site_id = await _site_id(session, None)
     ledger_svc = OrderLedgerService(session, gateway)
     kernel_raw = await gateway.list_transport_orders()
@@ -394,6 +425,7 @@ def _event_change(event: OrderEvent, kernel_name: str) -> dict:
 async def order_changes(
     session: SessionDep,
     _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("order:read"))],
     after: int | None = None,
     limit: int = 200,
 ) -> dict:
@@ -554,6 +586,7 @@ def _order_row(o: OrderLedger, users: dict, kernel: dict) -> dict:
 async def list_order_history(
     session: SessionDep,
     _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("order:read"))],
     gateway: GatewayDep,
     status: str = "all",
     q: str = "",
@@ -638,7 +671,11 @@ async def list_order_history(
 
 @router.get("/orders/{name}/detail")
 async def order_detail(
-    name: str, session: SessionDep, _user: CurrentUser, gateway: GatewayDep
+    name: str,
+    session: SessionDep,
+    _user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("order:read"))],
+    gateway: GatewayDep,
 ) -> dict:
     """订单详情：账本信息 + 事件时间线 + 内核当前状态（若还在内核里）。"""
     found = await session.execute(select(OrderLedger).where(OrderLedger.kernel_name == name))
@@ -647,7 +684,11 @@ async def order_detail(
         try:
             ko = await gateway.get_transport_order(name)
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=404, detail="订单不存在") from e
+            # 内核超时/500/连接失败不是"订单不存在"；只有 KernelApiError 的 404 才是
+            status = getattr(e, "status", None)
+            if status == 404:
+                raise HTTPException(status_code=404, detail="订单不存在") from e
+            raise HTTPException(status_code=502, detail="内核读取订单失败") from e
         row = _kernel_only_row(ko)
         row["events"] = []
         row["in_kernel"] = True
@@ -697,7 +738,9 @@ async def withdraw_order(
     try:
         current = await gateway.get_transport_order(name)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=404, detail=f"订单不存在或读取失败: {str(e)[:200]}") from e
+        if getattr(e, "status", None) == 404:
+            raise HTTPException(status_code=404, detail="订单不存在") from e
+        raise HTTPException(status_code=502, detail="内核读取订单失败") from e
     state = str(current.get("state", ""))
     terminal = state in ("FINISHED", "WITHDRAWN", "FAILED", "UNROUTABLE")
     if terminal and not immediate:

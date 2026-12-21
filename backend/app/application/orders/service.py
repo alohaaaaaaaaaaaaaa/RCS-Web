@@ -52,6 +52,19 @@ class OrderLedgerService:
         self._session = session
         self._gateway = gateway
 
+    async def find_by_idempotency(
+        self, site_id: uuid.UUID, idempotency_key: str
+    ) -> OrderLedger | None:
+        """按幂等键查已有账本（用于在选车之前短路重复下单）。"""
+        return (
+            await self._session.execute(
+                select(OrderLedger).where(
+                    OrderLedger.site_id == site_id,
+                    OrderLedger.idempotency_key == idempotency_key,
+                )
+            )
+        ).scalars().first()
+
     async def record_order(
         self,
         site_id: uuid.UUID,
@@ -62,14 +75,7 @@ class OrderLedgerService:
     ) -> tuple[OrderLedger, bool]:
         """记账；幂等键重复时返回已有记录（reused=True，不重复下单）。"""
         if idempotency_key:
-            existing = (
-                await self._session.execute(
-                    select(OrderLedger).where(
-                        OrderLedger.site_id == site_id,
-                        OrderLedger.idempotency_key == idempotency_key,
-                    )
-                )
-            ).scalars().first()
+            existing = await self.find_by_idempotency(site_id, idempotency_key)
             if existing is not None:
                 return existing, True
         ledger = OrderLedger(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 
+from app.adapters.kernel_client.http import KernelApiError
+
 
 def minimal_payload(name: str = "TestPlant") -> dict:
     return {
@@ -73,7 +75,7 @@ class FakeKernel:
 
     async def get_transport_order(self, name):
         if name not in self.orders:
-            raise RuntimeError("404 not found")
+            raise KernelApiError("GET", f"/transportOrders/{name}", 404, "not found")
         return dict(self.orders[name])
 
     async def get_vehicle(self, name):

@@ -305,11 +305,39 @@ class PublishService:
 
     @staticmethod
     def _verify(compiled: dict, fetched: dict) -> dict:
-        """发布后核对：比较各集合的名字集（kernel 会补充计算字段，不能整模比较）。"""
+        """发布后核对：名字集 + 关键语义字段（坐标/端点/限速）都要一致。
+
+        kernel 会补计算字段（如 path.length 可能被重算），所以不做整模比较；
+        但只比名字集不够——把端点改掉、坐标或限速改掉，校验也会通过。
+        """
         keys = ("points", "paths", "locations", "locationTypes", "blocks", "vehicles")
 
         def name_set(model: dict, key: str) -> set[str]:
             return {str(i.get("name")) for i in (model.get(key) or []) if i.get("name")}
+
+        def semantic(model: dict, key: str) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for item in model.get(key) or []:
+                name = str(item.get("name"))
+                if key == "points":
+                    payload = {"position": item.get("position"), "type": item.get("type")}
+                elif key == "paths":
+                    payload = {
+                        "srcPointName": item.get("srcPointName"),
+                        "destPointName": item.get("destPointName"),
+                        "maxVelocity": item.get("maxVelocity"),
+                        "maxReverseVelocity": item.get("maxReverseVelocity"),
+                    }
+                elif key == "locations":
+                    payload = {
+                        "position": item.get("position"),
+                        "typeName": item.get("typeName"),
+                        "links": item.get("links"),
+                    }
+                else:
+                    continue
+                out[name] = json.dumps(payload, sort_keys=True, default=str)
+            return out
 
         diffs = []
         for key in keys:
@@ -319,6 +347,11 @@ class PublishService:
                     f"{key}: 提交{len(a)}/实际{len(b)} "
                     f"(missing={sorted(b - a)}, extra={sorted(a - b)})"
                 )
+            elif key in ("points", "paths", "locations"):
+                sa, sb = semantic(compiled, key), semantic(fetched, key)
+                changed = [n for n in sa if sa[n] != sb.get(n)]
+                if changed:
+                    diffs.append(f"{key}: 内容与提交不一致 {changed[:5]}")
         return {"ok": not diffs, "detail": "; ".join(diffs)}
 
     async def _supersede_previous_active(self, job: PublishJob) -> None:

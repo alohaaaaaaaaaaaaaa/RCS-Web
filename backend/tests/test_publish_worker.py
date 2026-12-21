@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import Map, MapVersion, PublishJob, Site, User
+from app.application.plant_model.precheck import compile_model
 from app.application.publish.worker import (
     claim_job,
     process_one,
@@ -129,7 +130,7 @@ async def test_process_one_no_job(session_factory) -> None:
 async def test_recover_active_when_kernel_matches(session: AsyncSession) -> None:
     _, version, job = await seed(session)
     kernel = FakeKernel()
-    kernel.model = copy.deepcopy(version.payload)  # 内核已是新模型
+    kernel.model = compile_model(version.payload)  # 内核已是新模型（编译后形状）
     job.state = "PUBLISHING"
     job.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
     await session.commit()

@@ -79,19 +79,23 @@ class HttpKernelGateway:
         await self._call("PUT", "/plantModel", model)
 
     async def lock_path(self, name: str, locked: bool) -> None:
-        await self._call("PUT", f"/paths/{name}/locked?newValue={str(locked).lower()}")
+        await self._call(
+            "PUT", f"/paths/{quote(name, safe='')}/locked?newValue={str(locked).lower()}"
+        )
 
     async def lock_location(self, name: str, locked: bool) -> None:
-        await self._call("PUT", f"/locations/{name}/locked?newValue={str(locked).lower()}")
+        await self._call(
+            "PUT", f"/locations/{quote(name, safe='')}/locked?newValue={str(locked).lower()}"
+        )
 
     async def topology_update(self, paths: list[str] | None = None) -> None:
         await self._call("POST", "/plantModel/topologyUpdateRequest", {"paths": paths or []})
 
     async def create_transport_order(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._call("POST", f"/transportOrders/{name}", payload)
+        return await self._call("POST", f"/transportOrders/{quote(name, safe='')}", payload)
 
     async def get_transport_order(self, name: str) -> dict[str, Any]:
-        return await self._call("GET", f"/transportOrders/{name}")
+        return await self._call("GET", f"/transportOrders/{quote(name, safe='')}")
 
     async def list_transport_orders(self) -> list[dict[str, Any]]:
         return await self._call("GET", "/transportOrders")
@@ -99,13 +103,13 @@ class HttpKernelGateway:
     async def withdraw_order(self, name: str, immediate: bool = False) -> None:
         # immediate=true：不等车辆确认，直接释放车辆与其占用的资源（用于车辆没回报结束的卡单）
         suffix = "?immediate=true" if immediate else ""
-        await self._call("POST", f"/transportOrders/{name}/withdrawal{suffix}")
+        await self._call("POST", f"/transportOrders/{quote(name, safe='')}/withdrawal{suffix}")
 
     async def set_intended_vehicle(self, name: str, vehicle: str) -> None:
-        await self._call("PUT", f"/transportOrders/{name}/intendedVehicle", vehicle)
+        await self._call("PUT", f"/transportOrders/{quote(name, safe='')}/intendedVehicle", vehicle)
 
     async def immediate_assignment(self, name: str) -> None:
-        await self._call("POST", f"/transportOrders/{name}/immediateAssignment")
+        await self._call("POST", f"/transportOrders/{quote(name, safe='')}/immediateAssignment")
 
     async def trigger_dispatcher(self) -> None:
         await self._call("POST", "/transportOrders/dispatcher/trigger")
@@ -114,13 +118,13 @@ class HttpKernelGateway:
         return await self._call("GET", "/vehicles")
 
     async def get_vehicle(self, name: str) -> dict[str, Any]:
-        return await self._call("GET", f"/vehicles/{name}")
+        return await self._call("GET", f"/vehicles/{quote(name, safe='')}")
 
     async def pause_vehicle(self, name: str) -> None:
-        await self._call("PUT", f"/vehicles/{name}/paused?newValue=true")
+        await self._call("PUT", f"/vehicles/{quote(name, safe='')}/paused?newValue=true")
 
     async def resume_vehicle(self, name: str) -> None:
-        await self._call("PUT", f"/vehicles/{name}/paused?newValue=false")
+        await self._call("PUT", f"/vehicles/{quote(name, safe='')}/paused?newValue=false")
 
     async def set_integration_level(self, name: str, level: str) -> None:
         # 名称/枚举值进 URL 前编码，避免空格、& 等改变 query 语义
@@ -135,15 +139,17 @@ class HttpKernelGateway:
         body: dict[str, Any] = {"destinationPoints": destinations}
         if source:
             body["sourcePoint"] = source
-        result = await self._call("POST", f"/vehicles/{vehicle}/routeComputationQuery", body)
+        vehicle_q = quote(vehicle, safe="")
+        result = await self._call("POST", f"/vehicles/{vehicle_q}/routeComputationQuery", body)
         return (result or {}).get("routes") or []
 
     async def set_comm_adapter_enabled(self, name: str, enabled: bool) -> None:
-        url = f"/vehicles/{name}/commAdapter/enabled?newValue={str(enabled).lower()}"
+        name_q = quote(name, safe="")
+        url = f"/vehicles/{name_q}/commAdapter/enabled?newValue={str(enabled).lower()}"
         await self._call("PUT", url)
 
     async def send_comm_adapter_message(self, name: str, message: dict[str, Any]) -> None:
-        await self._call("POST", f"/vehicles/{name}/commAdapter/message", message)
+        await self._call("POST", f"/vehicles/{quote(name, safe='')}/commAdapter/message", message)
 
     async def sse(
         self,

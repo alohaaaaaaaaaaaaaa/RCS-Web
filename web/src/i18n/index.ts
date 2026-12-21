@@ -186,7 +186,7 @@ const dict: Record<string, { zh: string; en: string }> = {
   'alarms.status': { zh: '状态', en: 'Status' },
 
   'approvals.title': { zh: '审批中心', en: 'Approvals' },
-  'approvals.subtitle': { zh: '发布到现场前的双人确认', en: 'Two-person confirmation before publishing to site' },
+  'approvals.subtitle': { zh: '发布到现场前的审批确认', en: 'Approval confirmation before publishing to site' },
   'approvals.pending': { zh: '待审批', en: 'Pending' },
   'approvals.history': { zh: '历史', en: 'History' },
   'approvals.approve': { zh: '通过', en: 'Approve' },
@@ -1123,9 +1123,9 @@ const dict: Record<string, { zh: string; en: string }> = {
 
 }
 
-const locale = ref<Locale>(
-  (typeof localStorage !== 'undefined' && (localStorage.getItem(STORAGE_KEY) as Locale)) || 'zh',
-)
+const storedLocale = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null
+// localStorage 可被任何脚本写脏：只接受已知 locale，否则全站 t() 返回 undefined
+const locale = ref<Locale>(storedLocale === 'en' ? 'en' : 'zh')
 
 export function useI18n() {
   const t = (key: string, params?: Record<string, string | number>): string => {

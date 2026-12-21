@@ -40,7 +40,7 @@ async def proxy_get(
     request: Request,
     _perm: Annotated[User, Depends(require_permission("kernel:read"))],
 ) -> Any:
-    if not path.startswith(ALLOWED_PREFIXES):
+    if not path.startswith(ALLOWED_PREFIXES) or ".." in path.split("/"):
         raise HTTPException(status_code=403, detail="仅允许只读查询路径")
     settings = get_settings()
     url = f"{settings.kernel_base_url.rstrip('/')}/{path}"

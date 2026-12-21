@@ -33,6 +33,7 @@ logger = logging.getLogger("rcsweb.publish.worker")
 INTERMEDIATE_STATES = ("QUIESCING", "PUBLISHING", "VERIFYING", "ROLLING_BACK")
 CLAIMABLE_STATES = ("QUEUED",)
 DEFAULT_LEASE_S = 600
+MAX_ATTEMPTS = 3
 
 # 进程内唤醒信号（单实例低延迟）；多实例靠 poll 兜底
 wake_event: asyncio.Event | None = None
@@ -100,21 +101,41 @@ async def process_one(
             return False
         job_id = job.id
         site_id = job.site_id
+        attempts = job.attempts
 
     gateway = gateway_factory()
     try:
+        if attempts > MAX_ATTEMPTS:
+            # 崩溃/异常导致租约过期后被反复抢占：封顶，别再无限重试
+            logger.error("publish job %s exceeded max attempts (%s)", job_id, attempts)
+            await _mark_failed(session_factory, job_id, f"exceeded max attempts ({attempts})")
+            return True
         async with session_factory() as session:
             svc = PublishService(session, gateway)
             try:
                 await svc.execute(job_id)
             except PublishError as e:
                 logger.warning("publish job %s failed: %s", job_id, e)
-        await _release_lease(session_factory, job_id)
     finally:
+        # 无论 execute 抛什么（含回滚再次抛错）都要释放租约；否则该任务永远卡在
+        # QUEUED + 已有租约，直到租约过期被再次抢占（无限重试）。
+        await _release_lease(session_factory, job_id)
         await gateway.aclose()
     if site_id:  # 触发后续动作（告警/审计由服务内部完成）
         logger.info("publish job %s done", job_id)
     return True
+
+
+async def _mark_failed(session_factory, job_id: uuid.UUID, error: str) -> None:
+    async with session_factory() as session:
+        job = await session.get(PublishJob, job_id)
+        if job is not None and job.state != "ACTIVE":
+            job.state = "FAILED"
+            job.error = error[:2000]
+            job.updated_at = datetime.now(UTC)
+            job.lease_owner = None
+            job.lease_expires_at = None
+            await session.commit()
 
 
 async def _release_lease(session_factory, job_id: uuid.UUID) -> None:

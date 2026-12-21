@@ -929,8 +929,11 @@ function normalizeOrder(raw: SseOrderState): OrderState {
 }
 
 function handleEvent(e: MessageEvent) {
-  const data = JSON.parse(e.data) as {
-    currentObjectState?: SseVehicleState | SseOrderState
+  let data: { currentObjectState?: SseVehicleState | SseOrderState }
+  try {
+    data = JSON.parse(e.data)
+  } catch {
+    return // 坏帧不应打断整个 SSE 事件流
   }
   const cur = data.currentObjectState
   if (!cur || typeof cur.name !== 'string') return

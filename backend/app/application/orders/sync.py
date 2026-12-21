@@ -13,10 +13,10 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.persistence.models import OrderLedger
+from app.adapters.persistence.models import OrderEvent, OrderLedger
 from app.application.orders.service import OrderLedgerService
 
 logger = logging.getLogger("rcsweb.order_sync")
@@ -53,16 +53,32 @@ async def scan_stalled_orders(
             created_at = datetime.fromisoformat(str(creation).replace("Z", "+00:00"))
         except ValueError:
             continue
-        if settings_now - created_at < timedelta(seconds=threshold_s):
-            continue
         name = order.get("name")
-        found.append({"order": name, "state": order.get("state")})
-
         ledger = (
             await session.execute(
                 select(OrderLedger).where(OrderLedger.kernel_name == name)
             )
         ).scalars().first()
+        # 无进展的计时起点 = 最后一次状态迁移，不是 creationTime：
+        # 排队 12 分钟才被车接的单，不该刚进入 BEING_PROCESSED 就被判滞留。
+        last_progress = created_at
+        if ledger is not None:
+            last_change = (
+                await session.execute(
+                    select(func.max(OrderEvent.occurred_at)).where(
+                        OrderEvent.order_id == ledger.id,
+                        OrderEvent.event_type.in_(("state_changed", "adopted_from_kernel")),
+                    )
+                )
+            ).scalar()
+            if last_change is not None:
+                if last_change.tzinfo is None:
+                    last_change = last_change.replace(tzinfo=UTC)
+                last_progress = last_change
+        if settings_now - last_progress < timedelta(seconds=threshold_s):
+            continue
+        found.append({"order": name, "state": order.get("state")})
+
         if ledger is not None and ledger.state not in ("WITHDRAWN", "FAILED", "FINISHED"):
             # 账本标记滞留（append 事件）
             ledger_svc = OrderLedgerService(session, gateway=None)  # type: ignore[arg-type]
