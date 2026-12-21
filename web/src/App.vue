@@ -232,7 +232,8 @@ function logout() {
   >
     <NMessageProvider placement="top">
       <NDialogProvider>
-        <LoginGate v-if="!session.loggedIn" :mode="mode" />
+        <div v-if="!session.ready" class="boot-wait" aria-hidden="true"></div>
+        <LoginGate v-else-if="!session.loggedIn" :mode="mode" />
 
         <NLayout v-else has-sider class="app">
           <NLayoutSider

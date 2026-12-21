@@ -7,6 +7,8 @@ const LEGACY_KEYS = ['otw_token', 'otw_refresh']
 
 export const session = reactive({
   loggedIn: false,
+  // /auth/me 回来之前不要先渲染登录门卡（否则刷新会闪一下登录页）
+  ready: false,
   username: localStorage.getItem(USER_KEY) ?? '',
 })
 
@@ -32,16 +34,18 @@ export async function initSession(): Promise<void> {
   for (const k of LEGACY_KEYS) localStorage.removeItem(k)
   try {
     const res = await fetch('/api/auth/me')
-    if (!res.ok) {
+    if (res.ok) {
+      const me = (await res.json()) as { username?: string; display_name?: string }
+      session.loggedIn = true
+      if (me.username) setSessionUser(me.username)
+    } else {
       session.loggedIn = false
-      return
     }
-    const me = (await res.json()) as { username?: string; display_name?: string }
-    session.loggedIn = true
-    if (me.username) setSessionUser(me.username)
   } catch {
     /* 离线时保持未登录 */
   }
+  // /auth/me 回来之前 App 先显示空白占位，避免闪一下登录页（可能 cookie 已登录）
+  session.ready = true
 }
 
 /** Revoke the refresh cookie server-side, then clear local state. */
@@ -63,6 +67,7 @@ export async function login(username: string, password: string): Promise<void> {
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
   // 令牌在 Set-Cookie 里（httpOnly），这里只认状态
   session.loggedIn = true
+  session.ready = true
   setSessionUser(username)
 }
 
