@@ -69,3 +69,9 @@ They remain under their respective upstream licenses.
 Full license texts are available from the upstream links above and from the
 installed package metadata. The AGPL-3.0-or-later license for RCS-Web itself is in
 [`LICENSE`](LICENSE).
+
+## API specification
+
+The YAML files in `vendor/openapi-v1/` are the unmodified [openTCS Web API v1 specification](https://github.com/openTCS/opentcs/tree/8c7e0f40c66d070437cc9617eadf8864f7d67145/opentcs-documentation/src/docs/service-web-api-v1)
+from release 7.5.0, © The openTCS Authors. The specification is provided under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

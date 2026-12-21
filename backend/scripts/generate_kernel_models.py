@@ -11,16 +11,20 @@ kernel 升级到 v8 时：替换 vendor 目录 + 输出文件名，重新生成�
 
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-INPUT = ROOT / "vendor" / "openapi-v1" / "openapi.yaml"
+INPUT = ROOT.parent / "vendor" / "openapi-v1" / "openapi.yaml"
 OUTPUT = ROOT / "app" / "adapters" / "kernel_client" / "generated_v1.py"
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    args = parser.parse_args()
     if not INPUT.exists():
         print(f"input not found: {INPUT}", file=sys.stderr)
         return 1
@@ -28,7 +32,12 @@ def main() -> int:
         "datamodel-codegen",
         "--input", str(INPUT),
         "--input-file-type", "openapi",
-        "--output", str(OUTPUT),
+        "--output", str(args.output),
+        "--disable-timestamp",
+        "--openapi-scopes", "paths",
+        "--formatters", "builtin",
+        "--output-model-type", "pydantic_v2.BaseModel",
+        "--target-python-version", "3.12",
         "--use-union-operator",
         "--enum-field-as-literal", "all",
     ]
