@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,6 +16,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import OrderEvent, OrderLedger, User
+from app.api.order_errors import OrderError, order_fields, state_fields
 from app.api.site_scope import local_site_id
 from app.application.audit.service import AuditService
 from app.application.fleet.discovery import get_discovery
@@ -30,12 +33,14 @@ from app.application.orders.service import (
     IdempotencyConflict,
     OrderLedgerService,
     kernel_name_filter,
+    terminal_conflict,
 )
 from app.core.db import get_session
 from app.core.deps import GatewayDep
-from app.core.model_lock import order_confirmation_lock, order_submission_lock
-from app.core.rbac import require_permission
+from app.core.model_lock import ModelBusyError, order_confirmation_lock, order_submission_lock
+from app.core.rbac import require_permission, user_permissions
 from app.core.security import CurrentUser
+from app.core.site_context import SiteResolutionError
 
 logger = logging.getLogger("rcsweb.api.orders")
 router = APIRouter(tags=["orders"])
@@ -66,6 +71,24 @@ class ReconcileApplyBody(BaseModel):
     orders: list[str] | None = None
 
 
+@asynccontextmanager
+async def _submission_site(
+    session: AsyncSession, name: str | None, code: str | None = None
+) -> AsyncIterator[uuid.UUID]:
+    try:
+        async with order_submission_lock(session):
+            try:
+                site_id = await local_site_id(session, code=code)
+            except HTTPException as exc:
+                raise OrderError(
+                    exc.status_code, exc.detail, order_fields("SITE_MISMATCH", name)
+                ) from exc
+            yield site_id
+    except ModelBusyError as exc:
+        reason = "SITE_MISMATCH" if isinstance(exc.__cause__, SiteResolutionError) else "MODEL_BUSY"
+        raise OrderError(409, str(exc), order_fields(reason, name)) from exc
+
+
 @router.post("/orders")
 async def create_order(
     body: CreateOrderBody,
@@ -74,8 +97,7 @@ async def create_order(
     _perm: Annotated[User, Depends(require_permission("order:create"))],
     gateway: GatewayDep,
 ) -> dict[str, Any]:
-    async with order_submission_lock(session):
-        site_id = await local_site_id(session, code=body.site_code)
+    async with _submission_site(session, body.name, body.site_code) as site_id:
         svc = OrderLedgerService(session, gateway)
         try:
             ledger, reused, error = await svc.dispatch(
@@ -83,15 +105,11 @@ async def create_order(
                 body.destinations, body.intendedVehicle, user.id, body.idempotency_key,
             )
         except (DuplicateOrderName, IdempotencyConflict, SelectionError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            status = 502 if exc.code == "KERNEL_UNAVAILABLE" else 409
+            raise OrderError(status, str(exc), order_fields(exc.code, body.name)) from exc
         if error:
-            state = (
-                ledger.state if ledger.state in ("FAILED", "WITHDRAWN", "WITHDRAWING")
-                else "RECONCILING"
-            )
-            raise HTTPException(
-                status_code=409 if reused else 502, detail=error,
-                headers={"X-Order-State": state},
+            raise OrderError(
+                409 if reused else 502, error, state_fields(ledger.kernel_name, ledger.state)
             )
         pending = not reused and ledger.state != "FINISHED" and not await svc.trigger_dispatcher()
         return {
@@ -381,6 +399,24 @@ async def list_order_history(
     return {"items": items[:limit], "more": len(items) > limit, "counts": counts}
 
 
+async def _read_order(
+    gateway: GatewayDep, name: str, ledger: OrderLedger | None,
+) -> dict[str, Any] | None:
+    try:
+        current = await gateway.get_transport_order(name)
+    except Exception as exc:
+        if getattr(exc, "status", None) == 404:
+            if ledger is not None:
+                return None
+            raise OrderError(404, "订单不存在", order_fields("ORDER_NOT_FOUND", name)) from exc
+        raise OrderError(
+            502, "内核读取订单失败", state_fields(name, "RECONCILING")
+        ) from exc
+    if not isinstance(current, dict) or current.get("name") != name or not current.get("state"):
+        raise OrderError(502, "内核订单回执无效", state_fields(name, "RECONCILING"))
+    return current
+
+
 @router.get("/orders/{name}/detail")
 async def order_detail(
     name: str,
@@ -392,25 +428,14 @@ async def order_detail(
     """订单详情：账本信息 + 事件时间线 + 内核当前状态（若还在内核里）。"""
     site_id = await local_site_id(session)
     o = await _local_order(session, site_id, name)
+    ko = await _read_order(gateway, name, o)
     if o is None:
-        try:
-            ko = await gateway.get_transport_order(name)
-        except Exception as e:
-            # 内核超时/500/连接失败不是"订单不存在"；只有 KernelApiError 的 404 才是
-            status = getattr(e, "status", None)
-            if status == 404:
-                raise HTTPException(status_code=404, detail="订单不存在") from e
-            raise HTTPException(status_code=502, detail="内核读取订单失败") from e
+        assert ko is not None
         row = _kernel_only_row(ko)
         row["events"] = []
         row["in_kernel"] = True
         return row
-    kernel: dict[str, Any] = {}
-    try:
-        kernel = {name: await gateway.get_transport_order(name)}
-    except Exception as exc:
-        if getattr(exc, "status", None) != 404:
-            raise HTTPException(status_code=502, detail="内核读取订单失败") from exc
+    kernel = {name: ko} if ko is not None else {}
     users = {}
     if o.created_by:
         u = await session.get(User, o.created_by)
@@ -450,7 +475,7 @@ async def _local_order(
         select(OrderLedger).where(OrderLedger.kernel_name == name)
     )
     if row is not None and row.site_id != site_id:
-        raise HTTPException(status_code=404, detail="订单不存在")
+        raise OrderError(404, "订单不存在", order_fields("ORDER_NOT_FOUND", name))
     return row
 
 
@@ -475,7 +500,9 @@ async def _verify_unassigned(gateway: GatewayDep, row: OrderLedger) -> None:
             raise HTTPException(status_code=409, detail="车端停稳或位置未确认，禁止核销")
 
 
-@router.post("/orders/{name}/confirm-result")
+@router.post(
+    "/orders/{name}/confirm-result", dependencies=[Depends(require_permission("vehicle:control"))]
+)
 async def confirm_result(
     name: str,
     body: ConfirmResultBody,
@@ -521,15 +548,14 @@ async def withdraw_order(
     immediate: bool = False,
 ) -> dict[str, Any]:
     """撤单只表示请求已发送。终态挂单的释放需单独确认车辆停稳。"""
-    async with order_submission_lock(session):
-        site_id = await local_site_id(session)
+    if immediate and "vehicle:control" not in await user_permissions(session, user):
+        raise HTTPException(status_code=403, detail="缺少权限: vehicle:control")
+    async with _submission_site(session, name) as site_id:
         ledger = await _local_order(session, site_id, name)
-        try:
-            current = await gateway.get_transport_order(name)
-        except Exception as exc:
-            if getattr(exc, "status", None) == 404:
-                raise HTTPException(status_code=404, detail="订单不存在") from exc
-            raise HTTPException(status_code=502, detail="内核读取订单失败") from exc
+        current = await _read_order(gateway, name, ledger)
+        if current is None:
+            assert ledger is not None
+            raise OrderError(404, "内核没有该订单，请核对账本", state_fields(name, ledger.state))
         state = str(current.get("state", ""))
         terminal = state in ("FINISHED", "WITHDRAWN", "FAILED", "UNROUTABLE")
         if immediate:
@@ -555,7 +581,14 @@ async def withdraw_order(
             await session.commit()
             return {"ok": True, "order": name, "state": state, "released": vehicle}
         if terminal:
-            raise HTTPException(status_code=409, detail=f"订单已处于终态 {state}，不能撤单")
+            if ledger is not None:
+                if terminal_conflict(ledger.state, state):
+                    raise OrderError(
+                        409, "订单终态不一致，请先对账", state_fields(name, "RECONCILING")
+                    )
+                if ledger.state == "WITHDRAWN":
+                    state = "WITHDRAWN"
+            raise OrderError(409, f"订单已处于终态 {state}，不能撤单", state_fields(name, state))
         svc = OrderLedgerService(session, gateway)
         await AuditService(session).record(
             site_id, "order.withdraw_requested", "order", name, actor=user.id,
@@ -564,7 +597,9 @@ async def withdraw_order(
         if ledger is not None:
             await svc.begin_withdrawal(ledger, state)
             if ledger.state != "WITHDRAWING":
-                raise HTTPException(status_code=409, detail="账本已处于终态，请先对账")
+                raise OrderError(
+                    409, "账本已处于终态，请先对账", state_fields(name, "RECONCILING")
+                )
         await session.commit()
         try:
             await gateway.withdraw_order(name, immediate=False)
@@ -578,12 +613,18 @@ async def withdraw_order(
             observed = None
         if ledger is not None:
             ledger = await svc.sync_state(ledger.id, str(observed or ""))
+            if terminal_conflict(ledger.state, observed):
+                raise OrderError(
+                    409, "订单终态不一致，请先对账", state_fields(name, "RECONCILING")
+                )
             observed = ledger.state
         if observed == "WITHDRAWN":
             return {"ok": True, "order": name, "state": observed, "pending": False}
         if observed in ("FINISHED", "FAILED", "UNROUTABLE"):
-            raise HTTPException(status_code=409, detail=f"订单已结束（{observed}），撤单未生效")
-        return {"ok": True, "order": name, "state": "WITHDRAWING", "pending": True}
+            raise OrderError(
+                409, f"订单已结束（{observed}），撤单未生效", state_fields(name, observed)
+            )
+        return {"ok": True, "pending": True, **state_fields(name, "WITHDRAWING")}
 
 
 @router.post("/orders/reconcile")
@@ -597,7 +638,9 @@ async def reconcile(
     return await ledger_svc.reconcile(site_id)
 
 
-@router.post("/orders/reconcile/discard")
+@router.post(
+    "/orders/reconcile/discard", dependencies=[Depends(require_permission("vehicle:control"))]
+)
 async def reconcile_discard(
     session: SessionDep,
     user: CurrentUser,
@@ -653,7 +696,9 @@ async def reconcile_discard(
     return {"closed": closed, "count": len(closed)}
 
 
-@router.post("/orders/reconcile/apply")
+@router.post(
+    "/orders/reconcile/apply", dependencies=[Depends(require_permission("vehicle:control"))]
+)
 async def reconcile_apply(
     session: SessionDep,
     user: CurrentUser,
@@ -661,8 +706,6 @@ async def reconcile_apply(
     body: ReconcileApplyBody | None = None,
 ) -> dict[str, Any]:
     # 重放/撤回属于危险操作：要求 order:cancel 权限
-    from app.core.rbac import user_permissions
-
     perms = await user_permissions(session, user)
     if not {"order:cancel", "order:create"}.issubset(perms):
         raise HTTPException(status_code=403, detail="需要撤单和建单权限")

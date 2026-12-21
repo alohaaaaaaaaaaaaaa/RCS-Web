@@ -20,16 +20,18 @@ from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
+import httpx
 from sqlalchemy import JSON, ColumnElement, String, any_, false, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.kernel_client.base import KernelGateway
+from app.adapters.kernel_client.http import KernelApiError
 from app.adapters.persistence.models import OrderEvent, OrderLedger
 from app.application.audit.service import AuditService
 from app.application.orders.notify import dispatch as dispatch_webhook
-from app.application.orders.selection import choose_vehicle
+from app.application.orders.selection import SelectionError, choose_vehicle
 from app.core.model_lock import order_submission_lock
 
 logger = logging.getLogger("rcsweb.orders")
@@ -38,9 +40,13 @@ logger = logging.getLogger("rcsweb.orders")
 class DuplicateOrderName(ValueError):
     """订单名属于另一份请求。"""
 
+    code = "DUPLICATE_ORDER_NAME"
+
 
 class IdempotencyConflict(ValueError):
     """An idempotency key cannot select a different job."""
+
+    code = "IDEMPOTENCY_CONFLICT"
 
 
 def _now_ms() -> int:
@@ -74,6 +80,15 @@ _KERNEL_TO_LEDGER = {
 
 _FINAL = ("FINISHED", "WITHDRAWN", "FAILED")
 OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING", "WITHDRAWING")
+
+
+def terminal_conflict(ledger_state: str, kernel_state: str | None) -> bool:
+    """内核撤单后可能转 FAILED；其他不一致的终态都需要核实。"""
+    observed = _KERNEL_TO_LEDGER.get(kernel_state or "")
+    return (
+        ledger_state in _FINAL and observed in _FINAL and observed != ledger_state
+        and not (ledger_state == "WITHDRAWN" and observed == "FAILED")
+    )
 
 
 class LedgerStatus(NamedTuple):
@@ -136,7 +151,12 @@ class OrderLedgerService:
             if existing is not None:
                 _same_intent(existing, destinations, intended or "")
                 return existing, True, await self.check_reuse(existing)
-        selected = await choose_vehicle(self._gateway, destinations, intended)
+        # Only failures before reserving an order can certify that nothing
+        # reached the kernel. A later timeout must retain the order identity.
+        try:
+            selected = await choose_vehicle(self._gateway, destinations, intended)
+        except (KernelApiError, httpx.HTTPError, OSError) as exc:
+            raise SelectionError("无法核实内核状态", "KERNEL_UNAVAILABLE") from exc
         payload = {
             "incompleteName": False, "destinations": destinations, "intendedVehicle": selected,
         }
@@ -424,10 +444,7 @@ class OrderLedgerService:
         for name, ledger in ledger_orders.items():
             kernel_state = kernel_orders.get(name)
             if ledger.state in _FINAL:
-                observed = _KERNEL_TO_LEDGER.get(kernel_state or "")
-                if observed in _FINAL and observed != ledger.state and not (
-                    ledger.state == "WITHDRAWN" and observed == "FAILED"
-                ):
+                if terminal_conflict(ledger.state, kernel_state):
                     diffs.append({"order": name, "issue": "terminal_conflict",
                                   "kernel_state": kernel_state, "action": "verify"})
                 elif kernel_state is not None and _KERNEL_TO_LEDGER.get(kernel_state) not in _FINAL:

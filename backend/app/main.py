@@ -281,8 +281,17 @@ def create_app() -> FastAPI:
     from fastapi.responses import JSONResponse
 
     from app.adapters.kernel_client.http import KernelApiError
+    from app.api.order_errors import OrderError
     from app.core.model_lock import ModelBusyError
     from app.core.request_context import get_request_id
+
+    @app.exception_handler(OrderError)
+    async def _order_error(request: Request, exc: OrderError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            headers=exc.headers,
+            content={"detail": exc.detail, **exc.fields},
+        )
 
     @app.exception_handler(ModelBusyError)
     async def _model_busy(request: Request, exc: ModelBusyError) -> JSONResponse:

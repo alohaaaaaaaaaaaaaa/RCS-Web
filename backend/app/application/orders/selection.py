@@ -14,6 +14,10 @@ from app.core.config import get_settings
 class SelectionError(ValueError):
     """No safe vehicle or route for this request."""
 
+    def __init__(self, detail: str, code: str) -> None:
+        super().__init__(detail)
+        self.code = code
+
 
 def destination_name(d: dict[str, Any]) -> str:
     return str(d.get("locationName") or d.get("location") or d.get("pointName") or "")
@@ -29,38 +33,48 @@ async def choose_vehicle(
     route cost plus a penalty for paths other moving vehicles hold wins.
     """
     if not destinations or any(not destination_name(d).strip() for d in destinations):
-        raise SelectionError("每个订单必须有明确的目的地")
+        raise SelectionError("每个订单必须有明确的目的地", "INVALID_DESTINATION")
     vehicles = await gateway.list_vehicles()
     model = await gateway.get_plant_model() or {}
     definitions = {v["name"]: v for v in model.get("vehicles") or [] if v.get("name")}
     discovery = get_discovery()
-    locations = {
-        str(loc.get("name")): [
-            str(link.get("pointName"))
-            for link in (loc.get("links") or [])
-            if link.get("pointName")
-        ]
-        for loc in model.get("locations") or []
+    locations = {str(loc["name"]): loc for loc in model.get("locations") or [] if loc.get("name")}
+    operations = {
+        t["name"]: t["allowedOperations"] for t in model.get("locationTypes") or []
+        if t.get("name") and isinstance(t.get("allowedOperations"), list)
     }
-    dest_points: dict[str, list[str]] = {}
-    point_to_dest: dict[str, set[str]] = {}
-    all_points: list[str] = []
-    for d in destinations:
-        name = destination_name(d)
-        if not name:
-            continue
-        points = locations.get(name) or [name]
-        dest_points[name] = points
-        for point in points:
-            point_to_dest.setdefault(point, set()).add(name)
-            if point not in all_points:
-                all_points.append(point)
-
     points_map = {
         str(p.get("name")): p.get("position") or {}
         for p in model.get("points") or []
         if p.get("name")
     }
+    # 同一库位的装货和卸货可能分别限制在不同停车点。
+    targets_by_index: dict[int, str] = {}
+    point_to_dest: dict[str, set[int]] = {}
+    all_points: list[str] = []
+    for index, d in enumerate(destinations):
+        name = destination_name(d)
+        location = locations.get(name)
+        # 完整模型允许直达点位。旧网关缺少库位或动作元数据时交给内核判断。
+        if location is None and "locations" in model and name not in points_map:
+            raise SelectionError(f"找不到目的地 {name}", "LOCATION_NOT_FOUND")
+        if location and location.get("locked"):
+            raise SelectionError(f"目的地 {name} 已锁闭", "LOCATION_LOCKED")
+        allowed = operations.get((location or {}).get("typeName"))
+        links = (location or {}).get("links") or []
+        operation = d.get("operation", "NOP")
+        points = [
+            str(link["pointName"]) for link in links if link.get("pointName")
+            and (not link.get("allowedOperations") or operation in link["allowedOperations"])
+        ]
+        if (allowed is not None and operation not in allowed) or (links and not points):
+            raise SelectionError(f"目的地 {name} 不支持操作 {operation}", "INVALID_OPERATION")
+        targets_by_index[index] = name
+        for point in points or [name]:
+            point_to_dest.setdefault(point, set()).add(index)
+            if point not in all_points:
+                all_points.append(point)
+
     xs = [float(p.get("x", 0)) for p in points_map.values()]
     ys = [float(p.get("y", 0)) for p in points_map.values()]
     bounds = (min(xs), max(xs), min(ys), max(ys)) if xs and ys else None
@@ -93,9 +107,6 @@ async def choose_vehicle(
 
     orders_raw = await gateway.list_transport_orders() or []
     locked_paths = {p["name"] for p in model.get("paths") or [] if p.get("locked")}
-    for loc in model.get("locations") or []:
-        if loc.get("locked") and loc.get("name") in dest_points:
-            raise SelectionError(f"目的地 {loc['name']} 已锁闭")
     orders_by_name = {str(o.get("name") or ""): o for o in orders_raw}
 
     TERMINAL_ORDER = {"FINISHED", "FAILED", "WITHDRAWN", "UNROUTABLE"}
@@ -142,14 +153,14 @@ async def choose_vehicle(
             if res:
                 contended.add(str(res))
 
-    async def route_info(vehicle: str) -> tuple[int, set[str], str | None]:
+    async def route_info(vehicle: str) -> tuple[int, set[str], SelectionError | None]:
         if not all_points:
             return 0, set(), None
         try:
             routes = await gateway.compute_routes(vehicle, all_points)
         except Exception as e:
-            return 0, set(), f"算路失败: {str(e)[:120]}"
-        best: dict[str, int] = {}
+            return 0, set(), SelectionError(f"算路失败: {str(e)[:120]}", "ROUTE_QUERY_FAILED")
+        best: dict[int, int] = {}
         step_paths: set[str] = set()
         for route in routes:
             point = str(route.get("destinationPoint") or "")
@@ -168,9 +179,9 @@ async def choose_vehicle(
                 path = step.get("path")
                 if path:
                     step_paths.add(str(path))
-        if any(dest not in best for dest in dest_points):
-            missing = next(dest for dest in dest_points if dest not in best)
-            return 0, set(), f"到 {missing} 没有可走路线"
+        for index, dest_name in targets_by_index.items():
+            if index not in best:
+                return 0, set(), SelectionError(f"到 {dest_name} 没有可走路线", "ROUTE_UNREACHABLE")
         return sum(best.values()), step_paths, None
 
     async def point_cost(vehicle: str, point: str) -> int:
@@ -211,6 +222,7 @@ async def choose_vehicle(
 
     candidates: list[tuple[int, int, str]] = []  # (tier, score, name)
     reasons: list[str] = []
+    failure = "VEHICLE_NOT_FOUND" if intended else "NO_AVAILABLE_VEHICLE"
     for vehicle in vehicles:
         name = str(vehicle.get("name") or "")
         if not name:
@@ -219,6 +231,9 @@ async def choose_vehicle(
         state = str(vehicle.get("state") or "")
         if intended and intended != name:
             continue
+        if intended:
+            offline = state in ("UNKNOWN", "UNAVAILABLE", "OFFLINE")
+            failure = "VEHICLE_OFFLINE" if offline else "NO_AVAILABLE_VEHICLE"
         if vehicle.get("paused") is not False:
             reasons.append(f"{name} 已暂停或暂停状态未知")
             continue
@@ -230,6 +245,8 @@ async def choose_vehicle(
         if vda and (get_settings().mqtt_required or discovery is not None) and (
             discovery is None or not discovery.dispatch_ready(vda)
         ):
+            if intended:
+                failure = "VEHICLE_OFFLINE"
             reasons.append(f"{name} 缺少最新的可调度车端回报")
             continue
         if order_state(vehicle.get("transportOrder")) in TERMINAL_ORDER:
@@ -250,6 +267,8 @@ async def choose_vehicle(
             continue
         cost, step_paths, why = await route_info(name)
         if why is not None:
+            if failure != "ROUTE_QUERY_FAILED":
+                failure = why.code
             if name == intended:
                 reasons.append(f"{name} {why}")
             continue
@@ -286,11 +305,12 @@ async def choose_vehicle(
         raise SelectionError(
             f"指定车辆 {intended} 当前不可执行该订单"
             + (f"：{reasons[0]}" if reasons else ""),
+            failure,
         )
     if not candidates:
         detail = "没有可执行的车辆：请先处理车辆位置不匹配、无法出发或路线不通的问题"
         if reasons:
             detail += f"（{reasons[0]}）"
-        raise SelectionError(detail)
+        raise SelectionError(detail, failure)
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     return candidates[0][2]

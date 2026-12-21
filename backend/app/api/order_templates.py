@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import OrderTemplate, User
+from app.api.order_errors import order_fields, state_fields
 from app.application.orders.selection import SelectionError
 from app.application.orders.service import (
     DuplicateOrderName,
@@ -159,18 +160,27 @@ async def _batch_create_locked(
             or not destinations
             or not all(isinstance(d, dict) for d in destinations)
         ):
-            results.append({"index": idx, "ok": False, "error": "destinations 缺失或格式错误"})
+            results.append({
+                "index": idx, "ok": False, "error": "destinations 缺失或格式错误",
+                **order_fields("INVALID_DESTINATION", name),
+            })
             continue
         intended = order.get("intendedVehicle")
         if intended is not None and not isinstance(intended, str):
-            results.append({"index": idx, "ok": False, "error": "指定车辆格式错误"})
+            results.append({
+                "index": idx, "ok": False, "error": "指定车辆格式错误",
+                **order_fields("INVALID_VEHICLE", name),
+            })
             continue
         try:
             ledger, reused, error = await svc.dispatch(
                 site_id, name, destinations, intended, user.id, f"{batch_key}:{idx}"
             )
         except (DuplicateOrderName, IdempotencyConflict, SelectionError) as exc:
-            results.append({"index": idx, "ok": False, "name": name, "error": str(exc)})
+            results.append({
+                "index": idx, "ok": False, "name": name, "error": str(exc),
+                **order_fields(exc.code, name),
+            })
             continue
         results.append({
             "index": idx,
@@ -178,7 +188,7 @@ async def _batch_create_locked(
             "name": ledger.kernel_name,
             "state": ledger.state,
             "reused": reused,
-            **({"error": error} if error else {}),
+            **({"error": error, **state_fields(ledger.kernel_name, ledger.state)} if error else {}),
         })
         if not error and not reused and ledger.state != "FINISHED":
             needs_dispatch = True

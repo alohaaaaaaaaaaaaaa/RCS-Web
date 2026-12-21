@@ -12,6 +12,7 @@ from app.adapters.kernel_client.http import KernelApiError
 from app.adapters.persistence.models import AuditLog, OrderLedger
 from app.application.orders.service import OrderLedgerService
 from app.core.model_lock import plant_model_write_lock
+from tests.fakes import minimal_payload
 from tests.test_api_smoke import api, seed_user_and_site  # noqa: F401
 
 DESTS = [{"locationName": "L1", "operation": "NOP"}]
@@ -67,6 +68,7 @@ async def test_short_number_is_not_reassigned_after_kernel_timeout(orders, monke
     first = await client.post("/orders", json=body)
     assert first.status_code == 502 and first.headers["X-Order-State"] == "RECONCILING"
     name = "TOrder-1797823369239"
+    assert first.json()["order"] == name
     kernel.orders[name] = {"name": name, "state": "FINISHED"}
     retry = (await client.post("/orders", json=body)).json()
     assert retry["reused"] and retry["name"] == name and retry["state"] == "FINISHED"
@@ -113,6 +115,11 @@ async def test_unknown_submission_not_replayed_or_discarded(orders):
     assert r.status_code == 502 and r.headers["X-Order-State"] == "RECONCILING"
     retry = await client.post("/orders", json=BODY)
     assert retry.status_code == 409 and retry.headers["X-Order-State"] == "RECONCILING"
+    for response in (r, retry):
+        assert response.json() == {
+            "detail": response.json()["detail"], "order": BODY["name"],
+            "state": "RECONCILING", "code": "ORDER_RESULT_UNKNOWN", "retryable": False,
+        }
     assert (await client.get("/orders/list")).json()["items"][0]["state"] == "RECONCILING"
     assert (await client.post("/orders/reconcile")).json()["diffs"][0]["action"] == "verify"
     assert (await client.post("/orders/reconcile/apply")).json()["count"] == 0
@@ -131,6 +138,7 @@ async def test_rejected_submission_stays_rejected_on_retry(orders):
     for status in (502, 409):
         r = await client.post("/orders", json=BODY)
         assert r.status_code == status and r.headers["X-Order-State"] == "FAILED"
+        assert r.json()["code"] == "ORDER_FAILED" and r.json()["retryable"] is False
 
     batch = {"batch_key": "b", "orders": [{"destinations": DESTS}]}
     for reused in (False, True):
@@ -138,6 +146,7 @@ async def test_rejected_submission_stays_rejected_on_retry(orders):
         assert result["ok_count"] == 0
         item = result["results"][0]
         assert item["reused"] is reused and not item["ok"] and item["state"] == "FAILED"
+        assert item["code"] == "ORDER_FAILED" and item["order"] == item["name"]
     assert kernel.create_transport_order.await_count == 2
     assert kernel.triggered == 0
     async with sessions() as session:
@@ -153,6 +162,7 @@ async def test_same_name_different_key_conflict_has_no_duplicate_audit(orders):
     assert (await client.post("/orders", json=BODY)).status_code == 200
     r = await client.post("/orders", json={**BODY, "idempotency_key": "other-key"})
     assert r.status_code == 409
+    assert r.json()["code"] == "DUPLICATE_ORDER_NAME" and not r.json()["retryable"]
     async with sessions() as session:
         assert await session.scalar(
             select(func.count()).select_from(AuditLog).where(AuditLog.action == "order.created")
@@ -258,6 +268,7 @@ async def test_idempotency_includes_operation_and_original_vehicle_choice(orders
     ):
         changed = await client.post("/orders", json={**BODY, **override})
         assert changed.status_code == 409 and "幂等键" in changed.json()["detail"]
+        assert changed.json()["code"] == "IDEMPOTENCY_CONFLICT"
     assert list(kernel.orders) == [original["name"]]
 
 
@@ -267,6 +278,7 @@ async def test_unconfirmed_cancel_survives_late_snapshots_and_then_completion(or
     kernel.withdraw_order = AsyncMock(side_effect=TimeoutError())
     reply = await client.post("/orders/T-1/withdraw")
     assert reply.json()["pending"] and reply.json()["state"] == "WITHDRAWING"
+    assert reply.json()["code"] == "ORDER_WITHDRAWING" and not reply.json()["retryable"]
     assert (await client.post("/orders/reconcile")).json()["diffs"][0]["action"] == "verify"
     async with sessions() as session:
         service = OrderLedgerService(session)
@@ -278,6 +290,93 @@ async def test_unconfirmed_cancel_survives_late_snapshots_and_then_completion(or
     kernel.orders["T-1"]["state"] = "WITHDRAWN"
     diff = (await client.post("/orders/reconcile")).json()["diffs"][0]
     assert diff["issue"] == "terminal_conflict" and diff["action"] == "verify"
+    conflict = await client.post("/orders/T-1/withdraw")
+    assert conflict.status_code == 409 and conflict.json()["code"] == "ORDER_RESULT_UNKNOWN"
+    assert conflict.json()["state"] == "RECONCILING" and not conflict.json()["retryable"]
+    kernel.withdraw_order.assert_awaited_once()
+
+
+async def test_preflight_failure_codes_allow_retry_only_before_submission(orders):
+    client, kernel, sessions = orders
+    kernel.model = minimal_payload()
+    kernel.create_transport_order = AsyncMock(wraps=kernel.create_transport_order)
+
+    async def check(code, retryable=False, **changes):
+        response = await client.post("/api/orders", json={**BODY, **changes})
+        assert response.status_code == 409, response.text
+        item = response.json()
+        assert item["code"] == code and item["detail"]
+        assert item["order"] == BODY["name"] and item["state"] is None
+        assert item["retryable"] is retryable
+
+    await check("INVALID_DESTINATION", destinations=[{}])
+    await check("LOCATION_NOT_FOUND", destinations=[{"locationName": "missing"}])
+    await check("INVALID_OPERATION", destinations=[{"locationName": "L1", "operation": "LOAD"}])
+    kernel.model["locations"][0]["locked"] = True
+    await check("LOCATION_LOCKED")
+    kernel.model["locations"][0]["locked"] = False
+    await check("VEHICLE_NOT_FOUND", intendedVehicle="absent")
+    kernel.vehicles[0]["state"] = "UNAVAILABLE"
+    await check("VEHICLE_OFFLINE", True, intendedVehicle="V1")
+    await check("NO_AVAILABLE_VEHICLE", True)
+    kernel.vehicles[0]["state"] = "IDLE"
+    compute_routes = kernel.compute_routes
+    kernel.compute_routes = AsyncMock(return_value=[])
+    await check("ROUTE_UNREACHABLE")
+    kernel.compute_routes = AsyncMock(side_effect=TimeoutError())
+    await check("ROUTE_QUERY_FAILED", True)
+    async with sessions() as session:
+        assert await session.scalar(select(OrderLedger)) is None
+    kernel.create_transport_order.assert_not_called()
+    kernel.compute_routes = compute_routes
+    assert (await client.post("/api/orders", json=BODY)).status_code == 200
+    # 幂等重试应先查账本，不能按变更后的地图拒绝已提交订单。
+    kernel.model["locations"] = []
+    assert (await client.post("/api/orders", json=BODY)).json()["reused"]
+    kernel.create_transport_order.assert_awaited_once()
+
+
+async def test_cancel_distinguishes_terminal_missing_and_unknown_results(orders):
+    client, kernel, _ = orders
+    cancel = "/api/orders/T-1/withdraw"
+    for response in (await client.get("/api/orders/T-1/detail"), await client.post(cancel)):
+        assert response.status_code == 404 and response.json()["code"] == "ORDER_NOT_FOUND"
+    await client.post("/api/orders", json=BODY)
+    for state, code in (
+        ("FINISHED", "ORDER_ALREADY_FINISHED"), ("FAILED", "ORDER_FAILED"),
+        ("WITHDRAWN", "ORDER_WITHDRAWN"), ("UNROUTABLE", "ORDER_FAILED"),
+    ):
+        kernel.orders["T-1"]["state"] = state
+        response = await client.post(cancel)
+        assert response.status_code == 409 and response.json()["state"] == state
+        assert response.json()["code"] == code and not response.json()["retryable"]
+    kernel.orders.clear()
+    missing = await client.post(cancel)
+    assert missing.status_code == 404 and missing.json()["code"] == "ORDER_RESULT_UNKNOWN"
+    assert missing.json()["state"] == "RECONCILING"
+    kernel.get_transport_order = AsyncMock(side_effect=TimeoutError())
+    for response in (await client.get("/api/orders/T-1/detail"), await client.post(cancel)):
+        assert response.status_code == 502 and response.json()["code"] == "ORDER_RESULT_UNKNOWN"
+    assert not kernel.withdrawn
+
+
+async def test_route_preflight_checks_operation_specific_location_links(orders):
+    client, kernel, _ = orders
+    kernel.model = minimal_payload()
+    kernel.model["locationTypes"][0]["allowedOperations"] = ["LOAD", "UNLOAD"]
+    kernel.model["locations"][0]["links"] = [
+        {"pointName": "A", "allowedOperations": ["LOAD"]},
+        {"pointName": "B", "allowedOperations": ["UNLOAD"]},
+    ]
+    kernel.compute_routes = AsyncMock(return_value=[
+        {"destinationPoint": "A", "costs": 0, "steps": []}
+    ])
+    destinations = [
+        {"locationName": "L1", "operation": op} for op in ("LOAD", "UNLOAD")
+    ]
+    response = await client.post("/api/orders", json={**BODY, "destinations": destinations})
+    assert response.status_code == 409 and response.json()["code"] == "ROUTE_UNREACHABLE"
+    assert not kernel.orders
 
 
 async def test_manual_result_requires_missing_order_idle_vehicle_and_audited_reason(orders):
@@ -394,3 +493,21 @@ async def test_discard_cannot_close_an_order_still_on_a_vehicle(orders):
     response = await client.post("/orders/reconcile/discard", json={"orders": [BODY["name"]]})
     assert response.status_code == 409
     assert (await client.get("/orders/list")).json()["items"][0]["state"] == "LOST"
+
+
+async def test_kernel_outage_before_reservation_can_retry_the_same_request(orders):
+    client, kernel, sessions = orders
+    healthy = kernel.list_vehicles
+    kernel.list_vehicles = AsyncMock(side_effect=TimeoutError())
+    rejected = await client.post("/api/orders", json=BODY)
+    assert rejected.status_code == 502
+    assert rejected.json()["code"] == "KERNEL_UNAVAILABLE"
+    assert rejected.json()["retryable"] and rejected.json()["state"] is None
+    async with sessions() as session:
+        assert await session.scalar(select(OrderLedger)) is None
+    kernel.list_vehicles = healthy
+    kernel.create_transport_order = AsyncMock(side_effect=TimeoutError())
+    unknown = await client.post("/api/orders", json=BODY)
+    assert unknown.status_code == 502
+    assert unknown.json()["code"] == "ORDER_RESULT_UNKNOWN"
+    assert not unknown.json()["retryable"] and unknown.json()["state"] == "RECONCILING"
