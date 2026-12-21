@@ -125,7 +125,7 @@ async def approve(
             version.id, strategy=req.payload.get("strategy", "static_window"),
             requested_by=req.requested_by, approved_by=user.id,
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     from app.application.publish.worker import notify_worker
 

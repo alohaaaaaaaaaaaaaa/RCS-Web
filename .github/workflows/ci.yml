@@ -43,6 +43,9 @@ jobs:
           uv run alembic upgrade head
           uv run alembic downgrade base
           uv run alembic upgrade head
+      - name: Demo seed dump parses (pg_restore -l)
+        working-directory: .
+        run: docker run --rm -v "$PWD/deploy/docker/demo-seed:/seed:ro" postgres:16-alpine pg_restore -l /seed/opentcs.dump > /dev/null
 
   web:
     runs-on: ubuntu-latest

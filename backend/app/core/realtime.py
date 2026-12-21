@@ -41,7 +41,7 @@ def verify_realtime_ticket(ticket: str) -> uuid.UUID:
     try:
         raw = base64.urlsafe_b64decode(ticket + "=" * (-len(ticket) % 4))
         user_id, exp_s, nonce, sig = raw.decode().split(":")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise TicketError("票据格式错误") from e
     if int(exp_s) < int(time.time()):
         raise TicketError("票据已过期")

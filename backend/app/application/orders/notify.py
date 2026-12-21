@@ -76,7 +76,7 @@ async def _send_with_retries(url: str, secret: str, event_id: int, body: bytes) 
             async with _sem(url):
                 await _send_once(url, secret, event_id, int(time.time()), body)
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if attempt >= len(RETRY_DELAYS):
                 logger.warning(
                     "order webhook give up url=%s event=%s err=%s", url, event_id, exc

@@ -172,7 +172,7 @@ class PublishService:
             logger.info("publish job %s ACTIVE", job.id)
             return job
 
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("publish job %s failed: %s", job.id, e)
             await self._resume_vehicles(paused_vehicles)
             try:
@@ -199,7 +199,7 @@ class PublishService:
         """
         try:
             model = await self._gateway.get_plant_model()
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning("publish: read pre-publish model failed", exc_info=True)
             return None
         if not isinstance(model, dict) or not model:
@@ -236,7 +236,7 @@ class PublishService:
         """
         try:
             current = await self._gateway.get_plant_model()
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning("read kernel vehicles before publish failed", exc_info=True)
             return fallback
         vehicles = (current or {}).get("vehicles") or []
@@ -254,7 +254,7 @@ class PublishService:
             try:
                 await self._gateway.pause_vehicle(name)
                 paused.append(name)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning("pause vehicle %s failed", name, exc_info=True)
         return paused
 
@@ -262,14 +262,14 @@ class PublishService:
         for name in names:
             try:
                 await self._gateway.resume_vehicle(name)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning("resume vehicle %s failed", name, exc_info=True)
 
     async def _capture_integration_levels(self) -> dict[str, str]:
         """记录发布前的车辆集成等级（例如 TO_BE_UTILIZED）。"""
         try:
             vehicles = await self._gateway.list_vehicles()
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning("capture integration levels failed", exc_info=True)
             return {}
         levels: dict[str, str] = {}
@@ -289,7 +289,7 @@ class PublishService:
                 str(v.get("name")): v.get("integrationLevel")
                 for v in await self._gateway.list_vehicles()
             }
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning("list vehicles before integration restore failed", exc_info=True)
             current = {}
 
@@ -300,7 +300,7 @@ class PublishService:
             try:
                 await self._gateway.set_integration_level(name, level)
                 restored += 1
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning(
                     "restore integration level %s=%s failed: %s", name, level, e
                 )
@@ -409,7 +409,7 @@ class PublishService:
             try:
                 await self._gateway.put_plant_model(snapshot)
                 await self._gateway.topology_update([])
-            except Exception as rb_e:  # noqa: BLE001
+            except Exception as rb_e:
                 job.state = "FAILED"
                 job.error = f"{job.error} | 首次发布回滚失败: {rb_e}"
                 await self._session.commit()
@@ -429,7 +429,7 @@ class PublishService:
             prev["vehicles"] = await self._current_vehicles(prev["vehicles"])
             await self._gateway.put_plant_model(prev)
             await self._gateway.topology_update([])
-        except Exception as rb_e:  # noqa: BLE001
+        except Exception as rb_e:
             job.state = "FAILED"
             job.error = f"{job.error} | 回滚失败: {rb_e}"
             await self._session.commit()

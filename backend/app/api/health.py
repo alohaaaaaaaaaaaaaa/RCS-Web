@@ -36,7 +36,7 @@ async def readyz(response: Response) -> dict[str, object]:
             await conn.execute(text("SELECT 1"))
         await engine.dispose()
         checks["postgres"] = "ok"
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         checks["postgres"] = f"fail: {type(e).__name__}"
         logger.warning("readyz postgres failed: %s", e)
 
@@ -51,7 +51,7 @@ async def readyz(response: Response) -> dict[str, object]:
             await r.ping()
             await r.aclose()
             checks["redis"] = "ok"
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             checks["redis"] = f"fail: {type(e).__name__}"
             logger.warning("readyz redis failed: %s", e)
 
@@ -62,7 +62,7 @@ async def readyz(response: Response) -> dict[str, object]:
 
             await get_asset_store().ping()
             checks["minio"] = "ok"
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             checks["minio"] = f"fail: {type(e).__name__}"
             logger.warning("readyz minio failed: %s", e)
 
@@ -72,7 +72,7 @@ async def readyz(response: Response) -> dict[str, object]:
             async with httpx.AsyncClient(timeout=2.0) as client:
                 resp = await client.get(f"{settings.kernel_base_url}/kernel/version")
                 checks["kernel"] = "ok" if resp.status_code == 200 else f"fail: {resp.status_code}"
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             checks["kernel"] = f"fail: {type(e).__name__}"
             logger.warning("readyz kernel failed: %s", e)
 

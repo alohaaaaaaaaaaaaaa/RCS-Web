@@ -32,7 +32,7 @@ async def plant_model_write_lock(session: AsyncSession) -> AsyncIterator[None]:
         finally:
             try:
                 await session.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _LOCK_KEY})
-            except Exception:  # noqa: BLE001
+            except Exception:
                 # 连接断了锁会随连接释放
                 logger.warning("pg_advisory_unlock failed", exc_info=True)
     else:

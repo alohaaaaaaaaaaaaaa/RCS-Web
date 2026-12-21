@@ -312,20 +312,6 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = now_col()
 
 
-class ApprovalPolicy(Base):
-    __tablename__ = "approval_policy"
-    __table_args__ = (UniqueConstraint("site_id", "action"),)
-
-    id: Mapped[uuid.UUID] = uuid_pk()
-    site_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("site.id", ondelete="CASCADE"), nullable=True
-    )
-    action: Mapped[str] = mapped_column(String)
-    approvers_min: Mapped[int] = mapped_column(Integer, default=2)
-    expiry_minutes: Mapped[int] = mapped_column(Integer, default=30)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-
-
 class ApprovalRequest(Base):
     __tablename__ = "approval_request"
     __table_args__ = (Index("ix_approval_request_status", "status", "site_id"),)

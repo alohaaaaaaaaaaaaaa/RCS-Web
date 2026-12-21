@@ -9,6 +9,7 @@ export default defineConfig({
     '**/editor-basemap.spec.ts',
     '**/map-template.spec.ts',
     '**/ops-tabs.spec.ts',
+    '**/e2e.spec.ts',
   ],
   timeout: 90_000,
   expect: { timeout: 15_000 },

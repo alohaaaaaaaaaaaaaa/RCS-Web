@@ -7,8 +7,13 @@ compose() {
 }
 
 demo_project() {
-  compose config --format json 2>/dev/null \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])'
+  # 不依赖宿主 python3：优先 .env 的 COMPOSE_PROJECT_NAME，否则顶层 name: rcs-web
+  if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then printf '%s\n' "$COMPOSE_PROJECT_NAME"; return; fi
+  if [ -f .env ]; then
+    v=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env | tail -1)
+    [ -n "$v" ] && { printf '%s\n' "$v"; return; }
+  fi
+  printf 'rcs-web\n'
 }
 
 demo_checksum() {

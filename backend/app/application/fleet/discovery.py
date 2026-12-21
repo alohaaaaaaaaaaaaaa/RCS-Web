@@ -124,7 +124,7 @@ class VdaDiscovery:
             client.connect_async(self._host, self._port, keepalive=30)
             client.loop_start()
             logger.info("vda discovery connecting to %s:%s", self._host, self._port)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             self.last_error = str(e)
             logger.warning("vda discovery start failed: %s", e)
 
@@ -134,7 +134,7 @@ class VdaDiscovery:
         try:
             self._client.loop_stop()
             self._client.disconnect()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -164,7 +164,7 @@ class VdaDiscovery:
         interface_name, major, manufacturer, serial, kind = parts
         try:
             payload = json.loads(msg.payload.decode("utf-8")) if msg.payload else {}
-        except Exception:  # noqa: BLE001
+        except Exception:
             return
         self.record(interface_name, major, manufacturer, serial, kind, payload)
 

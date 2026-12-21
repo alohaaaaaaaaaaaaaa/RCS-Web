@@ -200,7 +200,7 @@ async def recover_stale_jobs(
             await session.commit()
             recovered += 1
             logger.warning("publish job %s recovered -> %s", job.id, job.state)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             await session.rollback()
             logger.error("recover job %s failed: %s", job.id, e)
     return recovered
@@ -259,7 +259,7 @@ async def _rollback_to_previous(
         try:
             await gateway.put_plant_model(snapshot)
             await gateway.topology_update([])
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             job.state = "FAILED"
             job.error = f"{job.error or ''} | recovery snapshot rollback failed: {e}"
             return
@@ -280,7 +280,7 @@ async def _rollback_to_previous(
         prev["vehicles"] = _vehicles_of(current, prev["vehicles"])
         await gateway.put_plant_model(prev)
         await gateway.topology_update([])
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         job.state = "FAILED"
         job.error = f"{job.error or ''} | recovery rollback failed: {e}"
         return
@@ -311,13 +311,13 @@ async def run_publish_worker(
                     logger.warning("recovered %d stale publish job(s)", n)
             finally:
                 await gateway.aclose()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.error("publish worker recovery failed: %s", e)
 
     while not stop.is_set():
         try:
             did_work = await process_one(session_factory, gateway_factory, worker_id)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.exception("publish worker error: %s", e)
             did_work = False
         if did_work:

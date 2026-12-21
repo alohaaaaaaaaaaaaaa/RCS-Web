@@ -183,7 +183,7 @@ class FleetService:
             try:
                 await self._gateway.put_plant_model(_model_for_put(old_model))
                 await self._gateway.topology_update([])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.error("fleet rollback failed", exc_info=True)
             await self._restore(levels, paused)
             if isinstance(e, FleetError):
@@ -220,7 +220,7 @@ class FleetService:
             try:
                 await self._gateway.pause_vehicle(v["name"])
                 paused.append(v["name"])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning("pause %s failed", v.get("name"), exc_info=True)
         return paused
 
@@ -228,17 +228,17 @@ class FleetService:
         for name in paused:
             try:
                 await self._gateway.resume_vehicle(name)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning("resume %s failed", name, exc_info=True)
         # 写入模型后内核会把所有车重置为"仅占位"，按写入前的状态恢复
         try:
             present = {v.get("name") for v in await self._gateway.list_vehicles()}
-        except Exception:  # noqa: BLE001
+        except Exception:
             present = set(levels)
         for name, level in levels.items():
             if name not in present:
                 continue
             try:
                 await self._gateway.set_integration_level(name, level)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning("restore integration level %s failed", name, exc_info=True)

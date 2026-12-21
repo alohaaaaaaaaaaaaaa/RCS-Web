@@ -113,7 +113,7 @@ class SiteAgent:
                         continue
                     entry.sent_at = datetime.now(UTC)
                     sent += 1
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     logger.warning("send heartbeat failed: %s", e)
                     break  # 网络断开：保留队列，下次再发
         await self._session.commit()

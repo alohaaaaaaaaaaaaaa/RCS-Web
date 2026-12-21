@@ -138,7 +138,7 @@ async def _choose_vehicle(
 
     try:
         orders_raw = await gateway.list_transport_orders() or []
-    except Exception:  # noqa: BLE001
+    except Exception:
         orders_raw = []
     orders_by_name = {str(o.get("name") or ""): o for o in orders_raw}
 
@@ -191,7 +191,7 @@ async def _choose_vehicle(
             return 0, set(), None
         try:
             routes = await gateway.compute_routes(vehicle, all_points)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return 0, set(), f"算路失败: {str(e)[:120]}"
         best: dict[str, int] = {}
         step_paths: set[str] = set()
@@ -215,7 +215,7 @@ async def _choose_vehicle(
     async def point_cost(vehicle: str, point: str) -> int:
         try:
             routes = await gateway.compute_routes(vehicle, [point])
-        except Exception:  # noqa: BLE001
+        except Exception:
             return 0
         for route in routes:
             if (
@@ -236,7 +236,7 @@ async def _choose_vehicle(
             return 0
         try:
             order = await gateway.get_transport_order(oname)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return 0
         for drive in order.get("driveOrders") or []:
             if str(drive.get("state") or "") in TERMINAL_DRIVE:
@@ -374,7 +374,7 @@ async def create_order(
     try:
         await gateway.create_transport_order(name, payload)
         await gateway.trigger_dispatcher()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         await ledger_svc.sync_state(ledger.id, "FAILED")
         audit_row.ok = False
         audit_row.reason = str(e)[:500]
@@ -687,7 +687,7 @@ async def order_detail(
     if o is None:
         try:
             ko = await gateway.get_transport_order(name)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             # 内核超时/500/连接失败不是"订单不存在"；只有 KernelApiError 的 404 才是
             status = getattr(e, "status", None)
             if status == 404:
@@ -700,7 +700,7 @@ async def order_detail(
     kernel: dict = {}
     try:
         kernel = {name: await gateway.get_transport_order(name)}
-    except Exception:  # noqa: BLE001
+    except Exception:
         kernel = {}
     users = {}
     if o.created_by:
@@ -741,7 +741,7 @@ async def withdraw_order(
     """
     try:
         current = await gateway.get_transport_order(name)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         if getattr(e, "status", None) == 404:
             raise HTTPException(status_code=404, detail="订单不存在") from e
         raise HTTPException(status_code=502, detail="内核读取订单失败") from e
@@ -755,7 +755,7 @@ async def withdraw_order(
         if vehicle:
             try:
                 holder = (await gateway.get_vehicle(str(vehicle))).get("transportOrder")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 holder = None
         if holder != name:
             raise HTTPException(
@@ -763,7 +763,7 @@ async def withdraw_order(
             )
         try:
             await gateway.withdraw_order(name, immediate=True)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             raise HTTPException(status_code=400, detail=f"强制释放失败: {str(e)[:200]}") from e
         logger.warning(
             "order %s force-released from vehicle %s by %s", name, vehicle, user.username
@@ -785,7 +785,7 @@ async def withdraw_order(
 
     try:
         await gateway.withdraw_order(name, immediate=immediate)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise HTTPException(status_code=400, detail=f"撤单失败: {str(e)[:200]}") from e
 
     # 极小概率竞态：检查与撤单之间订单刚好完成。此时不能再把账本改成 WITHDRAWN。
@@ -803,7 +803,7 @@ async def withdraw_order(
             raise HTTPException(status_code=409, detail="订单已完成，撤单未生效")
     except HTTPException:
         raise
-    except Exception:  # noqa: BLE001
+    except Exception:
         # 读取失败不阻断撤单，后续 SSE/对账会收敛
         pass
 

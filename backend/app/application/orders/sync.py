@@ -86,7 +86,7 @@ async def scan_stalled_orders(
         if auto_withdraw:
             try:
                 await gateway.withdraw_order(name)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.warning("auto-withdraw %s failed: %s", name, e)
         # 站点归属：优先账本的站点；无账本时用配置站点
         audit_site = ledger.site_id if ledger is not None else (site.id if site else None)
@@ -173,7 +173,7 @@ async def run_order_watchdog(
                 )
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("order watchdog failed: %s", e)
         finally:
             await gateway.aclose()
@@ -231,7 +231,7 @@ async def run_periodic_reconcile(
                         logger.info("reconcile applied: %s", applied.get("count"))
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("periodic reconcile failed: %s", e)
         finally:
             await gateway.aclose()
@@ -254,12 +254,12 @@ async def run_order_sync(
                 try:
                     async with session_factory() as session:
                         await handle_order_event(session, data)
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     logger.warning("order event sync failed: %s", e)
             backoff = 1.0
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("kernel SSE disconnected: %s (retry in %.0fs)", e, backoff)
         finally:
             await gateway.aclose()

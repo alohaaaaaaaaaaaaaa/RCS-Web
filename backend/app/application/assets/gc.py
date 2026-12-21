@@ -54,7 +54,7 @@ async def gc_orphan_assets(
             await session.delete(asset)
             await session.commit()
             deleted += 1
-        except Exception:  # noqa: BLE001
+        except Exception:
             await session.rollback()
             logger.warning("asset gc failed for %s", asset.id, exc_info=True)
     return assets, deleted
@@ -79,7 +79,7 @@ async def run_asset_gc(
                 logger.info(
                     "asset gc: candidates=%s deleted=%s", len(assets), deleted
                 )
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning("asset gc loop failed", exc_info=True)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=interval_s)

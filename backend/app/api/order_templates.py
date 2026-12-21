@@ -157,7 +157,7 @@ async def batch_create(
         try:
             await gateway.create_transport_order(name, payload)
             results.append({"index": idx, "ok": True, "name": name})
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             await svc.sync_state(ledger.id, "FAILED")
             results.append({"index": idx, "ok": False, "name": name, "error": str(e)[:200]})
     await gateway.trigger_dispatcher()

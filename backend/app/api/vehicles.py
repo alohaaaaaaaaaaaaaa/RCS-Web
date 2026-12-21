@@ -57,7 +57,7 @@ async def set_integration_level(
 
     try:
         await gateway.set_integration_level(name, body.level)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         if audit_row is not None:
             audit_row.ok = False
             audit_row.reason = str(e)[:500]
@@ -100,7 +100,7 @@ async def compute_routes(
                 points.append(pt)
     try:
         routes = await gateway.compute_routes(name, points, body.source)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise HTTPException(status_code=502, detail=f"调度内核算路线失败: {str(e)[:200]}") from e
     best: dict[str, dict] = {}
     for r in routes:

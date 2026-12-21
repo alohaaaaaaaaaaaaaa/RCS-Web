@@ -47,7 +47,7 @@ class AssetStore:
                 exists = await asyncio.to_thread(self._client.bucket_exists, self._bucket)
                 if not exists:
                     await asyncio.to_thread(self._client.make_bucket, self._bucket)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 raise AssetStoreError(f"对象存储不可用: {str(e)[:200]}") from e
             self._bucket_ready = True
 
@@ -65,14 +65,14 @@ class AssetStore:
                 len(data),
                 content_type,
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             raise AssetStoreError(f"底图上传失败: {str(e)[:200]}") from e
 
     async def delete(self, key: str) -> None:
         await self._ensure_bucket()
         try:
             await asyncio.to_thread(self._client.remove_object, self._bucket, key)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             raise AssetStoreError(f"底图删除失败: {str(e)[:200]}") from e
 
     async def get(self, key: str) -> bytes:
@@ -84,7 +84,7 @@ class AssetStore:
             finally:
                 response.close()
                 response.release_conn()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             raise AssetStoreError(f"底图读取失败: {str(e)[:200]}") from e
 
 

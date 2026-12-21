@@ -282,7 +282,7 @@ class OrderLedgerService:
                 elif action == "adopt_with_alert":
                     await self._append_adopted(site_id, name, diff.get("kernel_state") or "CREATED")
                     applied.append({**diff, "result": "adopted_with_alert"})
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 applied.append({**diff, "result": f"error: {e}"})
         if replayed:
             with contextlib.suppress(Exception):

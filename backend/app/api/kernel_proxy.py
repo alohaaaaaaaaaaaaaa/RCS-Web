@@ -106,7 +106,7 @@ async def events(
                         event_name = line[len("event:"):].strip()
                     elif line.startswith("data:"):
                         data_lines.append(line[len("data:"):].removeprefix(" "))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("kernel SSE proxy ended: %s", e)
             yield {"event": "proxy-error", "data": json.dumps({"error": str(e)})}
 

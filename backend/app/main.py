@@ -237,7 +237,7 @@ async def _heartbeat_loop() -> None:
                         site_name=site.name,
                     )
                     await agent.heartbeat("online", {"mode": settings_.mode})
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("heartbeat failed: %s", e)
         await asyncio.sleep(settings_.heartbeat_interval_s)
 

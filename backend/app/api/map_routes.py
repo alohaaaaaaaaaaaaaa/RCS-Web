@@ -229,7 +229,7 @@ async def precheck_draft(
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
         compiled = compile_model(draft.payload or {})
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise HTTPException(status_code=422, detail=f"草稿编译失败: {e}") from e
     issues = precheck_model(compiled)
     return {
@@ -250,7 +250,7 @@ async def route_check(
     draft = await MapService(session).get_or_create_draft(map_id)
     try:
         compiled = compile_model(draft.payload or {})
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise HTTPException(status_code=422, detail=f"草稿编译失败: {e}") from e
     issues = analyze_map(compiled)
     return {

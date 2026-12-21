@@ -128,7 +128,7 @@ async def _broker_reachable(host: str, port: int) -> bool:
         writer.close()
         await writer.wait_closed()
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
@@ -488,7 +488,7 @@ async def test_drive(
             },
         )
         await gateway.trigger_dispatcher()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         if audit_row is not None:
             audit_row.ok = False
             audit_row.reason = str(e)[:500]
