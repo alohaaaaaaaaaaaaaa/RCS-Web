@@ -5,6 +5,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NDrawer, NDrawerContent, NModal, NPopover, NSwitch, useDialog, useMessage } from 'naive-ui'
 import { Check, ChevronRight, CircleAlert, Copy, LoaderCircle, Play, RadioTower, Trash2 } from '@lucide/vue'
 import { bff } from '../shared/bff'
+import { useRefresh } from '../shared/useRefresh'
 import { api } from '../monitor/api'
 import type { PlantModel } from '../monitor/api'
 import { friendlyError } from '../shared/errors'
@@ -27,25 +28,22 @@ let modelTimer: number | null = null
 const ALIVE_S = 30
 const ALIGN_TOLERANCE_MM = 500
 
-async function refresh() {
-  try {
-    const [d, s] = await Promise.all([bff.vdaVehicles(), bff.vdaDiscovered()])
+const refresh = useRefresh(
+  (signal) => Promise.all([bff.vdaVehicles(signal), bff.vdaDiscovered(signal)]),
+  ([d, s]) => {
     diagnostics.value = d
     discovery.value = s
     loadError.value = ''
-  } catch (e) {
-    loadError.value = friendlyError(e)
-  } finally {
     loaded.value = true
-  }
-}
-async function loadModel() {
-  try {
-    model.value = await api.plantModel()
-  } catch {
-    /* 地图读不到时小地图留空，不影响接入 */
-  }
-}
+  },
+  (error) => {
+    loadError.value = friendlyError(error)
+    loaded.value = true
+  },
+)
+const loadModel = useRefresh(api.plantModel, (value) => { model.value = value }, () => {
+  // 地图读不到时保留上次结果。
+})
 
 const pointPos = computed(() => new Map((model.value?.points ?? []).map((p) => [p.name, p.position])))
 const heard = computed(() => {
@@ -146,9 +144,9 @@ function checks(v: VdaVehicleInfo): Check[] {
   else if (!model.value) route = { key: 'route', title: tr('vehicles.check.route'), tone: 'muted', text: tr('vehicles.check.noMap') }
   else {
     const hasExit =
-      model.value.paths.some((p) => p.srcPointName === v.current_position) ||
+      model.value.paths.some((p) => !p.locked && p.srcPointName === v.current_position && (p.maxVelocity ?? 1) > 0) ||
       model.value.paths.some(
-        (p) => p.destPointName === v.current_position && (p.maxReverseVelocity ?? 0) > 0,
+        (p) => !p.locked && p.destPointName === v.current_position && (p.maxReverseVelocity ?? 0) > 0,
       )
     route = hasExit
       ? { key: 'route', title: tr('vehicles.check.route'), tone: 'ok', text: tr('vehicles.check.canEnter', { point: v.current_position }) }
@@ -359,7 +357,7 @@ async function submitJoin() {
   submitting.value = true
   formError.value = ''
   try {
-    await bff.vdaOnboard({
+    const result = await bff.vdaOnboard({
       name,
       manufacturer: d.manufacturer,
       serial_number: d.serial_number,
@@ -369,6 +367,7 @@ async function submitJoin() {
       utilize: form.value.utilize,
     })
     joining.value = null
+    if (result.warning) message.warning(`${name} · ${result.warning}`, { duration: 0, closable: true })
     await refresh()
     // 接入后直接进入它的检查清单
     openName.value = name
@@ -382,8 +381,8 @@ async function submitJoin() {
 onMounted(() => {
   void refresh()
   void loadModel()
-  timer = window.setInterval(() => void refresh(), 3000)
-  modelTimer = window.setInterval(() => void loadModel(), 30_000)
+  timer = window.setInterval(() => void refresh(true), 3000)
+  modelTimer = window.setInterval(() => void loadModel(true), 30_000)
 })
 onBeforeUnmount(() => {
   if (timer !== null) window.clearInterval(timer)

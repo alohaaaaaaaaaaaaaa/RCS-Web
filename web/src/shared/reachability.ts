@@ -20,8 +20,8 @@ function graphOf(model: PlantModel): Map<string, Set<string>> {
   const graph = new Map<string, Set<string>>()
   for (const p of model.points) graph.set(p.name, new Set())
   for (const path of model.paths) {
-    if (!graph.has(path.srcPointName) || !graph.has(path.destPointName)) continue
-    graph.get(path.srcPointName)!.add(path.destPointName)
+    if (path.locked || !graph.has(path.srcPointName) || !graph.has(path.destPointName)) continue
+    if ((path.maxVelocity ?? 1) > 0) graph.get(path.srcPointName)!.add(path.destPointName)
     if ((path.maxReverseVelocity ?? 0) > 0) {
       graph.get(path.destPointName)!.add(path.srcPointName)
     }
@@ -32,8 +32,8 @@ function graphOf(model: PlantModel): Map<string, Set<string>> {
 function reachable(graph: Map<string, Set<string>>, start: string): Set<string> {
   const seen = new Set<string>()
   const queue = [start]
-  while (queue.length) {
-    const node = queue.shift()!
+  for (let i = 0; i < queue.length; i++) {
+    const node = queue[i]
     if (seen.has(node)) continue
     seen.add(node)
     for (const next of graph.get(node) ?? []) queue.push(next)
@@ -51,17 +51,26 @@ function boundsOf(points: PointLike[]) {
   }
 }
 
+/** 只在地图变化时构建一次拓扑，所有车辆共用。 */
+export function routeIndex(model: PlantModel | null) {
+  if (!model?.points.length) return null
+  return {
+    graph: graphOf(model),
+    bounds: boundsOf(model.points),
+    links: new Map(model.locations.map((loc) => [loc.name, loc.links.map((link) => link.pointName)])),
+  }
+}
+
 /** null 表示没有明显的路线问题；有值时直接给用户看。 */
 export function vehicleRouteProblem(
-  model: PlantModel | null,
+  index: ReturnType<typeof routeIndex>,
   vehicle: VehicleState,
   orders: OrderState[],
 ): RouteProblem | null {
   const { t } = useI18n()
-  if (!model || !model.points.length) return null
-  const points = new Map(model.points.map((p) => [p.name, p.position]))
+  if (!index) return null
+  const { graph, bounds } = index
   const precise = vehicle.precisePosition
-  const bounds = boundsOf(model.points)
   if (precise && bounds) {
     const margin = 1000
     const outside =
@@ -80,7 +89,7 @@ export function vehicleRouteProblem(
 
   const start = vehicle.currentPosition
   if (!start) return null
-  if (!points.has(start)) {
+  if (!graph.has(start)) {
     return {
       label: t('reach.posMismatch'),
       tone: 'err',
@@ -88,15 +97,12 @@ export function vehicleRouteProblem(
     }
   }
 
-  const graph = graphOf(model)
-  const reach = reachable(graph, start)
   const order = orders.find((o) => o.name === vehicle.transportOrder)
   const destination = order ? orderDestination(order) : ''
   if (destination) {
-    const links = (model.locations ?? [])
-      .filter((l) => l.name === destination)
-      .flatMap((l) => l.links.map((link) => link.pointName))
-    if (links.length && !links.some((p) => reach.has(p))) {
+    const links = index.links.get(destination)
+    const reach = links?.length ? reachable(graph, start) : null
+    if (reach && !links?.some((p) => reach.has(p))) {
       return {
         label: t('reach.noRoute'),
         tone: 'err',

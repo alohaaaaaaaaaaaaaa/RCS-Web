@@ -28,8 +28,9 @@ import { createRenderer, type MapLayers, type MapSelection } from './render'
 import { session } from '../shared/auth'
 import { bff } from '../shared/bff'
 import { orderFailure, orderNotice } from '../shared/orderSubmission'
-import { vehicleRouteProblem } from '../shared/reachability'
+import { routeIndex, vehicleRouteProblem } from '../shared/reachability'
 import { dispatchableLocations, operationsFor } from '../shared/plantModel'
+import { HttpError } from '../shared/http'
 import { friendlyError } from '../shared/errors'
 import DispatchBar from '../shared/DispatchBar.vue'
 import { formatDistance, routeLength } from '../shared/routing'
@@ -46,6 +47,10 @@ import {
   vehicleStatus,
 } from '../shared/vehicleStatus'
 import {
+  ACTIVE_ORDER_STATES,
+  TERMINAL_ORDER_STATES,
+  withdrawalConfirmed,
+  withdrawalNotice,
   autoOrderLabel,
   autoOrderKind,
   applyLedgerState,
@@ -75,10 +80,11 @@ const vehicles = reactive<VehicleState[]>([])
 const orders = reactive<OrderState[]>([])
 const ledgerStates = reactive<Record<string, string>>({})
 // 用户视角的路线问题：位置不匹配 / 无法出发 / 路线不通
+const topology = computed(() => routeIndex(plantModel.value))
 const routeProblems = computed(() => {
   const problems = new Map<string, { label: string; tone: 'warn' | 'err'; text: string }>()
   for (const v of vehicles) {
-    const problem = vehicleRouteProblem(plantModel.value, v, orders)
+    const problem = vehicleRouteProblem(topology.value, v, orders)
     if (problem) problems.set(v.name, problem)
   }
   return problems
@@ -134,7 +140,7 @@ let resizeObserver: ResizeObserver | null = null
 let sseRetryTimer: number | null = null
 let sseRetryDelay = 1500
 let clockTimer: number | null = null
-let sseConnecting = false
+let realtime: AbortController | null = null
 let leavingPage = false
 
 function orderStateLabel(s: string, o?: OrderState): string {
@@ -150,6 +156,7 @@ function orderTone(s: string, o?: OrderState): string {
     const kind = autoOrderKind(o)
     if (kind === 'park' || kind === 'charge') return ''
   }
+  if (s === 'WITHDRAWING') return 'warn'
   if (s === 'BEING_PROCESSED') return 'accent'
   if (s === 'FINISHED') return 'ok'
   if (s === 'FAILED' || s === 'UNROUTABLE') return 'err'
@@ -166,7 +173,6 @@ function orderStage(s: string) {
   return map[s] ?? 0
 }
 
-const TERMINAL_ORDER = ['FINISHED', 'WITHDRAWN', 'FAILED', 'UNROUTABLE']
 /** 车辆还挂着一张已经结束的订单：车没回报完成，调度不会再给它派单 */
 // 撤单后内核要几秒到十几秒才放开车辆（等车回报取消、释放占用的点位），这段时间
 // 车上仍挂着已结束的订单，属于正常收尾。超过这个时长还没放开，才算卡单。
@@ -177,7 +183,7 @@ watch(
   () => {
     const now = Date.now()
     for (const o of orders) {
-      if (TERMINAL_ORDER.includes(o.state)) terminalSince[o.name] ??= now
+      if (TERMINAL_ORDER_STATES.includes(o.state)) terminalSince[o.name] ??= now
       else delete terminalSince[o.name]
     }
   },
@@ -187,7 +193,7 @@ watch(
 function endedOrderOf(v: VehicleState): { order: OrderState; phase: 'wrapping' | 'stuck' } | null {
   if (!v.transportOrder) return null
   const o = orders.find((x) => x.name === v.transportOrder)
-  if (!o || !TERMINAL_ORDER.includes(o.state)) return null
+  if (!o || !TERMINAL_ORDER_STATES.includes(o.state)) return null
   const since = terminalSince[o.name] ?? clock.value
   return { order: o, phase: clock.value - since >= STUCK_AFTER_MS ? 'stuck' : 'wrapping' }
 }
@@ -218,7 +224,7 @@ const vehicleNow = computed(() => {
       label: t('monitor.orderStuck'),
       tone: 'warn',
       color: '#c26a0a',
-      sentence: t('monitor.orderStuckSentence', { state: orderStateLabel(stuck.state, stuck) }),
+      sentence: v.paused ? t('monitor.orderStuckSentence', { state: orderStateLabel(stuck.state, stuck) }) : t('monitor.pauseBeforeRelease'),
     }
   }
   const routeProblem = routeProblems.value.get(v.name)
@@ -240,7 +246,7 @@ const vehicleNow = computed(() => {
   // 普通空闲/未调度不需要再写一句“可以接受派单/不会派单”：
   // 状态标签和下面的信息行已经表达了，重复反而显得吵。
   let sentence =
-    vehicleStatus(v) === 'offline' || vehicleStatus(v) === 'error' ? statusHint(vehicleStatus(v)) : ''
+    ['offline', 'error', 'paused'].includes(vehicleStatus(v)) ? statusHint(vehicleStatus(v)) : ''
   if (order && autoOrderKind(order)) {
     return { label: autoLabel(order), tone: '', color: meta.color, sentence: '' }
   }
@@ -262,7 +268,7 @@ function vehicleAutoOrder(v: VehicleState): OrderState | null {
   const o = v.transportOrder ? orders.find((x) => x.name === v.transportOrder) : null
   return o && autoOrderKind(o) && isActiveOrder(o) ? o : null
 }
-const isActiveOrder = (o: OrderState) => ['RAW', 'ACTIVE', 'DISPATCHABLE', 'BEING_PROCESSED'].includes(o.state)
+const isActiveOrder = (o: OrderState) => ACTIVE_ORDER_STATES.includes(o.state)
 
 /** 订单卡上的一句人话：为什么这单还没动。 */
 function orderProblem(o: OrderState): string {
@@ -286,7 +292,7 @@ function bucketOf(v: VehicleState): Bucket {
   const s = vehicleStatus(v)
   if (s === 'offline' || s === 'standby') return 'off'
   if (
-    s === 'error' ||
+    s === 'error' || s === 'paused' ||
     stuckOrderOf(v) ||
     vehicleBlockState(v.name) === 'blocked' ||
     routeProblems.value.has(v.name)
@@ -302,6 +308,7 @@ function bucketOf(v: VehicleState): Bucket {
 function rowOf(v: VehicleState): { label: string; tone: string; text: string } {
   const s = vehicleStatus(v)
   if (s === 'offline') return { label: t('vehicle.status.offline.label'), tone: '', text: t('monitor.offlineHint') }
+  if (s === 'paused') return { label: statusLabel(s), tone: 'warn', text: statusHint(s) }
   if (s === 'standby') return { label: t('vehicle.status.standby.label'), tone: '', text: t('monitor.standbyHint') }
   if (s === 'error') return { label: t('vehicle.status.error.label'), tone: 'err', text: t('monitor.errorHint') }
   if (stuckOrderOf(v)) return { label: t('monitor.orderStuck'), tone: 'warn', text: t('monitor.stuckHint') }
@@ -400,7 +407,7 @@ const blockedCandidates = computed(() => {
     if (!vehicle.transportOrder) continue
     if (routeProblems.value.has(vehicle.name)) continue
     const order = orders.find((o) => o.name === vehicle.transportOrder)
-    if (!order || !['ACTIVE', 'DISPATCHABLE', 'BEING_PROCESSED'].includes(order.state)) continue
+    if (!order || !isActiveOrder(order)) continue
     const info = findNextBlockedStep(order, vehicle, vehicles)
     if (info) result.set(vehicle.name, info)
   }
@@ -488,7 +495,7 @@ const pickedOrder = computed(() => {
   const v = pickedVehicle.value
   if (!v?.transportOrder) return null
   const o = orders.find((x) => x.name === v.transportOrder) ?? null
-  return o && isActiveOrder(o) ? o : null
+  return o && (isActiveOrder(o) || o.state === 'WITHDRAWING') ? o : null
 })
 const pickedLocationMeta = computed(() => {
   const l = pickedLocation.value
@@ -507,12 +514,14 @@ const dispatchPreview = ref<{ points: string[]; length: number } | null>(null)
 let previewSeq = 0
 watch(
   () => [dest.value, selectedVehicle.value, vehicles.find((x) => x.name === selectedVehicle.value)?.currentPosition] as const,
-  async ([d, name, at]) => {
+  async ([d, name, at], _, onCleanup) => {
     const seq = ++previewSeq
     dispatchPreview.value = null
     if (!d || !name || !at || !plantModel.value) return
     try {
-      const r = (await bff.routes(name, [d], at)).routes[0]
+      const controller = new AbortController()
+      onCleanup(() => controller.abort())
+      const r = (await bff.routes(name, [d], at, controller.signal)).routes[0]
       if (seq !== previewSeq) return
       dispatchPreview.value = r ? { points: r.points, length: routeLength(plantModel.value, r.points) } : null
     } catch {
@@ -784,7 +793,7 @@ const vehicleMenuOptions = computed<DropdownOption[]>(() => {
   const o = pickedOrder.value
   if (o) {
     out.push({ key: 'copy', label: t('monitor.copyOrder'), icon: () => h(Copy, { size: 15, strokeWidth: 1.75 }) })
-    if (!autoOrderKind(o)) out.push({ key: 'withdraw', label: t('monitor.withdrawTask'), icon: () => h(X, { size: 15, strokeWidth: 1.75 }) })
+    if (isActiveOrder(o) && !autoOrderKind(o)) out.push({ key: 'withdraw', label: t('monitor.withdrawTask'), icon: () => h(X, { size: 15, strokeWidth: 1.75 }) })
   }
   return out
 })
@@ -800,7 +809,7 @@ function onVehicleMenu(key: string) {
 const detailAction = computed<{ label: string; run: () => void } | null>(() => {
   const v = pickedVehicle.value
   if (!v) return null
-  if (pickedStuck.value) return { label: t('monitor.releaseVehicle'), run: () => releaseStuck(v) }
+  if (pickedStuck.value) return v.paused ? { label: t('monitor.releaseVehicle'), run: () => releaseStuck(v) } : null
   const block = pickedBlock.value
   if (block?.confirmed && canYield(block.blocker)) return { label: t('monitor.assignYield', { name: block.blocker.name }), run: () => void startYield() }
   return null
@@ -885,23 +894,43 @@ function previewDest(name: string | null) {
   renderer?.setPreviewDest(name ?? (dest.value || null))
 }
 
-let orderRefreshSeq = 0
-let vehicleRefreshSeq = 0
+// REST 刷新期间，同名对象以较晚收到的 SSE 为准。只保留每个对象最后一个增量。
+let vehicleRefresh: { controller: AbortController; changes: Map<string, VehicleState> } | null = null
+let orderRefresh: AbortController | null = null
+const orderChanges = new Map<string, OrderState>()
+let orderRefreshTimer: number | null = null
+
+function mergeChanges<T extends { name: string }>(snapshot: T[], changes: Map<string, T>): T[] {
+  if (!changes.size) return snapshot
+  const merged = new Map(snapshot.map((item) => [item.name, item]))
+  for (const [name, item] of changes) merged.set(name, item)
+  return [...merged.values()]
+}
+
+function setOrders(os: OrderState[], states: Record<string, string>) {
+  Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
+  Object.assign(ledgerStates, states)
+  const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
+  orders.splice(0, orders.length, ...normalized)
+  renderer?.setOrders(normalized)
+}
+
 async function refreshOrders() {
-  const seq = ++orderRefreshSeq
+  if (connState.value !== 'live' || !realtime) return
+  if (orderRefreshTimer !== null) window.clearTimeout(orderRefreshTimer)
+  orderRefreshTimer = null
+  orderRefresh?.abort()
+  orderRefresh = new AbortController()
+  const { signal } = orderRefresh
   try {
-    const [os, ledger] = await Promise.all([
-      api.orders(),
-      bff.orders().catch(() => null),
-    ])
-    if (seq !== orderRefreshSeq || connState.value !== 'live') return
-    Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
-    Object.assign(ledgerStates, ledger?.ledger_states ?? {})
-    const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
-    orders.splice(0, orders.length, ...normalized)
-    renderer?.setOrders(normalized)
+    const [os, ledger] = await Promise.all([api.orders(signal), bff.orders(signal)])
+    if (signal.aborted) return
+    setOrders(mergeChanges(os, orderChanges), ledger.ledger_states ?? {})
+    orderChanges.clear()
   } catch {
-    /* 保留上一次列表；SSE/下次刷新会恢复 */
+    // 保留前一份账本及收到的增量，避免短暂的接口失败把已撤销显示为失败。
+  } finally {
+    if (!signal.aborted) orderRefresh = null
   }
 }
 
@@ -949,16 +978,24 @@ function readEvent(e: MessageEvent) {
 function applyEvent(cur: SseVehicleState | SseOrderState) {
   if ('procState' in cur) {
     const vehicle = normalizeVehicle(cur)
+    vehicleRefresh?.changes.set(vehicle.name, vehicle)
     renderer?.upsertVehicle(vehicle)
     const i = vehicles.findIndex((v) => v.name === vehicle.name)
     if (i >= 0) vehicles[i] = vehicle
     else vehicles.push(vehicle)
   } else if ('driveOrders' in cur || 'state' in cur) {
     const order = normalizeOrder(cur)
-    renderer?.upsertOrder(applyLedgerState(order, ledgerStates))
-    void refreshOrders()
+    orderChanges.set(order.name, order)
+    const normalized = applyLedgerState(order, ledgerStates)
+    const i = orders.findIndex((o) => o.name === order.name)
+    if (i >= 0) orders[i] = normalized
+    else orders.push(normalized)
+    renderer?.upsertOrder(normalized)
+    if (orderRefreshTimer === null && !orderRefresh) {
+      orderRefreshTimer = window.setTimeout(refreshOrders, 150)
+    }
     // 订单结束后内核会陆续放开车辆，但空闲车不一定再推事件：几秒后按 REST 校正一次
-    if (TERMINAL_ORDER.includes(order.state)) scheduleVehicleResync()
+    if (TERMINAL_ORDER_STATES.includes(order.state)) scheduleVehicleResync()
   }
 }
 
@@ -974,8 +1011,15 @@ function scheduleVehicleResync() {
 }
 
 function closeRealtime() {
-  ++orderRefreshSeq
-  ++vehicleRefreshSeq
+  realtime?.abort()
+  realtime = null
+  vehicleRefresh?.controller.abort()
+  vehicleRefresh = null
+  orderRefresh?.abort()
+  orderRefresh = null
+  orderChanges.clear()
+  if (orderRefreshTimer !== null) window.clearTimeout(orderRefreshTimer)
+  orderRefreshTimer = null
   for (const timer of resyncTimers) window.clearTimeout(timer)
   resyncTimers.clear()
   if (sseRetryTimer !== null) {
@@ -998,26 +1042,24 @@ function scheduleSseReconnect() {
 }
 
 async function connectSse() {
-  if (leavingPage || sseConnecting) return
-  sseConnecting = true
+  if (leavingPage || realtime) return
   // 刷新/重连前先关旧连接，避免 Safari 把旧 SSE 留在 6 条同源连接配额里
   closeRealtime()
+  realtime = new AbortController()
+  const { signal } = realtime
   let source: EventSource
   try {
     // 先换短时票据（长期令牌不进查询串/日志，ADR-016）
-    source = await api.sse()
+    source = await api.sse(signal)
   } catch (e) {
-    const text = String(e)
+    if (signal.aborted) return
+    closeRealtime()
     connState.value = 'error'
-    connDetail.value = t('monitor.sseTicketFail', { err: text })
-    if (!text.includes('401') && !text.includes('登录已过期') && !text.includes('缺少认证')) {
-      scheduleSseReconnect()
-    }
-    sseConnecting = false
+    connDetail.value = t('monitor.sseTicketFail', { err: friendlyError(e) })
+    if (!(e instanceof HttpError && [401, 403].includes(e.status))) scheduleSseReconnect()
     return
   }
-  sseConnecting = false
-  if (leavingPage) {
+  if (leavingPage || signal.aborted) {
     source.close()
     return
   }
@@ -1039,7 +1081,7 @@ async function connectSse() {
     clearSelection()
     connState.value = error ? 'error' : 'offline'
     connDetail.value = error ? t('monitor.loadFailed', { err: friendlyError(error) }) : ''
-    scheduleSseReconnect()
+    if (!(error instanceof HttpError && [401, 403].includes(error.status))) scheduleSseReconnect()
   }
   source.onmessage = receive
   for (const name of ['vehicles', '/events/vehicles', 'transportOrders', '/events/transportOrders']) {
@@ -1052,7 +1094,7 @@ async function connectSse() {
     connState.value = 'loading'
     connDetail.value = ''
     try {
-      await loadSnapshot(source)
+      await loadSnapshot(source, signal)
       if (es !== source) return
       connState.value = 'live'
       for (const state of pending.values()) applyEvent(state)
@@ -1064,13 +1106,13 @@ async function connectSse() {
   }
 }
 
-async function loadSnapshot(source: EventSource) {
+async function loadSnapshot(source: EventSource, signal: AbortSignal) {
   const [ver, model, vs, os, ledger] = await Promise.all([
-    api.version().catch(() => null),
-    api.plantModel(),
-    api.vehicles(),
-    api.orders(),
-    bff.orders().catch(() => null),
+    api.version(signal).catch(() => null),
+    api.plantModel(signal),
+    api.vehicles(signal),
+    api.orders(signal),
+    bff.orders(signal),
   ])
   if (es !== source) return
   clearSelection() // 离线时操作的仍是旧地图，必须在新快照上重新选目标
@@ -1080,19 +1122,26 @@ async function loadSnapshot(source: EventSource) {
   renderer?.setModel(model)
   renderer?.setVehicles(vs)
   vehicles.splice(0, vehicles.length, ...vs)
-  Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
-  Object.assign(ledgerStates, ledger?.ledger_states ?? {})
-  const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
-  orders.splice(0, orders.length, ...normalized)
-  renderer?.setOrders(normalized)
+  setOrders(os, ledger.ledger_states ?? {})
 }
 
 async function reloadVehicles() {
-  const seq = ++vehicleRefreshSeq
-  const vs = await api.vehicles()
-  if (seq !== vehicleRefreshSeq || connState.value !== 'live') return
-  vehicles.splice(0, vehicles.length, ...vs)
-  renderer?.setVehicles(vs)
+  if (connState.value !== 'live' || !realtime) return
+  vehicleRefresh?.controller.abort()
+  const current = { controller: new AbortController(), changes: new Map<string, VehicleState>() }
+  vehicleRefresh = current
+  const { signal } = current.controller
+  try {
+    const vs = await api.vehicles(signal)
+    if (signal.aborted) return
+    const merged = mergeChanges(vs, current.changes)
+    vehicles.splice(0, vehicles.length, ...merged)
+    renderer?.setVehicles(merged)
+  } catch (error) {
+    if (!signal.aborted) message.warning(t('monitor.loadFailed', { err: friendlyError(error) }))
+  } finally {
+    if (vehicleRefresh === current) vehicleRefresh = null
+  }
 }
 
 const pickedLevelAction = computed<{ label: string; disabled: boolean; title: string } | null>(() => {
@@ -1102,7 +1151,7 @@ const pickedLevelAction = computed<{ label: string; disabled: boolean; title: st
   if (inService) {
     return { label: t('monitor.exitDispatch'), disabled: levelBusy.value, title: t('monitor.exitDispatchHint') }
   }
-  const offline = vehicleStatus(v) === 'offline' || vehicleStatus(v) === 'error'
+  const offline = ['offline', 'error', 'paused'].includes(vehicleStatus(v))
   return {
     label: t('monitor.joinDispatch'),
     disabled: levelBusy.value || offline,
@@ -1192,7 +1241,7 @@ async function placeOrder() {
 
 function releaseStuck(v: VehicleState) {
   const o = stuckOrderOf(v)
-  if (!o) return
+  if (!o || !v.paused || connState.value !== 'live') return
   dialog.warning({
     title: t('monitor.releaseTitle', { name: v.name }),
     content: t('monitor.releaseContent', { order: o.name }),
@@ -1200,15 +1249,16 @@ function releaseStuck(v: VehicleState) {
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
       try {
-        await bff.releaseStuckOrder(o.name)
-        message.success(t('monitor.releaseDone', { name: v.name }))
-      } catch (e) {
-        // 内核已经自己放开了车：页面数据落后，刷新即可，不算失败
-        if (!/已经没有挂在车辆上/.test(String(e))) {
-          message.error(t('monitor.releaseFail', { err: friendlyError(e) }))
+        const latest = vehicles.find((item) => item.name === v.name)
+        if (!latest?.paused || stuckOrderOf(latest)?.name !== o.name || connState.value !== 'live') {
+          message.warning(t('monitor.pauseBeforeRelease'))
           return
         }
-        message.info(t('monitor.alreadyFree', { name: v.name }))
+        const result = await bff.releaseStuckOrder(o.name)
+        if (result.pending || !result.released) message.warning(t('orders.withdrawPending', { name: o.name }))
+        else message.warning(t('monitor.releaseDone', { name: v.name }))
+      } catch (e) {
+        message.error(t('monitor.releaseFail', { err: friendlyError(e) }))
       } finally {
         await Promise.all([reloadVehicles(), refreshOrders()])
       }
@@ -1219,16 +1269,16 @@ function releaseStuck(v: VehicleState) {
 function withdraw(name: string) {
   dialog.warning({
     title: t('monitor.withdrawTitle'),
-    content: t('monitor.withdrawContent', { name }),
+    content: t('orders.withdrawContent', { name }),
     positiveText: t('monitor.withdrawAction'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
       try {
-        await bff.withdrawOrder(name)
-        message.success(t('monitor.withdrawDone', { name }))
+        const result = await bff.withdrawOrder(name)
+        message.warning(withdrawalNotice(name, result))
         await refreshOrders()
       } catch (e) {
-        message.error(t('monitor.withdrawFail', { err: friendlyError(e) }))
+        message.error(t('orders.withdrawFailed', { err: friendlyError(e) }))
       }
     },
   })
@@ -1278,8 +1328,8 @@ function clearActiveOrders() {
     onPositiveClick: async () => {
       const results = await Promise.allSettled(active.map((o) => bff.withdrawOrder(o.name)))
       await refreshOrders()
-      const ok = results.filter((r) => r.status === 'fulfilled').length
-      if (ok === active.length) message.success(t('monitor.withdrawAllDone', { n: ok }))
+      const ok = results.filter((r) => r.status === 'fulfilled' && withdrawalConfirmed(r.value)).length
+      if (ok === active.length) message.warning(t('monitor.withdrawAllDone', { n: ok }))
       else message.warning(t('monitor.withdrawAllPartial', { ok, total: active.length }))
     },
   })
@@ -1328,7 +1378,6 @@ onMounted(() => {
   window.addEventListener('keydown', handleGlobalKey)
   clockTimer = window.setInterval(() => {
     clock.value = Date.now()
-    renderer?.redraw()
   }, 1000)
   if (canvasEl.value) {
     renderer = createRenderer(canvasEl.value)
@@ -1352,6 +1401,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleGlobalKey)
   closeRealtime()
   resizeObserver?.disconnect()
+  renderer?.dispose()
+  renderer = null
 })
 </script>
 
@@ -1692,17 +1743,19 @@ onBeforeUnmount(() => {
               <span class="d-icon"><ArrowRight :size="20" :stroke-width="1.75" /></span>
               <div class="d-title">
                 <h3>{{ t('monitor.path') }}</h3>
-                <span class="tag" :class="{ err: pickedPath.locked }">{{ pickedPath.locked ? t('monitor.locked') : (pickedPath.maxReverseVelocity ?? 0) > 0 ? t('monitor.bidirectional') : t('monitor.oneway') }}</span>
+                <span class="tag" :class="{ err: pickedPath.locked }">{{ pickedPath.locked ? t('monitor.locked') : pickedPath.maxVelocity === 0 ? t('monitor.reverseOnly') : (pickedPath.maxReverseVelocity ?? 0) > 0 ? t('monitor.bidirectional') : t('monitor.oneway') }}</span>
               </div>
             </div>
             <div class="path-ends">
               <button class="chip mono" @click="selectPointByName(pickedPath.srcPointName)">{{ pickedPath.srcPointName }}</button>
-              <ArrowRight :size="14" :stroke-width="2" class="muted" />
+              <ArrowLeft v-if="pickedPath.maxVelocity === 0" :size="14" :stroke-width="2" class="muted" />
+              <ArrowRight v-else :size="14" :stroke-width="2" class="muted" />
               <button class="chip mono" @click="selectPointByName(pickedPath.destPointName)">{{ pickedPath.destPointName }}</button>
             </div>
             <dl class="kv-list">
               <div><dt>{{ t('monitor.length') }}</dt><dd>{{ pickedPath.length != null ? `${(pickedPath.length / 1000).toFixed(2)} m` : '—' }}</dd></div>
-              <div><dt>{{ t('monitor.speedLimit') }}</dt><dd>{{ (pickedPath.maxVelocity / 1000).toFixed(2) }} m/s</dd></div>
+              <div><dt>{{ t('editor.speedLimit') }}</dt><dd>{{ pickedPath.maxVelocity / 1000 }} m/s</dd></div>
+              <div v-if="pickedPath.maxReverseVelocity > 0"><dt>{{ t('editor.reverseSpeedLimit') }}</dt><dd>{{ pickedPath.maxReverseVelocity / 1000 }} m/s</dd></div>
               <div v-if="blocksForPath(pickedPath.name).length"><dt>{{ t('monitor.blocks') }}</dt><dd>{{ blocksForPath(pickedPath.name).map((b) => b.name).join('、') }}</dd></div>
               <div v-if="pathEnvelopeKeys(pickedPath.name).length"><dt>{{ t('monitor.envelopes') }}</dt><dd>{{ pathEnvelopeKeys(pickedPath.name).join('、') }}</dd></div>
             </dl>

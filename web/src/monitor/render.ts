@@ -2,7 +2,7 @@
 // 绘制原语与视图换算在 shared/mapPaint、shared/mapViewport，与地图编辑器共用。
 // 原则：颜色只留给车辆状态与"出问题的地方"；路网是安静的灰色车道。
 import type { OrderState, PlantModel, Triple, VehicleState } from './api'
-import { BLOCK_CONFIRM_MS, findNextBlockedStep, remainingSteps } from '../shared/orderInsights'
+import { ACTIVE_ORDER_STATES, BLOCK_CONFIRM_MS, findNextBlockedStep, remainingSteps } from '../shared/orderInsights'
 import { LOCATION_KIND_COLOR, locationKind, VEHICLE_STATUS, vehicleStatus } from '../shared/vehicleStatus'
 import {
   circleRect,
@@ -47,7 +47,6 @@ interface BlockedInfo {
   blocker: VehicleState
 }
 
-const ACTIVE = ['ACTIVE', 'DISPATCHABLE', 'BEING_PROCESSED']
 
 export function createRenderer(canvas: HTMLCanvasElement) {
   let ctx = canvas.getContext('2d')!
@@ -65,6 +64,12 @@ export function createRenderer(canvas: HTMLCanvasElement) {
   let yieldPick: { vehicle: string; candidates: string[]; chosen: string | null; route: string[] } | null = null
   const blockedSince = new Map<string, number>()
   const pointPos = new Map<string, Triple>()
+  const pathsByName = new Map<string, PlantModel['paths'][number]>()
+  const network = document.createElement('canvas')
+  let networkLabels: Painter['labels'] = []
+  let networkKey = ''
+  let frame: number | null = null
+  let blockTimer: number | null = null
   const layers: MapLayers = {
     locationLabels: true,
     vehicleLabels: true,
@@ -86,6 +91,9 @@ export function createRenderer(canvas: HTMLCanvasElement) {
 
   function indexPoints() {
     pointPos.clear()
+    pathsByName.clear()
+    networkKey = ''
+    for (const path of model?.paths ?? []) pathsByName.set(path.name, path)
     for (const p of model?.points ?? []) pointPos.set(p.name, p.position)
   }
 
@@ -101,13 +109,15 @@ export function createRenderer(canvas: HTMLCanvasElement) {
   }
 
   function draw() {
-    const { w, h } = vp.size()
-    ctx.clearRect(0, 0, w, h)
-    ctx.fillStyle = MAP_COLORS.bg
-    ctx.fillRect(0, 0, w, h)
-    if (!model || !vp.ready) return
-    const p: Painter = { ctx, k: vp.k, zoom: vp.zoom, labels: [], obstacles: [] }
+    if (frame !== null) return
+    frame = window.requestAnimationFrame(() => {
+      frame = null
+      paint()
+    })
+  }
 
+  // 路网、连线和点位跟随视口、图层及高亮变化。车辆和订单增量只重绘动态部分。
+  function paintNetwork(p: Painter, model: PlantModel, w: number, h: number) {
     paintDots(p, w, h, 2000 * vp.pxPerUnit(), vp.sx(0), vp.sy(0))
 
     if (layers.envelopes) {
@@ -125,7 +135,7 @@ export function createRenderer(canvas: HTMLCanvasElement) {
           name: b.name,
           color: b.layout?.color,
           segs: b.memberNames
-            .map((m) => model!.paths.find((x) => x.name === m))
+            .map((m) => pathsByName.get(m))
             .map((path) => (path ? segOf(path.srcPointName, path.destPointName) : null))
             .filter((g): g is Seg => g !== null),
         })),
@@ -140,6 +150,7 @@ export function createRenderer(canvas: HTMLCanvasElement) {
         ...g,
         locked: !!path.locked,
         hot: hover?.kind === 'path' && hover.name === path.name,
+        forward: (path.maxVelocity ?? 1) > 0,
         reversible: (path.maxReverseVelocity ?? 0) > 0,
       })
     }
@@ -173,6 +184,29 @@ export function createRenderer(canvas: HTMLCanvasElement) {
       }
     }
 
+  }
+
+  function paint() {
+    const { w, h } = vp.size()
+    ctx.fillStyle = MAP_COLORS.bg
+    ctx.fillRect(0, 0, w, h)
+    if (!model || !vp.ready) return
+    const key = JSON.stringify([
+      canvas.width, canvas.height, w, h, vp.sx(0), vp.sy(0), vp.pxPerUnit(), vp.zoom, layers,
+      selection?.kind === 'point' ? selection.name : null,
+      hover?.kind === 'point' || hover?.kind === 'path' ? hover : null,
+    ])
+    if (key !== networkKey) {
+      network.width = canvas.width
+      network.height = canvas.height
+      const background = network.getContext('2d')!
+      background.setTransform(ctx.getTransform())
+      networkLabels = []
+      paintNetwork({ ctx: background, k: vp.k, zoom: vp.zoom, labels: networkLabels }, model, w, h)
+      networkKey = key
+    }
+    ctx.drawImage(network, 0, 0, w, h)
+    const p: Painter = { ctx, k: vp.k, zoom: vp.zoom, labels: [...networkLabels], obstacles: [] }
     // 一次只高亮一条路线：正在预览派车或让行时，先收起选中车辆原来的路线
     if (!previewRoute && !yieldPick) drawActiveRoute(p)
     if (previewRoute && previewRoute.points.length > 1) {
@@ -261,7 +295,7 @@ export function createRenderer(canvas: HTMLCanvasElement) {
     }
 
     if (selection?.kind === 'path') {
-      const path = model.paths.find((x) => x.name === selection!.name)
+      const path = pathsByName.get(selection.name)
       const g = path ? segOf(path.srcPointName, path.destPointName) : null
       if (g) paintRoute(p, [g], MAP_COLORS.accent, 3)
     }
@@ -274,7 +308,7 @@ export function createRenderer(canvas: HTMLCanvasElement) {
     if (selection?.kind !== 'vehicle') return
     const name = selection.name
     const v = vehicles.get(name)
-    const order = [...orders.values()].find((o) => o.processingVehicle === name && ACTIVE.includes(o.state))
+    const order = [...orders.values()].find((o) => o.processingVehicle === name && ACTIVE_ORDER_STATES.includes(o.state))
     if (!order) return
     const steps = remainingSteps(order)
     if (!steps.length) return
@@ -303,22 +337,27 @@ export function createRenderer(canvas: HTMLCanvasElement) {
   function computeBlockedVehicles(): Map<string, BlockedInfo> {
     const blocked = new Map<string, BlockedInfo>()
     const activeBlocked = new Set<string>()
+    let nextCheck = Infinity
     const all = [...vehicles.values()]
     const now = Date.now()
     for (const v of all) {
       if (!v.transportOrder) continue
       const order = orders.get(v.transportOrder)
-      if (!order || !ACTIVE.includes(order.state)) continue
+      if (!order || !ACTIVE_ORDER_STATES.includes(order.state)) continue
       const info = findNextBlockedStep(order, v, all)
       if (!info) continue
       activeBlocked.add(v.name)
       const since = blockedSince.get(v.name) ?? now
       blockedSince.set(v.name, since)
-      if (now - since >= BLOCK_CONFIRM_MS) {
+      if (now - since < BLOCK_CONFIRM_MS) {
+        nextCheck = Math.min(nextCheck, since + BLOCK_CONFIRM_MS - now)
+      } else {
         blocked.set(v.name, { sourcePoint: info.sourcePoint, destinationPoint: info.destinationPoint, blocker: info.blocker })
       }
     }
     for (const name of blockedSince.keys()) if (!activeBlocked.has(name)) blockedSince.delete(name)
+    if (blockTimer !== null) window.clearTimeout(blockTimer)
+    blockTimer = Number.isFinite(nextCheck) ? window.setTimeout(draw, nextCheck) : null
     return blocked
   }
 
@@ -448,8 +487,10 @@ export function createRenderer(canvas: HTMLCanvasElement) {
     onViewChange(fn: (zoom: number) => void) {
       vp.onChange(fn)
     },
-    redraw() {
-      draw()
+    dispose() {
+      if (frame !== null) window.cancelAnimationFrame(frame)
+      if (blockTimer !== null) window.clearTimeout(blockTimer)
+      network.width = network.height = 0
     },
     pick,
     resize,

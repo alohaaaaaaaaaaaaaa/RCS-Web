@@ -3,24 +3,23 @@
 import type { VehicleState } from '../monitor/api'
 import { useI18n } from '../i18n'
 
-export type VehicleStatus = 'offline' | 'standby' | 'idle' | 'executing' | 'charging' | 'error'
+export type VehicleStatus = 'offline' | 'paused' | 'standby' | 'idle' | 'executing' | 'charging' | 'error'
 
 export interface VehicleStatusMeta {
-  label: string
   /** 地图车身 / 状态点颜色 */
   color: string
   /** 标签样式：对应 style.css 的 .tag.* */
   tone: '' | 'accent' | 'ok' | 'warn' | 'err'
-  hint: string
 }
 
 export const VEHICLE_STATUS: Record<VehicleStatus, VehicleStatusMeta> = {
-  executing: { label: '执行中', color: '#2563eb', tone: 'accent', hint: '正在执行订单' },
-  idle: { label: '空闲', color: '#15803d', tone: 'ok', hint: '可接受派单' },
-  charging: { label: '充电中', color: '#c26a0a', tone: 'warn', hint: '正在充电' },
-  standby: { label: '未接入调度', color: '#8b94a1', tone: '', hint: '车辆在线，但调度不会给它派单' },
-  error: { label: '异常', color: '#c2312f', tone: 'err', hint: '车辆报告错误或不可用' },
-  offline: { label: '离线', color: '#b4bac3', tone: '', hint: '没有收到车辆上报' },
+  executing: { color: '#2563eb', tone: 'accent' },
+  idle: { color: '#15803d', tone: 'ok' },
+  charging: { color: '#c26a0a', tone: 'warn' },
+  paused: { color: '#c26a0a', tone: 'warn' },
+  standby: { color: '#8b94a1', tone: '' },
+  error: { color: '#c2312f', tone: 'err' },
+  offline: { color: '#b4bac3', tone: '' },
 }
 
 export function statusLabel(status: VehicleStatus): string {
@@ -30,16 +29,17 @@ export function statusHint(status: VehicleStatus): string {
   return useI18n().t(`vehicle.status.${status}.hint`)
 }
 
-export function vehicleStatus(v: Pick<VehicleState, 'state' | 'integrationLevel'>): VehicleStatus {
+export function vehicleStatus(v: Pick<VehicleState, 'state' | 'integrationLevel' | 'paused'>): VehicleStatus {
   if (v.state === 'UNKNOWN') return 'offline'
   if (v.state === 'ERROR' || v.state === 'UNAVAILABLE') return 'error'
+  if (v.paused) return 'paused'
   if (v.integrationLevel !== 'TO_BE_UTILIZED') return 'standby'
   if (v.state === 'EXECUTING') return 'executing'
   if (v.state === 'CHARGING') return 'charging'
   return 'idle'
 }
 
-export function canDispatch(v: Pick<VehicleState, 'state' | 'integrationLevel'>): boolean {
+export function canDispatch(v: Pick<VehicleState, 'state' | 'integrationLevel' | 'paused'>): boolean {
   const s = vehicleStatus(v)
   return s === 'idle' || s === 'executing' || s === 'charging'
 }
@@ -73,13 +73,6 @@ export const LOCATION_KIND_COLOR: Record<LocationKind, string> = {
   work: '#0e9488',
   door: '#64748b',
   other: '#8b94a1',
-}
-export const LOCATION_KIND_LABEL: Record<LocationKind, string> = {
-  transfer: '中转站',
-  charge: '充电站',
-  work: '工位',
-  door: '防火门',
-  other: '库位',
 }
 export function locationKindLabel(kind: LocationKind): string {
   return useI18n().t(`vehicle.location.${kind}`)
