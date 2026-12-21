@@ -7,6 +7,7 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import (
@@ -42,6 +43,7 @@ PERMISSIONS: list[tuple[str, str]] = [
 ROLE_ADMIN = "admin"
 ROLE_OPERATOR = "operator"
 ROLE_VIEWER = "viewer"
+ROLE_INTEGRATION = "integration"
 
 ROLE_PERMISSIONS: dict[str, list[str]] = {
     ROLE_ADMIN: [code for code, _ in PERMISSIONS],
@@ -57,11 +59,40 @@ ROLE_PERMISSIONS: dict[str, list[str]] = {
         "kernel:read",
     ],
     ROLE_VIEWER: ["map:read", "order:read", "vehicle:read", "alarm:read", "kernel:read"],
+    ROLE_INTEGRATION: [
+        "map:read",
+        "vehicle:read",
+        "kernel:read",
+        "order:read",
+        "order:create",
+        "order:cancel",
+    ],
 }
 
 
+async def ensure_integration_role(session: AsyncSession) -> None:
+    """补齐旧站点的接口角色，保留已有同名角色的权限，不给任何用户自动授权。"""
+    existing = select(Role.id).where(Role.code == ROLE_INTEGRATION)
+    if await session.scalar(existing) is not None:
+        return
+    permissions = ROLE_PERMISSIONS[ROLE_INTEGRATION]
+    if not set(permissions).issubset(await session.scalars(select(Permission.code))):
+        return  # 新站点首次创建管理员时再初始化。
+    role = Role(code=ROLE_INTEGRATION, name=ROLE_INTEGRATION, description="外部系统订单对接")
+    try:
+        async with session.begin_nested():
+            session.add(role)
+            await session.flush()
+            session.add_all(RolePermission(role_id=role.id, permission_code=p) for p in permissions)
+    except IntegrityError:
+        # 其他 worker 可能先完成了初始化。
+        if await session.scalar(existing) is None:
+            raise
+        return
+
+
 async def seed_rbac(session: AsyncSession, admin_user: User) -> None:
-    """初始化权限点、三个内置角色，并给管理员绑定 admin 角色（幂等）。"""
+    """初始化权限点和内置角色，并给管理员绑定 admin 角色（幂等）。"""
     existing = {
         p.code for p in (await session.execute(select(Permission))).scalars().all()
     }
@@ -84,12 +115,12 @@ async def seed_rbac(session: AsyncSession, admin_user: User) -> None:
         (rp.role_id, rp.permission_code)
         for rp in (await session.execute(select(RolePermission))).scalars().all()
     }
-    for role_code, perms in ROLE_PERMISSIONS.items():
-        role = roles[role_code]
-        for perm in perms:
+    for role_code, role in roles.items():
+        for perm in ROLE_PERMISSIONS[role_code]:
             if (role.id, perm) not in existing_rp:
                 session.add(RolePermission(role_id=role.id, permission_code=perm))
 
+    await ensure_integration_role(session)
     admin_role = roles[ROLE_ADMIN]
     existing_ur = (
         await session.execute(

@@ -20,6 +20,7 @@ from app.core.client_ip import external_scheme, get_client_ip
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.rate_limit import limit_attempts
+from app.core.rbac import user_permissions
 from app.core.security import (
     ACCESS_COOKIE,
     REFRESH_COOKIE,
@@ -194,12 +195,15 @@ async def logout(
 
 
 @router.get("/me")
-async def me(user: CurrentUser) -> dict[str, Any]:
+async def me(
+    user: CurrentUser, session: Annotated[AsyncSession, Depends(get_session)]
+) -> dict[str, Any]:
     return {
         "id": str(user.id),
         "username": user.username,
         "display_name": user.display_name,
         "editor_mode": user.editor_mode or "simple",
+        "permissions": sorted(await user_permissions(session, user)),
     }
 
 

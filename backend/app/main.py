@@ -83,6 +83,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
     if not settings.bootstrap_token:
         logger.info("BOOTSTRAP_TOKEN is empty: first-run bootstrap is disabled")
+    from app.core.db import SessionLocal
+    from app.core.rbac import ensure_integration_role
+
+    async with SessionLocal.begin() as session:
+        await ensure_integration_role(session)
+
     discovery = None
     if settings.mode == "site" and settings.vda_discovery_enabled:
         from app.application.fleet.discovery import VdaDiscovery, set_discovery
@@ -108,7 +114,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     if settings.mode == "site":
         from app.adapters.kernel_client.http import HttpKernelGateway
-        from app.core.db import SessionLocal
 
         # 站点侧后台任务共用一个停止信号；发布 worker 不依赖订单 SSE，
         # 因此即使 ENABLE_ORDER_SYNC=false（例如排查 SSE 问题）也必须启动。

@@ -379,6 +379,32 @@ async def test_route_preflight_checks_operation_specific_location_links(orders):
     assert not kernel.orders
 
 
+async def test_integration_permissions_and_manual_operation_boundaries(orders):
+    client, kernel, _ = orders
+    account = {"username": "erp", "password": "local-test-password"}
+    user = await client.post("/api/users", json={**account, "roles": ["integration"]})
+    assert user.status_code == 200, user.text
+    login = await client.post("/api/auth/login", json=account)
+    client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+    me = (await client.get("/api/auth/me")).json()
+    assert me["username"] == account["username"]
+    assert me["permissions"] == [
+        "kernel:read", "map:read", "order:cancel", "order:create", "order:read", "vehicle:read",
+    ]
+    assert (await client.get("/api/users")).status_code == 403
+    assert (await client.post("/api/orders", json=BODY)).status_code == 200
+    assert (await client.get("/api/orders/T-1/detail")).status_code == 200
+    for path in (
+        "T-1/withdraw?immediate=true", "T-1/confirm-result", "reconcile/apply", "reconcile/discard",
+    ):
+        response = await client.post(
+            f"/api/orders/{path}", json={"state": "FINISHED", "reason": "manual"}
+        )
+        assert response.status_code == 403, response.text
+    assert (await client.post("/api/orders/T-1/withdraw")).status_code == 200
+    assert kernel.withdrawn == ["T-1"] and not kernel.force_released
+
+
 async def test_manual_result_requires_missing_order_idle_vehicle_and_audited_reason(orders):
     client, kernel, sessions = orders
     await client.post("/orders", json=BODY)
