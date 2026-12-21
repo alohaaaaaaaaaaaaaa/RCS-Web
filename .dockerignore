@@ -22,3 +22,12 @@ screenshots
 dist
 *.log
 .DS_Store
+output
+**/.env
+**/.env.*
+**/backups
+**/certs
+**/passwd
+**/demo-snapshots
+**/*.key
+**/*.p12

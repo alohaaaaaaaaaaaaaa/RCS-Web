@@ -61,3 +61,6 @@ deploy/docker/minio-tls/certs/
 
 # demo baseline snapshots
 deploy/docker/demo-snapshots/
+
+/output/
+deploy/docker/.env.??????

@@ -1,0 +1,7 @@
+**
+!Dockerfile.kernel
+!build/
+!build/kernel-dist/
+!build/kernel-dist/**
+!entrypoints/
+!entrypoints/kernel.sh
