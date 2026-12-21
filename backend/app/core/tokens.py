@@ -34,6 +34,19 @@ def _new_refresh() -> str:
 async def issue_pair(
     session: AsyncSession, user: User, user_agent: str | None = None
 ) -> tuple[str, str]:
+    # Recheck the verified credentials under the user lock. A concurrent
+    # password reset or disable must not let a stale login create a new session.
+    active = await session.scalar(
+        select(User.id)
+        .where(
+            User.id == user.id,
+            User.status == "active",
+            User.password_hash == user.password_hash,
+        )
+        .with_for_update()
+    )
+    if active is None:
+        raise TokenError("用户凭据已更新，请重新登录")
     settings = get_settings()
     plain = _new_refresh()
     row = RefreshToken(
@@ -44,17 +57,30 @@ async def issue_pair(
     )
     session.add(row)
     await session.commit()
-    return create_access_token(user.id), plain
+    return create_access_token(user.id, row.id), plain
 
 
 async def rotate(
     session: AsyncSession, plain_refresh: str, user_agent: str | None = None
 ) -> tuple[str, str]:
-    row = (
-        await session.execute(
-            select(RefreshToken).where(RefreshToken.token_hash == _hash(plain_refresh))
-        )
-    ).scalars().first()
+    # Always lock the user first, just as reset/disable do, then re-read the
+    # token. Two concurrent exchanges cannot both spend the same token.
+    digest = _hash(plain_refresh)
+    user = await session.scalar(
+        select(User)
+        .join(RefreshToken, RefreshToken.user_id == User.id)
+        .where(RefreshToken.token_hash == digest)
+        .with_for_update(of=User)
+        .execution_options(populate_existing=True)
+    )
+    if user is None:
+        raise TokenError("刷新令牌无效")
+    row = await session.scalar(
+        select(RefreshToken)
+        .where(RefreshToken.token_hash == digest)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if row is None:
         raise TokenError("刷新令牌无效")
 
@@ -71,9 +97,6 @@ async def rotate(
     if row.expires_at.replace(tzinfo=UTC) < datetime.now(UTC):
         raise TokenError("刷新令牌已过期")
 
-    user = await session.get(User, row.user_id)
-    if user is None:
-        raise TokenError("用户不存在")
     if user.status != "active":
         raise TokenError("用户已停用")
 
@@ -83,14 +106,14 @@ async def rotate(
         token_hash=_hash(new_plain),
         expires_at=datetime.now(UTC)
         + timedelta(days=get_settings().refresh_token_ttl_days),
-        user_agent=(user_agent or row.user_agent) or None,
+        user_agent=(user_agent or row.user_agent or "")[:256] or None,
     )
     session.add(new_row)
     await session.flush()
     row.revoked_at = datetime.now(UTC)
     row.replaced_by = new_row.id
     await session.commit()
-    return create_access_token(user.id), new_plain
+    return create_access_token(user.id, new_row.id), new_plain
 
 
 async def revoke(session: AsyncSession, plain_refresh: str) -> None:

@@ -58,6 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         "dev-secret-change-me",
         "dev-only-secret-change-in-production",
         "change-me-to-64-random-chars",
+        "change-me-please-32-bytes-minimum",
     }
     if not settings.debug and (
         len(settings.secret_key) < 32 or settings.secret_key in insecure_secrets
@@ -69,17 +70,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # AGENT_TOKEN 是现场↔中心之间的共享密钥：默认值/空值一律拒绝启动，避免"默认口令"上线。
     insecure_agent_tokens = {"dev-agent-token", "change-me", "change-me-agent-token"}
     if not settings.debug and (
-        not settings.agent_token or settings.agent_token in insecure_agent_tokens
+        len(settings.agent_token.strip()) < 32 or settings.agent_token in insecure_agent_tokens
     ):
         raise RuntimeError(
-            "AGENT_TOKEN is missing/default. Set a random AGENT_TOKEN, "
+            "AGENT_TOKEN is missing/default/too short. Set a random AGENT_TOKEN, "
             "e.g. openssl rand -hex 24"
         )
     if not settings.bootstrap_token:
-        logger.warning(
-            "BOOTSTRAP_TOKEN is empty: first-run bootstrap is open to anyone who can "
-            "reach this instance. Set BOOTSTRAP_TOKEN for shared deployments."
-        )
+        logger.info("BOOTSTRAP_TOKEN is empty: first-run bootstrap is disabled")
     discovery = None
     if settings.mode == "site" and settings.vda_discovery_enabled:
         from app.application.fleet.discovery import VdaDiscovery, set_discovery
@@ -180,7 +178,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 settings.asset_gc_orphan_age_hours,
             )
 
-    # M1 起：初始化 kernel client / redis / arq 任务池
     logger.info("rcs-web starting (mode=%s, site=%s)", settings.mode, settings.site_id)
     yield
     if discovery is not None:
@@ -202,8 +199,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await asyncio.gather(*tasks, return_exceptions=True)
     # 统一关闭 kernel 共享 HTTP 客户端
     from app.adapters.kernel_client.pool import close_client
+    from app.core.rate_limit import close_redis
 
     await close_client()
+    await close_redis()
     from app.core.db import engine, lock_engine
 
     if lock_engine is not engine:
@@ -254,9 +253,9 @@ def create_app() -> FastAPI:
 
     app.add_middleware(RequestContextMiddleware)
 
-    # 来源 IP（审计用）：优先 X-Forwarded-For 最左值
-    from app.core.client_ip import client_ip_middleware
+    from app.core.client_ip import allowed_origins, client_ip_middleware, proxy_networks
 
+    proxy_networks(settings.trusted_proxies)
     app.middleware("http")(client_ip_middleware)
 
     # 前端统一走 /api；在路由前剥掉前缀（nginx 保留完整路径转发）
@@ -264,13 +263,14 @@ def create_app() -> FastAPI:
 
     app.add_middleware(ApiPrefixMiddleware)
 
-    # 开发期放开；生产由反向代理收紧（蓝图 §10）
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    if origins := allowed_origins(settings.cors_origins):
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+            allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
+        )
 
     # 统一错误响应：未处理异常 → 500 + request_id（便于用日志定位）
     from fastapi.responses import JSONResponse

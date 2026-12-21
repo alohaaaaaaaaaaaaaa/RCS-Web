@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.persistence.models import RefreshToken, Role, User, UserRole
 from app.core.db import get_session
 from app.core.rbac import require_permission
-from app.core.security import hash_password
+from app.core.security import hash_password_async
 from app.core.site_context import resolve_site_or_none
 
 router = APIRouter(tags=["users"])
@@ -91,7 +91,7 @@ async def create_user(
         id=uuid.uuid4(),
         username=body.username,
         display_name=body.display_name or body.username,
-        password_hash=hash_password(body.password),
+        password_hash=await hash_password_async(body.password),
     )
     session.add(user)
     await session.flush()
@@ -120,7 +120,8 @@ async def set_roles(
     session: SessionDep,
     _perm: Annotated[User, Depends(require_permission("role:manage"))],
 ) -> dict[str, Any]:
-    user = await session.get(User, user_id)
+    await _lock_admin_role(session)
+    user = await session.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
     if (
@@ -160,7 +161,8 @@ async def reset_password(
     user = await session.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
-    user.password_hash = hash_password(body.new_password)
+    user.password_hash = await hash_password_async(body.new_password)
+    await session.flush()
     # 改密后旧会话立即失效（否则被改密的账号还能用旧 refresh 续期最长 7 天）
     await _revoke_user_sessions(session, user_id)
 
@@ -189,7 +191,8 @@ async def set_status(
 ) -> dict[str, Any]:
     if body.status not in ("active", "disabled"):
         raise HTTPException(status_code=422, detail="账号状态只能是 active 或 disabled")
-    user = await session.get(User, user_id)
+    await _lock_admin_role(session)
+    user = await session.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
     if body.status == "disabled":
@@ -200,6 +203,7 @@ async def set_status(
     previous = user.status
     user.status = body.status
     if body.status == "disabled":
+        await session.flush()
         await _revoke_user_sessions(session, user_id)
 
     from app.application.audit.service import AuditService
@@ -237,6 +241,11 @@ async def _has_role(session: AsyncSession, user_id: uuid.UUID, code: str) -> boo
         )
     ).scalars().first()
     return row is not None
+
+
+async def _lock_admin_role(session: AsyncSession) -> None:
+    # Serialise demotion and disable checks even if targeting different admins.
+    await session.scalar(select(Role.id).where(Role.code == "admin").with_for_update())
 
 
 async def _ensure_not_last_admin(session: AsyncSession, user_id: uuid.UUID) -> None:

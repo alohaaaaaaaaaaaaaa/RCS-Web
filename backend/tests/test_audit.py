@@ -46,7 +46,10 @@ async def test_list_limit(session: AsyncSession) -> None:
     assert len(rows) == 2
 
 
-async def test_audit_api_records_client_ip(api, db) -> None:  # noqa: F811
+async def test_audit_api_records_client_ip(api, db, monkeypatch) -> None:  # noqa: F811
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "trusted_proxies", "127.0.0.1,10.0.0.1")
     client, kernel = api
     _, Session = db
     async with Session() as s:
@@ -63,6 +66,7 @@ async def test_audit_api_records_client_ip(api, db) -> None:  # noqa: F811
     }
     kernel.vehicles = [
         {"name": "V1", "currentPosition": "A", "integrationLevel": "TO_BE_UTILIZED",
+         "paused": False, "state": "IDLE", "procState": "IDLE",
          "precisePosition": {"x": 0, "y": 0, "z": 0}}
     ]
     r = await client.post(

@@ -19,8 +19,12 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://opentcs:opentcs@localhost:5432/opentcs"
     redis_url: str = "redis://localhost:6379/0"
-    # Redis 目前是预留依赖；默认不因 Redis 不可用而判定整个实例未就绪
+    # 多实例启用 Redis 限速时，Redis 是必需依赖。
     redis_required: bool = False
+    login_rate_limit_redis: bool = False
+    # 逗号分隔。默认不信任转发头，浏览器仅允许同源。
+    trusted_proxies: str = ""
+    cors_origins: str = ""
 
     # kernel（site 模式必配）
     kernel_base_url: str = "http://localhost:55200/v1"
@@ -37,6 +41,7 @@ class Settings(BaseSettings):
     vda_mqtt_client_key: str = ""
     vda_interface_name: str = "uagv"
     vda_discovery_enabled: bool = True
+    mqtt_required: bool = False
 
     site_id: str = "site-001"
     site_timezone: str = "Asia/Shanghai"
@@ -44,7 +49,7 @@ class Settings(BaseSettings):
     # 开发模式：自动建表（仅 SQLite 本地开发用；生产走 Alembic 迁移）
     db_autocreate: bool = False
 
-    # 桥接适配器共享密钥（空 = 不校验）
+    # 桥接适配器共享密钥（空 = 关闭所有桥接端点）
     bridge_token: str = ""
 
     # 发布是否需要审批（产品默认开；本地演示可关）
@@ -75,7 +80,7 @@ class Settings(BaseSettings):
     access_token_ttl_min: int = 15
     refresh_token_ttl_days: int = 7
 
-    # 首次初始化令牌（可选：设置后 /auth/bootstrap 必须携带；防止公网抢注）
+    # 首次初始化令牌（留空时关闭 /auth/bootstrap，已初始化实例不受影响）
     bootstrap_token: str = ""
 
     # 底图资产：MinIO / S3 兼容对象存储
