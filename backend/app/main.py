@@ -243,7 +243,7 @@ async def _heartbeat_loop() -> None:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="RCS-Web", version="1.0.7", lifespan=lifespan)
+    app = FastAPI(title="RCS-Web", version="1.0.8", lifespan=lifespan)
 
     # 请求 ID（纯 ASGI，不缓冲响应，兼容 SSE）
     from app.core.request_context import RequestContextMiddleware
