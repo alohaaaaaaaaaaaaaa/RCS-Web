@@ -2,11 +2,12 @@
 # Install RCS-Web on a Docker host.
 #
 #   ./install.sh                    empty site with an administrator setup wizard
-#   ./install.sh --demo             local demo with simulated vehicles
+#   ./install.sh --demo             demo with simulated vehicles
 #   ./install.sh --demo --reset     also install the daily demo reset timer
-#   ./install.sh --domain NAME      public HTTPS via Caddy
+#   ./install.sh --domain NAME      enable HTTPS for a DNS name
 #   ./install.sh --source           always build the checked-out code
 #   IMAGE_PREFIX=... IMAGE_TAG=... ./install.sh --prebuilt
+#   Without a domain, open http://<server-ip> on port 80.
 set -eu
 cd "$(dirname "$0")"
 umask 077
@@ -25,7 +26,7 @@ while [ "$#" -gt 0 ]; do
     --reset) RESET=1 ;;
     --domain) shift; [ -n "${1:-}" ] || fail "--domain needs a value"; DOMAIN=$1 ;;
     --domain=*) DOMAIN=${1#--domain=}; [ -n "$DOMAIN" ] || fail "--domain needs a value" ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) fail "Unknown argument: $1. Run ./install.sh --help" ;;
   esac
   shift
@@ -63,9 +64,8 @@ elif [ "$DEMO" -eq 1 ]; then
 else
   config=.env.example
 fi
-old_domain=$(sed -n 's/^DEMO_DOMAIN=//p' "$config" | tail -1)
-old_domain=${old_domain:-:80}
-DOMAIN=${DOMAIN:-$old_domain}
+if [ -z "$DOMAIN" ]; then DOMAIN=$(sed -n 's/^DEMO_DOMAIN=//p' "$config" | tail -1); fi
+DOMAIN=${DOMAIN:-:80}
 case "$DOMAIN" in
   :80) ;;
   [-.]*|*..*|*[!a-zA-Z0-9.-]*) fail "Provide a hostname such as rcs.example.com for --domain" ;;
@@ -123,13 +123,12 @@ if [ ! -f .env ]; then
 fi
 chmod 600 .env
 set_env DEMO_DOMAIN "$DOMAIN"
-bind=
-if [ "$DOMAIN" = :80 ]; then bind=127.0.0.1:; fi
-if [ "$DOMAIN" != "$old_domain" ] || [ -z "$(get_env CADDY_HTTP_PORT)" ]; then
-  set_env CADDY_HTTP_PORT "${bind}80"
+# Publish Caddy on the server IP by default. Keep explicit bindings on reruns.
+if [ -z "$(get_env CADDY_HTTP_PORT)" ]; then
+  set_env CADDY_HTTP_PORT "${CADDY_HTTP_PORT:-80}"
 fi
-if [ "$DOMAIN" != "$old_domain" ] || [ -z "$(get_env CADDY_HTTPS_PORT)" ]; then
-  set_env CADDY_HTTPS_PORT "${bind}443"
+if [ -z "$(get_env CADDY_HTTPS_PORT)" ]; then
+  set_env CADDY_HTTPS_PORT "${CADDY_HTTPS_PORT:-443}"
 fi
 PROFILES=""
 SERVICES="backend web kernel"
@@ -225,14 +224,26 @@ SERVICE
   sudo systemctl enable --now rcs-demo-reset.timer
 fi
 
+if [ "$DOMAIN" = :80 ]; then target=80; else target=443; fi
+binding=$(compose port caddy "$target")
+port=${binding##*:}
+host=${binding%:*}
+suffix=
+if [ "$port" != "$target" ]; then suffix=":$port"; fi
 if [ "$DOMAIN" = :80 ]; then
-  port=$(compose port caddy 80)
-  echo "Open http://127.0.0.1:${port##*:}"
-  echo "For remote access, run ssh -L 8080:127.0.0.1:${port##*:} user@server on your computer, then open http://127.0.0.1:8080"
+  case "$host" in
+    0.0.0.0|'[::]')
+      echo "Open http://<server-ip>$suffix or http://127.0.0.1$suffix on the server."
+      echo "Allow TCP $port from trusted clients in the firewall and cloud security group."
+      ;;
+    *) echo "Open http://$host$suffix" ;;
+  esac
+  echo "HTTP is unencrypted. Use --domain with a DNS name for HTTPS before entering production credentials."
 else
-  echo "Open https://$DOMAIN"
+  echo "Open https://$DOMAIN$suffix"
 fi
 if [ "$DEMO" -eq 1 ]; then
+  echo "Demo access is shared. Use simulated vehicles and test data only."
   if [ "$populated" = f ]; then echo "Demo login: admin / admin123"; fi
 elif [ "$(compose exec -T db psql -XAtq -U opentcs -d opentcs -c 'SELECT EXISTS (SELECT FROM users)')" = f ]; then
   echo "Create the first administrator in the setup wizard."

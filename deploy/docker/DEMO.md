@@ -22,19 +22,25 @@ Caddy certificates and the built images are not reset.
 ./install.sh --demo --reset     # public demo: also reset every day at 04:00
 ```
 
-The installer binds HTTP to `127.0.0.1` by default. Use `--domain demo.example.com` for public HTTPS. The reset requires a dedicated project with `RCS_DEMO=true`. It overwrites the business database and device state. Never attach this project to real vehicles or a business database.
+Open `http://<server-ip>` after installation. Allow TCP port 80 from trusted
+clients in the host firewall and cloud security group. For HTTPS, point a DNS
+name at the server and run `./install.sh --demo --domain demo.example.com`.
 
-The manual steps below are the advanced path; the installer uses the same
-Docker Compose files and demo seed.
+The demo account is public. Use only simulated vehicles and test data.
+Reinstalling keeps existing data. The optional daily reset requires
+`RCS_DEMO=true` and replaces the database and device state with the demo seed.
 
-By default the installer builds the current checkout and verifies the official openTCS archive. For a verified release, explicitly set `IMAGE_PREFIX` and `IMAGE_TAG` and pass `--prebuilt`. Authenticate to your registry first if needed.
+The installer looks for images matching a clean GitHub checkout and builds
+from source if needed. Use `--source` to force a build. To use a specific
+release, set `IMAGE_PREFIX` and `IMAGE_TAG` and pass `--prebuilt`.
+The following sections cover manual deployment.
 
 ## 1. Prerequisites
 
 - Linux server, 2 vCPU / 4 GB RAM minimum (4 vCPU / 8 GB recommended)
-- Docker Engine + Compose plugin
-- A domain whose A record points at the server
-- Ports 80 and 443 open in the firewall
+- Docker Engine and Docker Compose 2.24.4 or later
+- TCP port 80 for HTTP
+- A domain pointing to the server and TCP port 443 for HTTPS
 
 ## 2. Images
 
@@ -97,8 +103,8 @@ docker compose --profile vda --profile center \
   -f docker-compose.yml -f docker-compose.demo.yml up -d
 ```
 
-First visit `https://<DEMO_DOMAIN>`. If you install the demo seed below, the
-setup wizard is already complete.
+Open `http://<server-ip>` for IP access or `https://<DEMO_DOMAIN>` for HTTPS.
+The demo seed includes a configured administrator.
 
 ## 4. Prepare the baseline
 
