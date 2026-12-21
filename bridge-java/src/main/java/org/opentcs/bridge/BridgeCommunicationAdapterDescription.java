@@ -16,7 +16,7 @@ public class BridgeCommunicationAdapterDescription
 
   @Override
   public String getDescription() {
-    return "OpenTCS Web Bridge Adapter (HTTP)";
+    return "RCS-Web HTTP Bridge (simulation only)";
   }
 
   @Override

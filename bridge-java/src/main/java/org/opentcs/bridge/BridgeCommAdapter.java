@@ -8,15 +8,21 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.inject.assistedinject.Assisted;
 import jakarta.inject.Inject;
+import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.opentcs.customizations.kernel.KernelExecutor;
 import org.opentcs.data.model.Triple;
 import org.opentcs.data.model.Vehicle;
@@ -28,200 +34,276 @@ import org.opentcs.util.ExplainedBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/**
- * 桥接适配器（蓝图 §6.6）：把 kernel 的运动指令通过 HTTP 转发给 Python 协议服务，
- * 并周期拉取位姿/状态回写 kernel。Python 侧实现所有车厂协议，Java 侧保持极薄。
- *
- * 车辆属性：
- *   bridge:url            （必填）协议服务根地址，如 http://127.0.0.1:8000
- *   bridge:token          （可选）共享密钥
- *   bridge:initialPosition（可选）初始点位名
- */
-public class BridgeCommAdapter
-    extends
-      BasicVehicleCommAdapter {
-
+/** HTTP instant-movement simulator. Never use as a vehicle protocol or safety controller. */
+public class BridgeCommAdapter extends BasicVehicleCommAdapter {
   private static final Logger LOG = LoggerFactory.getLogger(BridgeCommAdapter.class);
   private static final ObjectMapper JSON = new ObjectMapper();
+  private static final HttpClient HTTP = HttpClient.newBuilder()
+      .version(HttpClient.Version.HTTP_1_1)
+      .connectTimeout(Duration.ofSeconds(3)).build();
+  private static final Set<String> OPERATIONS = Set.of(
+      MovementCommand.NO_OPERATION, MovementCommand.MOVE_OPERATION, MovementCommand.PARK_OPERATION);
 
-  private final Vehicle vehicle;
-  private final HttpClient http;
-  private final Map<String, MovementCommand> inflight = new ConcurrentHashMap<>();
-
-  private String bridgeUrl;
-  private String bridgeToken;
+  private final String endpoint;
+  private final String token;
+  private final String initialPosition;
+  // One outstanding command. All access to mutable state is synchronized on the adapter.
+  private ScheduledExecutorService worker;
+  private boolean paused;
+  private String pendingId;
+  private MovementCommand pending;
+  private long sentAt;
 
   @Inject
   public BridgeCommAdapter(
-      @Assisted
-      Vehicle vehicle,
-      @KernelExecutor
-      ScheduledExecutorService kernelExecutor
+      @Assisted Vehicle vehicle, @KernelExecutor ScheduledExecutorService kernelExecutor
   ) {
-    super(new VehicleProcessModel(vehicle), 100, "CHARGE", kernelExecutor);
-    this.vehicle = requireNonNull(vehicle, "vehicle");
-    this.http = HttpClient.newBuilder()
-        .version(HttpClient.Version.HTTP_1_1)
-        .connectTimeout(Duration.ofSeconds(5))
-        .build();
+    this(vehicle, kernelExecutor, System.getenv());
+  }
+
+  BridgeCommAdapter(Vehicle vehicle, ScheduledExecutorService kernelExecutor, Map<String, String> env) {
+    super(new VehicleProcessModel(vehicle), 1, "CHARGE", kernelExecutor);
+    if (!isConfigured(vehicle, env)) {
+      throw new IllegalArgumentException("HTTP simulation requires explicit vehicle opt-in, URL and token");
+    }
+    // The model is importable and visible to operators. Never read a target URL or secret from it.
+    endpoint = env.get("BRIDGE_SIM_URL").replaceFirst("/$", "") + "/bridge/v1/vehicles/"
+        + URLEncoder.encode(vehicle.getName(), StandardCharsets.UTF_8).replace("+", "%20");
+    token = env.get("BRIDGE_TOKEN");
+    initialPosition = vehicle.getProperties().get("bridge:initialPosition");
+    paused = vehicle.isPaused();
+  }
+
+  static boolean isConfigured(Vehicle vehicle, Map<String, String> env) {
+    if (!"true".equals(vehicle.getProperties().get("bridge:simulation"))
+        || !env.getOrDefault("BRIDGE_TOKEN", "").matches("[!-~]{32,}")
+        || vehicle.getName().isBlank() || vehicle.getName().contains("/")
+        || Set.of(".", "..").contains(vehicle.getName())) {
+      return false;
+    }
+    try {
+      URI uri = URI.create(env.getOrDefault("BRIDGE_SIM_URL", ""));
+      return uri.getHost() != null && uri.getUserInfo() == null
+          && uri.getQuery() == null && uri.getFragment() == null
+          && (uri.getPath().isEmpty() || uri.getPath().equals("/"))
+          && uri.getPort() != 0 && uri.getPort() <= 65535
+          && ("https".equals(uri.getScheme()) || ("http".equals(uri.getScheme())
+              && Set.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost())));
+    }
+    catch (IllegalArgumentException ignored) {
+      return false;
+    }
   }
 
   @Override
-  public void initialize() {
+  public synchronized void initialize() {
+    if (isInitialized()) {
+      return;
+    }
     super.initialize();
-    bridgeUrl = vehicle.getProperties().get("bridge:url");
-    bridgeToken = vehicle.getProperties().get("bridge:token");
-
-    String initial = vehicle.getProperties().get("bridge:initialPosition");
-    if (bridgeUrl != null && initial != null) {
-      getProcessModel().setPosition(initial);
+    if (initialPosition != null && !initialPosition.isBlank()) {
+      getProcessModel().setPosition(initialPosition);
     }
-    getProcessModel().setState(Vehicle.State.IDLE);
-
-    if (bridgeUrl != null) {
-      getExecutor().scheduleWithFixedDelay(this::pollState, 1, 1, java.util.concurrent.TimeUnit.SECONDS);
-      LOG.info("{}: bridge adapter initialized, url={}", getName(), bridgeUrl);
-    }
-    else {
-      LOG.warn("{}: bridge:url not set, adapter will not connect", getName());
-    }
+    getProcessModel().setState(Vehicle.State.UNKNOWN);
   }
 
   @Override
-  public void terminate() {
+  public synchronized void terminate() {
+    disable();
     super.terminate();
-    inflight.clear();
   }
 
   @Override
-  public void onVehiclePaused(boolean paused) {
-    // M1：暂停语义由 kernel 侧维护，桥接协议 M5 再下发
+  public synchronized void onVehiclePaused(boolean paused) {
+    this.paused = paused;
   }
 
   @Override
-  public ExplainedBoolean canProcess(TransportOrder order) {
+  public synchronized ExplainedBoolean canProcess(TransportOrder order) {
     requireNonNull(order, "order");
-    return new ExplainedBoolean(true, "Bridge adapter accepts all orders");
+    if (paused || !isVehicleConnected()) {
+      return new ExplainedBoolean(false, "Simulation is paused or offline");
+    }
+    boolean supported = !order.getAllDriveOrders().isEmpty()
+        && order.getAllDriveOrders().stream()
+            .allMatch(d -> OPERATIONS.contains(d.getDestination().getOperation()));
+    return new ExplainedBoolean(supported, "HTTP simulation only supports MOVE, NOP and PARK");
+  }
+
+  @Override
+  public synchronized boolean canAcceptNextCommand() {
+    return !paused && isVehicleConnected() && pending == null && super.canAcceptNextCommand();
   }
 
   @Override
   protected synchronized void connectVehicle() {
+    // Blocking I/O must never run on the shared kernel executor.
+    ScheduledExecutorService session = Executors.newSingleThreadScheduledExecutor(
+        Thread.ofPlatform().daemon().name("bridge-sim-" + getName()).factory());
+    worker = session;
+    session.scheduleWithFixedDelay(() -> pollState(session), 0, 1, TimeUnit.SECONDS);
   }
 
   @Override
   protected synchronized void disconnectVehicle() {
+    if (worker != null) {
+      worker.shutdownNow();
+      worker = null;
+    }
+    offline();
+    clearCommandQueue();
+  }
+
+  @Override
+  public synchronized void clearCommandQueue() {
+    pending = null;
+    pendingId = null;
+    super.clearCommandQueue();
   }
 
   @Override
   protected synchronized boolean isVehicleConnected() {
-    return bridgeUrl != null;
+    return isEnabled() && worker != null && getProcessModel().isCommAdapterConnected();
   }
 
   @Override
   public synchronized void sendCommand(MovementCommand cmd) {
     requireNonNull(cmd, "cmd");
-    String commandId = UUID.randomUUID().toString();
-    inflight.put(commandId, cmd);
-    getExecutor().submit(() -> postCommand(commandId, cmd));
+    if (!canAcceptNextCommand() || !OPERATIONS.contains(cmd.getOperation())
+        || !OPERATIONS.contains(cmd.getFinalOperation()) || !cmd.getStep().isExecutionAllowed()) {
+      throw new IllegalArgumentException("Unsupported or currently disallowed simulation command");
+    }
+    ScheduledExecutorService session = worker;
+    String id = UUID.randomUUID().toString();
+    pending = cmd;
+    pendingId = id;
+    sentAt = System.nanoTime();
+    session.execute(() -> postCommand(session, id, cmd));
   }
 
-  // ---------- 内部 ----------
-
-  private void postCommand(String commandId, MovementCommand cmd) {
-    try {
-      java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
-      body.put("commandId", commandId);
-      body.put("vehicle", getName());
-      body.put("sourcePoint", nameOrNull(cmd.getStep().getSourcePoint() == null
-          ? null : cmd.getStep().getSourcePoint().getName()));
-      body.put("destinationPoint", nameOrNull(cmd.getStep().getDestinationPoint() == null
-          ? null : cmd.getStep().getDestinationPoint().getName()));
-      body.put("pathName", nameOrNull(cmd.getStep().getPath() == null
-          ? null : cmd.getStep().getPath().getName()));
-      body.put("operation", cmd.getOperation());
-      String json = JSON.writeValueAsString(body);
-      String url = bridgeUrl + "/bridge/v1/vehicles/" + getName() + "/commands";
-      LOG.info("{}: POST {} body={}", getName(), url, json);
-
-      HttpRequest.Builder req = HttpRequest.newBuilder()
-          .uri(URI.create(url))
-          .timeout(Duration.ofSeconds(10))
-          .header("Content-Type", "application/json")
-          .POST(HttpRequest.BodyPublishers.ofString(json, java.nio.charset.StandardCharsets.UTF_8));
-      if (bridgeToken != null) {
-        req.header("X-Bridge-Token", bridgeToken);
-      }
-      HttpResponse<String> resp = http.send(req.build(), HttpResponse.BodyHandlers.ofString());
-      if (resp.statusCode() >= 400) {
-        throw new RuntimeException("HTTP " + resp.statusCode() + ": " + resp.body());
-      }
-    }
-    catch (Exception e) {
-      LOG.warn("{}: forwarding command {} failed: {}", getName(), commandId, e.getMessage());
-      MovementCommand failed = inflight.remove(commandId);
-      if (failed != null) {
-        getProcessModel().commandFailed(failed);
-      }
-    }
+  private HttpRequest.Builder request(String path) {
+    return HttpRequest.newBuilder(URI.create(endpoint + path))
+        .timeout(Duration.ofSeconds(5)).header("X-Bridge-Token", token);
   }
 
-  private void pollState() {
-    if (bridgeUrl == null) {
-      return;
+  private static JsonNode exchange(HttpRequest request) throws IOException, InterruptedException {
+    HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() != 200) {
+      throw new IOException("Unexpected HTTP status");
     }
-    try {
-      HttpRequest.Builder req = HttpRequest.newBuilder()
-          .uri(URI.create(bridgeUrl + "/bridge/v1/vehicles/" + getName() + "/pull"))
-          .timeout(Duration.ofSeconds(5));
-      if (bridgeToken != null) {
-        req.header("X-Bridge-Token", bridgeToken);
-      }
-      HttpResponse<String> resp = http.send(req.GET().build(), HttpResponse.BodyHandlers.ofString());
-      if (resp.statusCode() != 200 || resp.body().isBlank()) {
+    JsonNode body = JSON.readTree(response.body());
+    if (body == null || !body.isObject()) {
+      throw new IOException("Malformed simulation response");
+    }
+    return body;
+  }
+
+  private void postCommand(ScheduledExecutorService session, String id, MovementCommand cmd) {
+    synchronized (this) {
+      if (worker != session || !id.equals(pendingId)) {
         return;
       }
-      JsonNode node = JSON.readTree(resp.body());
-
-      String positionName = node.path("positionName").asText(null);
-      if (!positionName.isBlank()) {
-        getProcessModel().setPosition(positionName);
+      if (paused || !isVehicleConnected()) {
+        finishCommand(false);
+        return;
       }
-      if (node.hasNonNull("x") && node.hasNonNull("y")) {
-        getProcessModel().setPose(
-            getProcessModel().getPose().withPosition(
-                new Triple(node.get("x").asLong(), node.get("y").asLong(),
-                    node.hasNonNull("z") ? node.get("z").asLong() : 0)
-            )
-        );
+    }
+    try {
+      Map<String, Object> body = new LinkedHashMap<>();
+      body.put("commandId", id);
+      body.put("vehicle", getName());
+      body.put("sourcePoint", cmd.getStep().getSourcePoint() == null
+          ? null : cmd.getStep().getSourcePoint().getName());
+      body.put("destinationPoint", cmd.getStep().getDestinationPoint().getName());
+      body.put("pathName", cmd.getStep().getPath() == null ? null : cmd.getStep().getPath().getName());
+      body.put("operation", cmd.getOperation());
+      JsonNode response = exchange(request("/commands").header("Content-Type", "application/json")
+          .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))).build());
+      if (!response.path("ok").isBoolean() || !response.path("ok").asBoolean()) {
+        throw new IOException("Command not accepted");
       }
-      if (node.hasNonNull("orientationAngle")) {
-        getProcessModel().setPose(
-            getProcessModel().getPose().withOrientationAngle(node.get("orientationAngle").asDouble())
-        );
-      }
-      String state = node.path("state").asText(null);
-      if (state != null && !state.isBlank()) {
-        getProcessModel().setState(Vehicle.State.valueOf(state));
-      }
-
-      JsonNode completedIds = node.path("completedCommandIds");
-      if (completedIds.isArray()) {
-        for (JsonNode idNode : completedIds) {
-          String completed = idNode.asText();
-          MovementCommand cmd = inflight.remove(completed);
-          if (cmd != null) {
-            getProcessModel().commandExecuted(cmd);
-            LOG.debug("{}: command {} executed", getName(), completed);
-          }
+    }
+    catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
+    catch (IOException | RuntimeException failure) {
+      synchronized (this) {
+        if (worker == session && id.equals(pendingId)) {
+          offline();
         }
       }
     }
-    catch (Exception e) {
-      LOG.debug("{}: poll failed: {}", getName(), e.getMessage());
+  }
+
+  private void pollState(ScheduledExecutorService session) {
+    try {
+      JsonNode node = exchange(request("/pull").GET().build());
+      Vehicle.State state = Vehicle.State.valueOf(node.path("state").asText(""));
+      if ((state != Vehicle.State.IDLE && state != Vehicle.State.EXECUTING)
+          || !node.path("completedCommandIds").isArray()) {
+        throw new IOException("Unexpected simulation state");
+      }
+      synchronized (this) {
+        if (worker != session) {
+          return;
+        }
+        String position = node.path("positionName").asText("");
+        if (!position.isBlank()) {
+          getProcessModel().setPosition(position);
+        }
+        if (node.path("x").isNumber() && node.path("y").isNumber()) {
+          getProcessModel().setPose(getProcessModel().getPose().withPosition(new Triple(
+              node.get("x").asLong(), node.get("y").asLong(), node.path("z").asLong(0))));
+        }
+        if (node.path("orientationAngle").isNumber()) {
+          getProcessModel().setPose(getProcessModel().getPose()
+              .withOrientationAngle(node.get("orientationAngle").asDouble()));
+        }
+        getProcessModel().setState(state);
+        getProcessModel().setCommAdapterConnected(true);
+        for (JsonNode id : node.get("completedCommandIds")) {
+          if (pending != null && pendingId.equals(id.textValue())) {
+            finishCommand(true);
+          }
+        }
+        if (pending != null && System.nanoTime() - sentAt > TimeUnit.SECONDS.toNanos(15)) {
+          offline();
+        }
+      }
+    }
+    catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
+    catch (IOException | RuntimeException failure) {
+      synchronized (this) {
+        if (worker == session) {
+          offline();
+        }
+      }
     }
   }
 
-  private static String nameOrNull(String value) {
-    return value == null || value.isBlank() ? null : value;
+  private void offline() {
+    if (getProcessModel().isCommAdapterConnected() && worker != null) {
+      LOG.warn("{}: HTTP simulator disconnected", getName());
+    }
+    getProcessModel().setCommAdapterConnected(false);
+    getProcessModel().setState(Vehicle.State.UNKNOWN);
+    if (pending != null) {
+      finishCommand(false);
+    }
+  }
+
+  private void finishCommand(boolean completed) {
+    MovementCommand command = pending;
+    pending = null;
+    pendingId = null;
+    getSentCommands().remove(command);
+    if (completed) {
+      getProcessModel().commandExecuted(command);
+    }
+    else {
+      getProcessModel().commandFailed(command);
+    }
   }
 }

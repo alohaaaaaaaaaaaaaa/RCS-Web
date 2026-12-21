@@ -38,6 +38,10 @@ async def test_command_and_pull_batch_ack(monkeypatch):
         )
         assert r.status_code == 200
 
+        assert (await client.get("/bridge/v1/vehicles")).status_code == 401
+        listing = await client.get("/bridge/v1/vehicles", headers=hdr)
+        assert listing.json() == {"V1": 1}
+
         # 连续两条指令
         await client.post(
             "/bridge/v1/vehicles/V1/commands",
@@ -67,6 +71,7 @@ async def test_unconfigured_token_rejects(monkeypatch):
             json={"commandId": "c1", "vehicle": "V1"},
         )
         assert r.status_code == 401
+        assert (await client.get("/bridge/v1/vehicles")).status_code == 401
 
 
 @pytest.mark.asyncio

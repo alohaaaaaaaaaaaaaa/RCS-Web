@@ -10,7 +10,7 @@ import org.opentcs.drivers.vehicle.VehicleCommAdapterDescription;
 import org.opentcs.drivers.vehicle.VehicleCommAdapterFactory;
 
 /**
- * 桥接适配器工厂：只为带有 bridge:url 属性的车辆提供适配器。
+ * 桥接适配器工厂：只对显式选择 HTTP 仿真的车辆开放，连接配置由内核进程提供。
  */
 public class BridgeCommunicationAdapterFactory
     implements
@@ -47,7 +47,7 @@ public class BridgeCommunicationAdapterFactory
   @Override
   public boolean providesAdapterFor(Vehicle vehicle) {
     requireNonNull(vehicle, "vehicle");
-    return vehicle.getProperties().containsKey("bridge:url");
+    return BridgeCommAdapter.isConfigured(vehicle, System.getenv());
   }
 
   @Override

@@ -103,6 +103,7 @@ async def pull_state(
 
 
 @router.get("/vehicles")
-async def list_vehicles() -> dict[str, Any]:
+async def list_vehicles(x_bridge_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _check_token(x_bridge_token)
     with _LOCK:
         return {name: len(s.received_commands) for name, s in _STORE.items()}

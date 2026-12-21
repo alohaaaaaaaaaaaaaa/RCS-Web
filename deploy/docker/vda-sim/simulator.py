@@ -130,6 +130,7 @@ class Simulator:
         self.y = spec.y
         self.theta = 0.0
         self.driving = False
+        self.paused_since: float | None = None
         self.charging = False
         self.pending_nodes: list[dict] = []
         self.pending_edges: list[dict] = []
@@ -241,6 +242,9 @@ class Simulator:
             self.append_order_part(nodes, edges)
             self.send_state()
             return
+        if self.paused_since is not None:
+            self.reject("orderError", "vehicle paused")
+            return
 
         # New order after the previous one is complete.
         self.order_id = order_id
@@ -351,18 +355,38 @@ class Simulator:
             self.send_state()
         return bool(self.running_actions)
 
+    def set_paused(self, paused: bool) -> None:
+        """Freeze both travel and action clocks until an explicit stopPause."""
+        if (self.paused_since is not None) == paused:
+            return
+        now = time.monotonic()
+        if self.paused_since is None:
+            self.paused_since = now
+            self.driving = False
+        else:
+            delay = now - self.paused_since
+            self.paused_since = None
+            self.running_actions = [(aid, end + delay) for aid, end in self.running_actions]
+            self.driving = bool(self.pending_nodes) and not self.running_actions
+        if self.running_actions:
+            aid = self.running_actions[0][0]
+            self.action_states[aid]["actionStatus"] = "PAUSED" if paused else "RUNNING"
+        self.log.info("%s paused=%s at %s", self.spec.client_id, paused, self.last_node_id)
+
     def handle_instant_actions(self, payload: dict) -> None:
-        for action in payload.get("actions") or []:
+        for action in payload.get("actions") or payload.get("instantActions") or []:
             aid = str(action.get("actionId") or "")
             atype = str(action.get("actionType") or "")
-            if not aid:
+            if not aid or aid in self.action_states:
                 continue
             self.action_states[aid] = {
                 "actionId": aid,
                 "actionType": atype,
                 "actionStatus": "FINISHED",
             }
-            if atype == "stateRequest":
+            if atype in ("startPause", "stopPause"):
+                self.set_paused(atype == "startPause")
+            elif atype == "stateRequest":
                 self.send_state()
             elif atype == "cancelOrder":
                 self.pending_nodes = []
@@ -370,19 +394,25 @@ class Simulator:
                 self.current_target = None
                 self.running_actions = []
                 self.driving = False
+                # Clear rejection of the withdrawn order. Keeping this warning
+                # latched prevents the adapter from sending the next command.
+                self.errors = [e for e in self.errors if e.get("errorType") != "orderError"]
                 for state in self.action_states.values():
                     if state["actionId"] != aid and state["actionStatus"] in ("WAITING", "INITIALIZING", "RUNNING", "PAUSED"):
                         state["actionStatus"] = "FAILED"
                 self.log.info("order %s cancelled", self.order_id)
                 self.send_state()
             else:
-                self.log.info("instant action %s not implemented; marked FINISHED", atype)
+                self.action_states[aid]["actionStatus"] = "FAILED"
+                self.log.warning("instant action %s not implemented", atype)
         self.send_state()
 
     # ---------- movement ----------
 
     def tick(self) -> None:
         with self.lock:
+            if self.paused_since is not None:
+                return
             if self.advance_actions():
                 return
             if not self.driving:
@@ -408,7 +438,6 @@ class Simulator:
             if dist <= 0.0001:
                 self.arrive_at_node(target)
                 return
-            travelled = 1.0 - (self.segment_remaining / dist)
             # Advance along the segment; segment_remaining tracks absolute distance.
             covered = min(dist, max(0.0, dist - self.segment_remaining + step))
             ratio = covered / dist
@@ -497,7 +526,7 @@ class Simulator:
             "lastNodeId": self.last_node_id,
             "lastNodeSequenceId": self.last_node_sequence_id,
             "driving": self.driving,
-            "paused": False,
+            "paused": self.paused_since is not None,
             "operatingMode": "AUTOMATIC",
             "nodeStates": nodes,
             "edgeStates": edges,
