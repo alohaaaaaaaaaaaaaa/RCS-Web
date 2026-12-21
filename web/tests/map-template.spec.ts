@@ -1,12 +1,10 @@
-import { expect, test } from './fixtures'
+import { expect, loginDemo, test } from './fixtures'
 
 test('内置模板：不能删除，默认用于新建副本', async ({ page }) => {
   const copyName = `E2E 模板副本 ${Date.now()}`
 
   await page.goto('/editor')
-  await page.getByPlaceholder('用户名').fill('admin')
-  await page.getByPlaceholder('密码').fill('admin123')
-  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await loginDemo(page)
   await expect(page.locator('.n-menu-item-content').first()).toBeVisible()
 
   await page.locator('.n-menu-item-content', { hasText: '地图编辑' }).first().click()

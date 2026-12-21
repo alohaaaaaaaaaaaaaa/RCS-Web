@@ -52,6 +52,9 @@ test.beforeEach(async ({ page }) => {
         window.addEventListener('vehicle-test', (event) => {
           if (!this.closed) this.dispatchEvent(new MessageEvent('vehicles', { data: (event as CustomEvent).detail }))
         })
+        window.addEventListener('order-test', (event) => {
+          if (!this.closed) this.dispatchEvent(new MessageEvent('transportOrders', { data: (event as CustomEvent).detail }))
+        })
         setTimeout(() => { if (!this.closed) this.onopen?.() }, 0)
       }
       close() { this.closed = true }
@@ -206,6 +209,8 @@ test('订单及运维提示内核缺失，不把待确认单加入重发清单',
   const diffs = [
     { order: 'Lost-1', issue: 'ledger_open_kernel_missing' },
     { order: 'Unknown-1', issue: 'submission_unconfirmed' },
+    { order: 'Unknown-2', issue: 'withdrawal_unconfirmed', action: 'verify' },
+    { order: 'Unknown-3', issue: 'terminal_conflict', action: 'verify' },
   ]
   await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: { diffs } }))
   await page.route('**/api/orders/reconcile/apply', (route) => {
@@ -286,4 +291,311 @@ test('历史订单翻页带上同一时间下的末条订单名称', async ({ pa
   await page.locator('.load-more').click()
   await expect(page.locator('.trow')).toHaveCount(2)
   await expect(page.locator('.trow').last()).toContainText('Order-A')
+})
+
+test('过期访问凭据可续期，主动退出遇断网也不能在共享终端刷新后恢复', async ({ page }) => {
+  let me = 0
+  let refresh = 0
+  await page.route('**/api/auth/me', (route) => ++me === 1
+    ? route.fulfill({ status: 401 }) : route.fulfill({ json: { username: 'tester' } }))
+  await page.route('**/api/auth/refresh', (route) => {
+    refresh++
+    return route.fulfill({ json: {} })
+  })
+  await page.route('**/api/auth/logout', (route) => route.abort('internetdisconnected'))
+  await page.route('**/api/auth/login', (route) => route.fulfill({ json: {} }))
+  await page.goto('/monitor')
+  await expect(page.locator('.conn')).toHaveText('实时')
+  expect([me, refresh]).toEqual([2, 1])
+  await page.getByRole('button', { name: '退出', exact: true }).click()
+  await expect(page.getByText(/服务器尚未确认注销/)).toBeVisible()
+  await page.reload()
+  await expect(page.getByText(/服务器尚未确认注销/)).toBeVisible()
+  await expect(page.locator('.conn')).toHaveCount(0)
+  expect([me, refresh]).toEqual([2, 1])
+  await page.locator('input[autocomplete=current-password]').fill('test-password')
+  await page.locator('form button[type=submit]').click()
+  await expect(page.locator('.conn')).toHaveText('实时')
+  await page.reload()
+  await expect(page.locator('.conn')).toHaveText('实时')
+  expect([me, refresh]).toEqual([3, 1])
+})
+
+test('并发 401 只续期一次，实时票据权限不足时停止重试', async ({ page }) => {
+  let refresh = 0
+  let attempts = 0
+  for (const path of ['vehicles', 'transportOrders', 'plantModel']) {
+    let first = true
+    await page.route('**/api/kernel/v1/' + path, (route) => {
+      if (!first) return route.fallback()
+      first = false
+      return route.fulfill({ status: 401 })
+    })
+  }
+  await page.route('**/api/auth/refresh', (route) => {
+    refresh++
+    return route.fulfill({ json: {} })
+  })
+  await page.goto('/monitor')
+  await expect(page.locator('.conn')).toHaveText('实时')
+  expect(refresh).toBe(1)
+  await page.route('**/api/realtime/ticket', (route) => {
+    attempts++
+    return route.fulfill({ status: 403, json: { detail: { message: '缺少车辆读取权限' } } })
+  })
+  await page.reload()
+  await expect(page.locator('.conn')).toContainText('缺少车辆读取权限')
+  await page.waitForTimeout(2200)
+  expect(attempts).toBe(1)
+})
+
+test('快照超时后禁用派车并断开旧连接', async ({ page }) => {
+  await page.clock.install()
+  const requested = page.waitForRequest('**/api/kernel/v1/vehicles')
+  let finish!: () => void
+  const slow = new Promise<void>((resolve) => { finish = resolve })
+  await page.route('**/api/kernel/v1/vehicles', async (route) => {
+    await slow
+    return route.fulfill({ json: [vehicle] })
+  })
+  await page.goto('/monitor')
+  await requested
+  await page.clock.fastForward(16000)
+  await expect(page.locator('.conn')).toContainText('请求超时')
+  await expect(page.locator('.go')).toBeDisabled()
+  finish()
+  await expect(page.locator('.conn')).toHaveText('实时')
+})
+
+test('撤单完成触发的车辆补读不能覆盖更晚到达的实时位置', async ({ page }) => {
+  let attempts = 0
+  let finish!: () => void
+  const slow = new Promise<void>((resolve) => { finish = resolve })
+  await page.route('**/api/kernel/v1/vehicles', async (route) => {
+    if (++attempts === 2) await slow
+    return route.fulfill({ json: [vehicle] })
+  })
+  await page.goto('/monitor')
+  await expect(page.locator('.vrow')).toContainText('P1')
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('order-test', {
+    detail: JSON.stringify({ currentObjectState: { name: 'Order-1', state: 'WITHDRAWN', driveOrders: [] } }),
+  })))
+  await expect.poll(() => attempts).toBe(2)
+  await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
+    JSON.stringify({ currentObjectState: { ...vehicle, currentPosition: 'P2' } }))
+  await expect(page.locator('.vrow')).toContainText('P2')
+  const response = page.waitForResponse('**/api/kernel/v1/vehicles')
+  finish()
+  await (await response).finished()
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await expect(page.locator('.vrow')).toContainText('P2')
+})
+
+const orderRow = {
+  name: 'Order-1', state: 'DISPATCHED', vehicle: vehicle.name, kind: 'manual',
+  destinations: [{ location: 'Goods out 01', operation: 'NOP' }], created_at: '2026-12-20T20:00:00+08:00',
+}
+
+test('撤单待确认须核对实物并填写依据才能核销，内核仍有订单时无核销入口', async ({ page }) => {
+  let state = orderRow.state
+  let inKernel = true
+  const confirmed: unknown[] = []
+  await page.route('**/api/orders/list?**', (route) =>
+    route.fulfill({ json: { items: [{ ...orderRow, state }], counts: {}, more: false } }))
+  await page.route('**/api/orders/Order-1/detail', (route) =>
+    route.fulfill({ json: { ...orderRow, state, in_kernel: inKernel, events: [] } }))
+  await page.route('**/api/orders/Order-1/withdraw', (route) => {
+    state = 'WITHDRAWING'
+    return route.fulfill({ json: { ok: true, state, pending: true } })
+  })
+  await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: {
+    diffs: state === 'WITHDRAWING' ? [{ order: orderRow.name, issue: 'withdrawal_unconfirmed', action: 'verify' }] : [],
+  } }))
+  await page.route('**/api/orders/Order-1/confirm-result', (route) => {
+    confirmed.push(route.request().postDataJSON())
+    state = 'WITHDRAWN'
+    return route.fulfill({ json: { state, order: orderRow.name } })
+  })
+  await page.goto('/orders')
+  await page.locator('.trow').click()
+  await page.locator('.detail .danger').click()
+  await expect(page.getByText(/车辆可能继续行驶/)).toBeVisible()
+  await page.locator('.n-dialog').getByRole('button', { name: '撤销订单' }).click()
+  await expect(page.locator('.detail .d-state')).toHaveText('撤单待确认')
+  await expect(page.locator('.detail .recover')).toContainText('请核对调度内核与现场状态')
+  await expect(page.locator('.confirm-result')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '重新下发' })).toHaveCount(0)
+  inKernel = false
+  await page.locator('.verify-list button').click()
+  const form = page.locator('.confirm-result')
+  await expect(form).toContainText('核对实物')
+  await form.locator('select').selectOption('WITHDRAWN')
+  await form.locator('textarea').fill('  ')
+  await expect(form.locator('button')).toBeDisabled()
+  await form.locator('textarea').fill('已核对现场和业务单据')
+  await form.locator('button').click()
+  await page.getByRole('button', { name: '已核实，确认核销' }).click()
+  await expect(page.locator('.trow')).toContainText('已撤单')
+  expect(confirmed).toEqual([{ state: 'WITHDRAWN', reason: '已核对现场和业务单据' }])
+})
+
+test('关闭订单详情取消在途请求，慢响应不会重新打开侧栏', async ({ page }) => {
+  let finish!: () => void
+  const slow = new Promise<void>((resolve) => { finish = resolve })
+  let details = 0
+  await page.addInitScript(() => {
+    const fetch = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      if (String(input).endsWith('/detail')) {
+        init?.signal?.addEventListener('abort', () => { document.body.dataset.detailAborted = 'yes' })
+      }
+      return fetch(input, init)
+    }
+  })
+  await page.route('**/api/orders/list?**', (route) => route.fulfill({ json: {
+    items: [orderRow], counts: {}, more: false,
+  } }))
+  await page.route('**/api/orders/Order-1/detail', async (route) => {
+    if (++details === 2) await slow
+    return route.fulfill({ json: { ...orderRow, in_kernel: true, events: [] } })
+  })
+  await page.goto('/orders')
+  await page.locator('.trow').click()
+  await expect(page.locator('.d-bar')).toBeVisible()
+  await page.locator('.trow').click()
+  await expect.poll(() => details).toBe(2)
+  await page.locator('.d-bar button').click()
+  await expect(page.locator('body')).toHaveAttribute('data-detail-aborted', 'yes')
+  finish()
+  await expect(page.locator('.d-bar')).toHaveCount(0)
+})
+
+test('编辑器同一帧合并多次悬停，允许仅逆行并阻止双向零速', async ({ page }) => {
+  const speeds: number[] = []
+  await page.route('**/api/maps/shop/draft', (route) => {
+    if (route.request().method() === 'PUT') speeds.push(route.request().postDataJSON().payload.paths[0].maxVelocity)
+    return route.fulfill({ json: { id: 'current', revision: 5, lock_version: 3, payload: model, editor_meta: {} } })
+  })
+  await page.goto('/editor/shop')
+  await expect(page.locator('.map-context-rev')).toHaveText('rev 5')
+  const canvas = page.locator('.editor canvas')
+  const result = await canvas.evaluate(async (element: HTMLCanvasElement) => {
+    const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    await nextFrame()
+    const ctx = element.getContext('2d')!
+    const original = ctx.clearRect.bind(ctx)
+    let count = 0
+    ctx.clearRect = (...args) => { count++; original(...args) }
+    const rect = element.getBoundingClientRect()
+    const x = element.width / devicePixelRatio / 2
+    const h = element.height / devicePixelRatio
+    const scale = Math.min((x * 2 - 144) / 3000, (h - 136) / 1000)
+    const y = h / 2 - 4 + scale * 500
+    for (let i = 0; i < 200; i++) {
+      element.dispatchEvent(new MouseEvent('mousemove', { clientX: rect.left + x + (i % 2), clientY: rect.top + y }))
+    }
+    await nextFrame()
+    ctx.clearRect = original
+    return { count, x, y }
+  })
+  expect(result.count).toBe(1)
+  await canvas.click({ position: { x: result.x, y: result.y } })
+  const fields = page.locator('.editor input[type=number][step="0.001"]')
+  const speed = fields.first()
+  await expect(speed).toHaveValue('0.10')
+  await speed.fill('')
+  await speed.blur()
+  await expect(speed).toHaveValue('0.10')
+  await speed.fill('0')
+  await speed.blur()
+  await expect.poll(() => speeds).toEqual([0])
+  await fields.last().fill('0')
+  await fields.last().blur()
+  await expect(fields.last()).toHaveValue('0.10')
+  await speed.fill('0.25')
+  await speed.blur()
+  await expect.poll(() => speeds).toEqual([0, 250])
+})
+
+test('共享终端跨标签页退出会关闭未确认的操作对话框', async ({ page, context }) => {
+  await page.route('**/api/orders/list?**', (route) => route.fulfill({ json: { items: [orderRow], counts: {}, more: false } }))
+  await page.route('**/api/orders/Order-1/detail', (route) => route.fulfill({ json: { ...orderRow, in_kernel: true, events: [] } }))
+  await page.goto('/orders')
+  await page.locator('.trow').click()
+  await page.locator('.detail .danger').click()
+  await expect(page.locator('.n-dialog')).toBeVisible()
+  const other = await context.newPage()
+  await other.route('**/api/**', (route) => {
+    const responses: Record<string, unknown> = {
+      '/api/auth/me': { username: 'tester' },
+      '/api/auth/status': { mode: 'site', initialized: true },
+      '/api/auth/logout': { ok: true },
+      '/api/audit': [],
+    }
+    const path = new URL(route.request().url()).pathname
+    return path in responses ? route.fulfill({ json: responses[path] }) : route.fulfill({ status: 404 })
+  })
+  await other.goto('/audit')
+  await other.getByRole('button', { name: '退出', exact: true }).click()
+  await expect(page.locator('.gate')).toBeVisible()
+  await expect(page.locator('.n-dialog')).toHaveCount(0)
+  await page.reload()
+  await expect(page.locator('.gate')).toBeVisible()
+  await expect(page.getByText(/服务器尚未确认注销/)).toHaveCount(0)
+})
+
+test('首次初始化令牌必填，接口返回结构化错误时保留初始化表单', async ({ page }) => {
+  await page.route('**/api/auth/me', (route) => route.fulfill({ status: 401 }))
+  await page.route('**/api/auth/refresh', (route) => route.fulfill({ status: 401 }))
+  await page.route('**/api/auth/status', (route) => route.fulfill({ json: { initialized: false, mode: 'site' } }))
+  await page.route('**/api/auth/bootstrap', (route) => route.fulfill({
+    status: 403, json: { detail: '初始化令牌未配置或不正确' },
+  }))
+  await page.goto('/')
+  await page.locator('input[autocomplete=new-password]').fill('test-password')
+  const setup = page.getByRole('button', { name: '初始化系统' })
+  await expect(setup).toBeDisabled()
+  await page.getByLabel('初始化令牌（必填）').fill('mock-token')
+  await setup.click()
+  await expect(page.getByRole('alert')).toContainText('初始化令牌未配置或不正确')
+  await expect(setup).toBeVisible()
+})
+
+test('仅逆向的路径在起点不可驶出，暂停车辆不可显示为空闲', async ({ page }) => {
+  await page.route('**/api/kernel/v1/plantModel', (route) => route.fulfill({ json: {
+    ...model, paths: [{ ...model.paths[0], maxVelocity: 0, maxReverseVelocity: 100 }],
+  } }))
+  await page.goto('/monitor')
+  await expect(page.locator('.vrow')).toContainText('无法出发')
+  await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
+    JSON.stringify({ currentObjectState: { ...vehicle, currentPosition: 'P2' } }))
+  await expect(page.locator('.vrow')).toContainText('空闲')
+  await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
+    JSON.stringify({ currentObjectState: { ...vehicle, currentPosition: 'P2', paused: true } }))
+  await expect(page.locator('.vrow')).toContainText('已暂停')
+})
+
+test('车辆登记后定位未确认时保留告警并打开该车详情', async ({ page }) => {
+  let added = false
+  const found = {
+    key: 'acme/42', manufacturer: 'acme', serial_number: '42', version: '2.0', interface_name: 'uagv',
+    connection_state: 'ONLINE', silent_s: 0, last_node_id: 'P1', node_known: true, errors: [],
+  }
+  await page.route('**/api/integration/vda5050/discovered', (route) => route.fulfill({ json: {
+    vehicles: [{ ...found, registered_as: added ? 'AGV-42' : null }],
+  } }))
+  await page.route('**/api/integration/vda5050/vehicles', (route) => route.fulfill({ json: {
+    broker: {}, vehicles: added ? [{ ...found, name: 'AGV-42', state: 'IDLE', current_position: null, errors: {} }] : [],
+  } }))
+  await page.route('**/api/integration/vda5050/onboard', (route) => {
+    added = true
+    return route.fulfill({ json: {
+      ok: true, vehicle: {}, position_adopted: false, utilized: false, warning: '已登记，车辆位置尚未确认',
+    } })
+  })
+  await page.goto('/vehicles')
+  await page.locator('.vcard.new button').click()
+  await page.locator('.n-modal').getByRole('button', { name: '接入', exact: true }).click()
+  await expect(page.locator('.sheet-title')).toContainText('AGV-42')
+  await expect(page.getByText('AGV-42 · 已登记，车辆位置尚未确认')).toBeVisible()
 })

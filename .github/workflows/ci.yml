@@ -36,6 +36,10 @@ jobs:
         run: uv run ruff check app tests
       - name: Type-check
         run: uv run mypy app
+      - name: Generate and import openTCS API models
+        run: |
+          uv run --locked python scripts/generate_kernel_models.py --output "$RUNNER_TEMP/kernel_models.py"
+          uv run --locked python "$RUNNER_TEMP/kernel_models.py"
       - name: Tests
         env:
           RCS_TEST_POSTGRES_URL: postgresql+asyncpg://opentcs:opentcs@127.0.0.1:5432/opentcs
@@ -45,6 +49,7 @@ jobs:
           DATABASE_URL: postgresql+asyncpg://opentcs:opentcs@127.0.0.1:5432/opentcs
         run: |
           uv run alembic upgrade head
+          uv run alembic check
           uv run alembic downgrade base
           uv run alembic upgrade head
       - name: Demo seed dump parses (pg_restore -l)
@@ -60,7 +65,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 9.15.0
       - uses: actions/setup-node@v4
         with:
           node-version: 22

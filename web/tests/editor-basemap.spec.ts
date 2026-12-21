@@ -1,13 +1,11 @@
-import { expect, test } from './fixtures'
+import { expect, loginDemo, test } from './fixtures'
 
 // 真实底图验收：创建临时地图 → 上传底图 → 自动保存 → 刷新恢复 → 删掉临时数据。
 test('地图编辑：底图上传、自动保存、刷新恢复、图层', async ({ page }) => {
   const mapName = `E2E 底图 ${Date.now()}`
 
   await page.goto('/editor')
-  await page.getByPlaceholder('用户名').fill('admin')
-  await page.getByPlaceholder('密码').fill('admin123')
-  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await loginDemo(page)
   await expect(page.locator('.n-menu-item-content').first()).toBeVisible()
 
   await page.locator('.n-menu-item-content', { hasText: '地图编辑' }).first().click()

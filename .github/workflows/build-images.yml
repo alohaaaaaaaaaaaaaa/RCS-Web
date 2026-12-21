@@ -1,4 +1,4 @@
-# 路线 B：云端镜像 CI —— 打 tag 时构建 3 个镜像并推到 GHCR
+# 路线 B：云端镜像 CI —— 打 tag 时构建 4 个镜像并推到 GHCR
 # 之后：Render blueprint（render.yaml 已指向 GHCR）或 Railway（compose 设 IMAGE_PREFIX）直接拉镜像部署
 name: build-images
 
@@ -14,8 +14,10 @@ env:
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
+  integration:
+    uses: ./.github/workflows/integration.yml
   build:
-    needs: ci
+    needs: [ci, integration]
     runs-on: ubuntu-latest
     permissions:
       contents: read

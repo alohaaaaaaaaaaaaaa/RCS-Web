@@ -1,12 +1,10 @@
-import { expect, test } from './fixtures'
+import { expect, loginDemo, test } from './fixtures'
 
 // 全流程 E2E：登录 → 实时监控 → 订单运营 → 地图编辑 → 用户管理 → 运维中心
 test('全流程：登录→监控→下单→编辑器→用户→运维', async ({ page }) => {
   // 1) 实时监控页登录
   await page.goto('/')
-  await page.getByPlaceholder('用户名').fill('admin')
-  await page.getByPlaceholder('密码').fill('admin123')
-  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await loginDemo(page)
   // 登录成功后监控页显示实时状态（连接详情在 tooltip 里）与车辆面板
   await expect(page.getByText('实时', { exact: true }).first()).toBeVisible({
     timeout: 20_000,

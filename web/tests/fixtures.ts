@@ -1,4 +1,10 @@
-import { expect, test as base } from '@playwright/test'
+import { expect, test as base, type Page } from '@playwright/test'
+
+export async function loginDemo(page: Page) {
+  await page.getByPlaceholder('用户名').fill('admin')
+  await page.getByPlaceholder('密码').fill(process.env.E2E_ADMIN_PASSWORD ?? 'admin123')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+}
 
 // 自动记录本测试创建的地图及独立底图。即使界面断言提前失败，仍用同一浏览器上下文的
 // httpOnly cookie 清理，不从 localStorage 取已废弃的 token。
