@@ -30,7 +30,16 @@ if ((-not $SkipKernel) -and ($env:MODE -ne "center")) {
     $script = (Join-Path $RepoRoot "deploy\native\kernel-run.sh").Replace('\', '/')
     $wslPath = "/mnt/" + $script.Substring(0, 1).ToLower() + $script.Substring(2)
     Write-Host "[rcs-web] starting kernel (WSL): $wslPath"
-    & wsl -d Ubuntu-24.04 -- env KERNEL_PORT=$KernelPort sh $wslPath
+    # Windows process variables are not forwarded to the WSL kernel by default.
+    $kernelFlags = @()
+    foreach ($key in 'OPENTCS_AUTO_ENABLE_DRIVERS', 'OPENTCS_AUTO_PARK', 'OPENTCS_AUTO_RECHARGE') {
+      $value = [Environment]::GetEnvironmentVariable($key)
+      if ($value) {
+        if ($value -cnotin 'true', 'false') { throw "$key must be true or false" }
+        $kernelFlags += "$key=$value"
+      }
+    }
+    & wsl -d Ubuntu-24.04 -- env KERNEL_PORT=$KernelPort @kernelFlags sh $wslPath
     if ($LASTEXITCODE -ne 0) { throw "kernel start failed" }
   }
 }

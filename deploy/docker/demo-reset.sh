@@ -85,6 +85,13 @@ until ready >/dev/null 2>&1; do
   sleep 2
 done
 
+# A demo configured for manual connection will not report simulator positions.
+drivers=$(compose exec -T kernel sh -c 'printf "%s" "${OPENTCS_AUTO_ENABLE_DRIVERS:-true}"')
+if [ "$drivers" = false ]; then
+  echo "[reset] demo restored with driver auto-start disabled, skipping vehicle activation"
+  exit 0
+fi
+
 # Integration levels live in memory. Wait for simulator positions and apply the
 # same current-telemetry and position checks as the vehicle management API.
 echo "[reset] enabling demo vehicles"

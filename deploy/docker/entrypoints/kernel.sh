@@ -19,9 +19,9 @@ MQTT_KEYSTORE_PASSWORD="${OPENTCS_KERNEL_MQTT_KEYSTORE_PASSWORD:-}"
 
 cd "$HOME_DIR"
 
-# Seed new volumes only. Existing sites keep the published model.
+# Existing deployments may omit the switches. Only demos default to idle movement.
 DEMO=${RCS_DEMO:-false}
-AUTO_DRIVERS=${OPENTCS_AUTO_ENABLE_DRIVERS:-$DEMO}
+AUTO_DRIVERS=${OPENTCS_AUTO_ENABLE_DRIVERS:-true}
 AUTO_PARK=${OPENTCS_AUTO_PARK:-$DEMO}
 AUTO_RECHARGE=${OPENTCS_AUTO_RECHARGE:-$DEMO}
 for setting in "$DEMO" "$AUTO_DRIVERS" "$AUTO_PARK" "$AUTO_RECHARGE" "$MQTT_ENCRYPTED"; do

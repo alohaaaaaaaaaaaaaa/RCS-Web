@@ -6,6 +6,8 @@
 #   KERNEL_HOME   运行目录（默认 $HOME/rcs-web/kernel；首次自动初始化）
 #   KERNEL_PORT   Web API 端口（默认 18080）
 #   SEED_MODEL    首次初始化用的地图 XML（默认采用去除示例车辆的 Demo-01）
+#   OPENTCS_AUTO_ENABLE_DRIVERS / OPENTCS_AUTO_PARK / OPENTCS_AUTO_RECHARGE
+#                 启动驱动默认开启，空闲停车和充电默认关闭
 #   BRIDGE_JAR    可选：桥接适配器 jar 路径（放到 lib/openTCS-extensions/）
 set -e
 umask 077
@@ -16,6 +18,12 @@ HOME_DIR=${KERNEL_HOME:-$HOME/rcs-web/kernel}
 PORT=${KERNEL_PORT:-18080}
 SEED_DIR="$REPO_ROOT/deploy/kernel/seed"
 JAR=${BRIDGE_JAR:-}
+AUTO_DRIVERS=${OPENTCS_AUTO_ENABLE_DRIVERS:-true}
+AUTO_PARK=${OPENTCS_AUTO_PARK:-false}
+AUTO_RECHARGE=${OPENTCS_AUTO_RECHARGE:-false}
+for setting in "$AUTO_DRIVERS" "$AUTO_PARK" "$AUTO_RECHARGE"; do
+  case "$setting" in true|false) ;; *) echo "Expected true or false for kernel flags" >&2; exit 1 ;; esac
+done
 
 if [ ! -d "$DIST/lib" ]; then
   echo "ERROR: OPENTCS_DIST 无效: $DIST（需先构建 kernel 发行版）" >&2
@@ -58,10 +66,10 @@ mv "$HOME_DIR/config/opentcs-kernel.properties.tmp" "$HOME_DIR/config/opentcs-ke
   if [ -n "${KERNEL_API_KEY:-}" ]; then
     printf 'servicewebapi.accessKey=%s\n' "$KERNEL_API_KEY"
   fi
-  echo "kernelapp.autoEnableDriversOnStartup=${OPENTCS_AUTO_ENABLE_DRIVERS:-false}"
-  echo "kernelapp.autoEnablePeripheralDriversOnStartup=${OPENTCS_AUTO_ENABLE_DRIVERS:-false}"
-  echo "defaultdispatcher.parkIdleVehicles=${OPENTCS_AUTO_PARK:-false}"
-  echo "defaultdispatcher.rechargeIdleVehicles=${OPENTCS_AUTO_RECHARGE:-false}"
+  echo "kernelapp.autoEnableDriversOnStartup=$AUTO_DRIVERS"
+  echo "kernelapp.autoEnablePeripheralDriversOnStartup=$AUTO_DRIVERS"
+  echo "defaultdispatcher.parkIdleVehicles=$AUTO_PARK"
+  echo "defaultdispatcher.rechargeIdleVehicles=$AUTO_RECHARGE"
   echo "servicewebapi.v8.enable=false"
 } >> "$HOME_DIR/config/opentcs-kernel.properties"
 
