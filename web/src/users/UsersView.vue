@@ -3,24 +3,13 @@ import { computed, onMounted, ref } from 'vue'
 import { ChevronRight, KeyRound, RefreshCw, UserPlus, Users as UsersIcon } from '@lucide/vue'
 import { NModal, NSwitch, useDialog, useMessage } from 'naive-ui'
 import { bff } from '../shared/bff'
+import { useRefresh } from '../shared/useRefresh'
 import { useI18n } from '../i18n'
 import { getToken, session } from '../shared/auth'
 import { friendlyError } from '../shared/errors'
 
-interface UserRow {
-  id: string
-  username: string
-  display_name: string
-  status: string
-  roles: string[]
-  last_login_at: string | null
-}
-interface RoleRow {
-  id: string
-  code: string
-  name: string
-  description: string
-}
+type UserRow = Awaited<ReturnType<typeof bff.users>>[number]
+type RoleRow = Awaited<ReturnType<typeof bff.roles>>[number]
 
 const { t, locale } = useI18n()
 const dialog = useDialog()
@@ -69,17 +58,16 @@ const sortedUsers = computed(() => {
   })
 })
 
-async function refresh() {
-  busy.value = true
-  try {
-    ;[users.value, roles.value] = await Promise.all([bff.users(), bff.roles()])
+const refresh = useRefresh(
+  (signal) => Promise.all([bff.users(signal), bff.roles(signal)]),
+  ([items, roleItems]) => {
+    users.value = items
+    roles.value = roleItems
     msg.value = ''
-  } catch (e) {
-    msg.value = t('msg.loadFailPerm', { err: String(e), perm: 'user:manage' })
-  } finally {
-    busy.value = false
-  }
-}
+  },
+  (error) => { msg.value = t('msg.loadFailPerm', { err: friendlyError(error), perm: 'user:manage' }) },
+  busy,
+)
 
 function fmtTime(value: string | null): string {
   if (!value) return t('users.never')
@@ -232,7 +220,7 @@ onMounted(() => {
       <button class="primary new-user" :disabled="busy" @click="openCreate">
         <UserPlus :size="15" :stroke-width="1.75" />{{ t('users.new') }}
       </button>
-      <button class="icon-btn" :disabled="busy" :aria-label="t('common.refresh')" :title="t('common.refresh')" @click="refresh">
+      <button class="icon-btn" :disabled="busy" :aria-label="t('common.refresh')" :title="t('common.refresh')" @click="refresh()">
         <RefreshCw :size="15" :stroke-width="1.75" />
       </button>
     </header>

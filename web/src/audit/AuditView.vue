@@ -3,20 +3,12 @@ import { onMounted, ref } from 'vue'
 import { FileClock, RefreshCw, Search } from '@lucide/vue'
 import { NTooltip } from 'naive-ui'
 import { bff } from '../shared/bff'
+import { friendlyError } from '../shared/errors'
+import { useRefresh } from '../shared/useRefresh'
 import { useI18n } from '../i18n'
 import { getToken } from '../shared/auth'
 
-interface AuditRow {
-  id: number
-  action: string
-  target_type: string
-  target_id: string
-  actor: string | null
-  actor_name: string | null
-  reason: string
-  ok: boolean
-  created_at: string
-}
+type AuditRow = Awaited<ReturnType<typeof bff.audit>>[number]
 
 const { t } = useI18n()
 
@@ -25,17 +17,15 @@ const filter = ref('')
 const msg = ref('')
 const busy = ref(false)
 
-async function refresh() {
-  busy.value = true
-  try {
-    rows.value = await bff.audit(100)
-    msg.value = rows.value.length ? '' : t('audit.empty')
-  } catch (e) {
-    msg.value = t('msg.loadFailPerm', { err: String(e), perm: 'audit:read' })
-  } finally {
-    busy.value = false
-  }
-}
+const refresh = useRefresh(
+  (signal) => bff.audit(100, signal),
+  (items) => {
+    rows.value = items
+    msg.value = items.length ? '' : t('audit.empty')
+  },
+  (error) => { msg.value = t('msg.loadFailPerm', { err: friendlyError(error), perm: 'audit:read' }) },
+  busy,
+)
 
 onMounted(() => {
   if (!getToken()) {
@@ -63,7 +53,7 @@ function fmtTime(v: string | null | undefined): string {
         <Search :size="15" :stroke-width="1.75" />
         <input v-model="filter" :placeholder="t('audit.filter')" :aria-label="t('audit.filter')" />
       </div>
-      <button class="icon-btn" :disabled="busy" :aria-label="t('common.refresh')" :title="t('common.refresh')" @click="refresh">
+      <button class="icon-btn" :disabled="busy" :aria-label="t('common.refresh')" :title="t('common.refresh')" @click="refresh()">
         <RefreshCw :size="15" :stroke-width="1.75" />
       </button>
     </header>

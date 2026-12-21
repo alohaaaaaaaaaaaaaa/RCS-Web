@@ -30,6 +30,7 @@ import {
 } from '@lucide/vue'
 import { useI18n } from './i18n'
 import { SOURCE_URL } from './shared/about'
+import { request } from './shared/http'
 import { endSession, initSession, session } from './shared/auth'
 import { themeOverrides } from './shared/theme'
 import LoginGate from './shared/LoginGate.vue'
@@ -156,9 +157,7 @@ onMounted(async () => {
     writeRoute({ tab: 'ops', opsSection: 'exceptions' }, true)
   }
   try {
-    const res = await fetch('/api/auth/status')
-    if (!res.ok) return
-    const data = (await res.json()) as { mode?: Mode }
+    const data = await request<{ mode?: Mode }>('/auth/status', {}, false)
     if (data.mode === 'center') {
       mode.value = 'center'
       if (!['center', 'users'].includes(current.value.tab)) writeRoute({ tab: 'center' }, true)
@@ -239,7 +238,7 @@ function logout() {
     :date-locale="locale === 'zh' ? dateZhCN : null"
     class="provider"
   >
-    <NMessageProvider placement="top">
+    <NMessageProvider :key="session.loggedIn ? session.username : undefined" placement="top">
       <NDialogProvider>
         <div v-if="!session.ready" class="boot-wait" aria-hidden="true"></div>
         <LoginGate v-else-if="!session.loggedIn" :mode="mode" />

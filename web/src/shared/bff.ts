@@ -188,7 +188,7 @@ export const bff = {
       { method: 'POST', body: JSON.stringify({ orders }) },
     ),
 
-  approvals: (status = 'pending') => request<ApprovalRow[]>(`/approvals?status=${status}`),
+  approvals: (status = 'pending', signal?: AbortSignal) => request<ApprovalRow[]>(`/approvals?status=${status}`, { signal }),
 
   approve: (id: string, reason = '') =>
     request<{ job_id?: string; state: string }>(`/approvals/${id}/approve`, {
@@ -209,7 +209,7 @@ export const bff = {
       vehicles: { name: string }[]
     }>('/kernel/v1/plantModel'),
 
-  centerOverview: () =>
+  centerOverview: (signal?: AbortSignal) =>
     request<{
       sites: {
         id: string
@@ -221,9 +221,9 @@ export const bff = {
       }[]
       online: number
       total: number
-    }>('/center/overview'),
+    }>('/center/overview', { signal }),
 
-  centerAlarms: (status?: string) =>
+  centerAlarms: (status?: string, signal?: AbortSignal) =>
     request<
       {
         id: string
@@ -234,9 +234,9 @@ export const bff = {
         status: string
         created_at: string
       }[]
-    >(`/center/alarms${status ? `?status=${status}` : ''}`),
+    >(`/center/alarms${status ? `?status=${status}` : ''}`, { signal }),
 
-  audit: (limit = 100) =>
+  audit: (limit = 100, signal?: AbortSignal) =>
     request<
       {
         id: number
@@ -249,9 +249,9 @@ export const bff = {
         ok: boolean
         created_at: string
       }[]
-    >(`/audit?limit=${limit}`),
+    >(`/audit?limit=${limit}`, { signal }),
 
-  users: () =>
+  users: (signal?: AbortSignal) =>
     request<
       {
         id: string
@@ -261,9 +261,9 @@ export const bff = {
         roles: string[]
         last_login_at: string | null
       }[]
-    >('/users'),
+    >('/users', { signal }),
 
-  roles: () => request<{ id: string; code: string; name: string; description: string }[]>('/roles'),
+  roles: (signal?: AbortSignal) => request<{ id: string; code: string; name: string; description: string }[]>('/roles', { signal }),
 
   createUser: (body: {
     username: string
@@ -332,7 +332,7 @@ export const bff = {
       method: 'POST',
     }),
 
-  alarms: (status?: string) =>
+  alarms: (status?: string, signal?: AbortSignal) =>
     request<
       {
         id: string
@@ -345,7 +345,7 @@ export const bff = {
         created_at: string
         resolved_at: string | null
       }[]
-    >(`/alarms${status ? `?status=${status}` : ''}`),
+    >(`/alarms${status ? `?status=${status}` : ''}`, { signal }),
 
   ackAlarm: (id: string) =>
     request<{ id: string; status: string }>(`/alarms/${id}/ack`, { method: 'POST' }),

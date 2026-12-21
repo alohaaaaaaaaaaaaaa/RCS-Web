@@ -3,7 +3,9 @@
 import { onMounted, reactive, ref } from 'vue'
 import { ArrowRight, Languages, LockKeyhole, User } from '@lucide/vue'
 import { useI18n } from '../i18n'
-import { bootstrap, login as doLogin } from './auth'
+import { HttpError, request } from './http'
+import { friendlyError } from './errors'
+import { bootstrap, endSession, session, login as doLogin } from './auth'
 
 const props = defineProps<{ mode: 'site' | 'center' }>()
 const appVersion = __APP_VERSION__
@@ -23,30 +25,30 @@ const setupForm = reactive({
 
 async function checkInitStatus() {
   try {
-    const res = await fetch('/api/auth/status')
-    const data = (await res.json()) as { initialized: boolean }
-    if (!data.initialized) setupMode.value = true
+    const data = await request<{ initialized: boolean }>('/auth/status', {}, false)
+    if (data.initialized === false) setupMode.value = true
   } catch {
     /* 后端不可达时保持登录表单 */
   }
 }
 
 async function login() {
-  if (busy.value) return
+  if (busy.value || session.ending) return
   busy.value = true
   msg.value = ''
   try {
     await doLogin(loginForm.username, loginForm.password)
   } catch (e) {
     // 不在登录失败时自动 bootstrap：未初始化走显式设置向导
-    const m = String(e)
-    msg.value = m.includes('401') ? t('monitor.badCreds') : t('monitor.loginFail', { err: m })
+    msg.value = e instanceof HttpError && e.status === 401
+      ? t('monitor.badCreds') : t('monitor.loginFail', { err: friendlyError(e) })
   } finally {
     busy.value = false
   }
 }
 
 async function runSetup() {
+  if (busy.value || session.ending || !setupForm.token.trim()) return
   busy.value = true
   msg.value = ''
   try {
@@ -56,10 +58,12 @@ async function runSetup() {
     } else {
       await bootstrap(setupForm.admin, setupForm.password, setupForm.siteCode, setupForm.siteName, setupForm.token)
     }
-    await doLogin(setupForm.admin, setupForm.password)
     setupMode.value = false
+    loginForm.username = setupForm.admin
+    setupForm.token = ''
+    await doLogin(setupForm.admin, setupForm.password)
   } catch (e) {
-    msg.value = t('monitor.initFail', { err: String(e) })
+    msg.value = t('monitor.initFail', { err: friendlyError(e) })
   } finally {
     busy.value = false
   }
@@ -155,9 +159,9 @@ onMounted(checkInitStatus)
           </label>
           <label>
             <span>{{ t('gate.bootstrapToken') }}</span>
-            <input v-model="setupForm.token" type="password" />
+            <input v-model="setupForm.token" type="password" required autocomplete="off" />
           </label>
-          <button class="primary submit" type="submit" :disabled="busy || !setupForm.password">
+          <button class="primary submit" type="submit" :disabled="busy || !setupForm.password || !setupForm.token.trim()">
             {{ props.mode === 'center' ? t('gate.setupCenter') : t('gate.setupBtn') }}
           </button>
         </form>
@@ -183,12 +187,16 @@ onMounted(checkInitStatus)
               />
             </div>
           </label>
-          <button class="primary submit" type="submit" :disabled="busy">
+          <button class="primary submit" type="submit" :disabled="busy || session.ending">
             {{ busy ? t('gate.signingIn') : t('common.login') }}
             <ArrowRight v-if="!busy" :size="16" :stroke-width="2" />
           </button>
         </form>
 
+        <div v-if="session.logoutUnconfirmed && !session.ending" class="gate-msg" role="alert">
+          {{ t('gate.logoutPending') }}
+          <button :disabled="busy" @click="endSession">{{ t('gate.retryLogout') }}</button>
+        </div>
         <p v-if="msg" class="gate-msg" role="alert">{{ msg }}</p>
       </div>
 

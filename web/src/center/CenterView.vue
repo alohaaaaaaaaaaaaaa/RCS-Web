@@ -2,26 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Building2, CircleCheck, RefreshCw } from '@lucide/vue'
 import { bff } from '../shared/bff'
+import { useRefresh } from '../shared/useRefresh'
 import { useI18n } from '../i18n'
-import { clearTokens } from '../shared/auth'
+import { friendlyError } from '../shared/errors'
 
-interface SiteRow {
-  id: string
-  code: string
-  name: string
-  status: string
-  online: boolean
-  last_seen_at: string | null
-}
-interface AlarmRow {
-  id: string
-  site_code: string
-  severity: string
-  code: string
-  title: string
-  status: string
-  created_at: string
-}
+type SiteRow = Awaited<ReturnType<typeof bff.centerOverview>>['sites'][number]
+type AlarmRow = Awaited<ReturnType<typeof bff.centerAlarms>>[number]
 
 const { t, locale } = useI18n()
 
@@ -34,31 +20,19 @@ const busy = ref(false)
 const now = ref(Date.now())
 let timer: number | null = null
 
-async function refresh(silent = false) {
-  if (!silent) busy.value = true
-  try {
-    const r = await bff.centerOverview()
-    sites.value = r.sites
-    online.value = r.online
-    total.value = r.total
-    try {
-      alarms.value = await bff.centerAlarms('open')
-    } catch {
-      alarms.value = []
-    }
+const refresh = useRefresh(
+  (signal) => Promise.all([bff.centerOverview(signal), bff.centerAlarms('open', signal).catch(() => [])]),
+  ([overview, open]) => {
+    sites.value = overview.sites
+    online.value = overview.online
+    total.value = overview.total
+    alarms.value = open
     now.value = Date.now()
     msg.value = ''
-  } catch (e) {
-    const text = String(e)
-    if (text.includes('401') || text.includes('登录已过期') || text.includes('缺少认证')) {
-      clearTokens()
-    } else {
-      msg.value = t('center.loadFail', { err: String(e) })
-    }
-  } finally {
-    if (!silent) busy.value = false
-  }
-}
+  },
+  (error) => { msg.value = t('center.loadFail', { err: friendlyError(error) }) },
+  busy,
+)
 
 function fmtTime(iso: string | null): string {
   if (!iso) return t('center.neverReported')

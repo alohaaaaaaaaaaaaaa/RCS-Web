@@ -64,6 +64,7 @@ export interface PlantModel {
 export interface VehicleState {
   name: string
   state: string
+  paused?: boolean
   procState: string
   currentPosition: string | null
   precisePosition: Triple | null
@@ -95,10 +96,10 @@ export interface OrderState {
 const K = '/kernel/v1'
 
 export const api = {
-  version: () => request<{ baselineVersion: string }>(`${K}/kernel/version`),
-  plantModel: () => request<PlantModel>(`${K}/plantModel`),
-  vehicles: () => request<VehicleState[]>(`${K}/vehicles`),
-  orders: () => request<OrderState[]>(`${K}/transportOrders`),
+  version: (signal?: AbortSignal) => request<{ baselineVersion: string }>(`${K}/kernel/version`, { signal }),
+  plantModel: (signal?: AbortSignal) => request<PlantModel>(`${K}/plantModel`, { signal }),
+  vehicles: (signal?: AbortSignal) => request<VehicleState[]>(`${K}/vehicles`, { signal }),
+  orders: (signal?: AbortSignal) => request<OrderState[]>(`${K}/transportOrders`, { signal }),
   order: (name: string) => request<OrderState>(`${K}/transportOrders/${encodeURIComponent(name)}`),
 
   // 写操作统一走 BFF 领域接口（RBAC + 审计）；不要再直连内核
@@ -108,5 +109,5 @@ export const api = {
       body: JSON.stringify({ level }),
     }),
 
-  sse: () => openEventSource(),
+  sse: openEventSource,
 }

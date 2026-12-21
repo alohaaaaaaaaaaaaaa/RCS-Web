@@ -2,20 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { BellOff, Info, OctagonAlert, RefreshCw, TriangleAlert } from '@lucide/vue'
 import { bff } from '../shared/bff'
+import { friendlyError } from '../shared/errors'
+import { useRefresh } from '../shared/useRefresh'
 import { useI18n } from '../i18n'
 import { getToken } from '../shared/auth'
 
-interface AlarmRow {
-  id: string
-  severity: string
-  source: string
-  code: string
-  title: string
-  detail: Record<string, unknown>
-  status: string
-  created_at: string
-  resolved_at: string | null
-}
+type AlarmRow = Awaited<ReturnType<typeof bff.alarms>>[number]
 
 interface AlarmGroup {
   key: string
@@ -108,22 +100,16 @@ function groupAlarms(list: AlarmRow[]): AlarmGroup[] {
 
 const groups = computed(() => groupAlarms(rows.value))
 
-async function refresh(silent = false) {
-  if (!silent) busy.value = true
-  try {
-    const fetched = await bff.alarms(filter.value || undefined)
-    // 订单滞留是「待处理」里的行动项；事件记录只保留它恢复后的历史，
-    // 避免同一张订单在两个页面同时催用户。
-    rows.value = fetched.filter(
-      (alarm) => alarm.code !== 'order.stalled' || alarm.status === 'resolved',
-    )
+const refresh = useRefresh(
+  (signal) => bff.alarms(filter.value || undefined, signal),
+  (fetched) => {
+    // 订单滞留归入「待处理」，事件记录只保留恢复后的历史。
+    rows.value = fetched.filter((alarm) => alarm.code !== 'order.stalled' || alarm.status === 'resolved')
     msg.value = ''
-  } catch (e) {
-    msg.value = t('msg.loadFailPerm', { err: String(e), perm: 'alarm:read' })
-  } finally {
-    if (!silent) busy.value = false
-  }
-}
+  },
+  (error) => { msg.value = t('msg.loadFailPerm', { err: friendlyError(error), perm: 'alarm:read' }) },
+  busy,
+)
 
 defineExpose({ refresh })
 
@@ -134,7 +120,7 @@ async function ack(group: AlarmGroup) {
     for (const id of group.openIds) await bff.ackAlarm(id)
     await refresh()
   } catch (e) {
-    msg.value = t('msg.ackFail', { err: String(e) })
+    msg.value = t('msg.ackFail', { err: friendlyError(e) })
   } finally {
     busy.value = false
   }

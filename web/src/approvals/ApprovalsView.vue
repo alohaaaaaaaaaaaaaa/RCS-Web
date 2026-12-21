@@ -3,6 +3,8 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Check, Clock3, RefreshCw, ShieldCheck, UserRound, X } from '@lucide/vue'
 import { useDialog } from 'naive-ui'
 import { bff } from '../shared/bff'
+import { friendlyError } from '../shared/errors'
+import { useRefresh } from '../shared/useRefresh'
 import { useI18n } from '../i18n'
 import type { ApprovalRow } from '../shared/bff'
 import { getToken } from '../shared/auth'
@@ -16,18 +18,16 @@ const busy = ref(false)
 const now = ref(Date.now())
 let timer: number | null = null
 
-async function refresh(silent = false) {
-  if (!silent) busy.value = true
-  try {
-    rows.value = await bff.approvals('pending')
+const refresh = useRefresh(
+  (signal) => bff.approvals('pending', signal),
+  (items) => {
+    rows.value = items
     now.value = Date.now()
     msg.value = ''
-  } catch (e) {
-    msg.value = t('approvals.loadFail', { err: String(e) })
-  } finally {
-    if (!silent) busy.value = false
-  }
-}
+  },
+  (error) => { msg.value = t('approvals.loadFail', { err: friendlyError(error) }) },
+  busy,
+)
 
 function fmt(value: string): string {
   if (!value) return '—'
@@ -79,7 +79,7 @@ async function decide(row: ApprovalRow, approve: boolean) {
     await refresh()
     msg.value = approve ? t('approvals.approved', { job: r.job_id ?? t('approvals.created') }) : t('approvals.rejected')
   } catch (e) {
-    msg.value = t('approvals.actionFail', { err: String(e) })
+    msg.value = t('approvals.actionFail', { err: friendlyError(e) })
   } finally {
     busy.value = false
   }

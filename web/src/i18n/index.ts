@@ -53,7 +53,10 @@ const dict: Record<string, { zh: string; en: string }> = {
   'gate.siteName': { zh: '站点名称', en: 'Site name' },
   'gate.adminUser': { zh: '管理员账号', en: 'Admin account' },
   'gate.adminPass': { zh: '管理员密码', en: 'Admin password' },
-  'gate.bootstrapToken': { zh: '初始化令牌（如已配置）', en: 'Bootstrap token (if configured)' },
+  'gate.bootstrapToken': { zh: '初始化令牌（必填）', en: 'Bootstrap token (required)' },
+  'gate.logoutPending': { zh: '本机已退出，服务器尚未确认注销。共享终端请先重试注销，或清除本站的 Cookie 后再交接。', en: 'Signed out locally. Server sign-out is unconfirmed. Retry or clear site cookies before handing over this terminal.' },
+  'gate.retryLogout': { zh: '重试注销', en: 'Retry sign-out' },
+  'errors.timeout': { zh: '请求超时。如已提交操作，请先核实执行结果。', en: 'Request timed out. Verify any submitted action before retrying.' },
   'gate.setupBtn': { zh: '初始化系统', en: 'Initialize system' },
   'gate.connected': { zh: '已连接', en: 'Connected' },
 
