@@ -12,7 +12,10 @@ env:
   IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/rcs-web
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
   build:
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: read
