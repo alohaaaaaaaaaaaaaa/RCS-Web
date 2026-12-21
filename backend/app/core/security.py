@@ -9,7 +9,7 @@ from typing import Annotated, Any
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +20,10 @@ from app.core.db import get_session
 
 _hasher = PasswordHasher()
 _bearer = HTTPBearer(auto_error=False)
+
+# httpOnly cookie 名（前端 JS 读不到；Authorization: Bearer 仍兼容 API 客户端）
+ACCESS_COOKIE = "rcs_access"
+REFRESH_COOKIE = "rcs_refresh"
 
 
 def hash_password(plain: str) -> str:
@@ -54,12 +58,14 @@ def decode_access_token(token: str) -> uuid.UUID:
 
 
 async def get_current_user(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> User:
-    if credentials is None:
+    token = credentials.credentials if credentials else request.cookies.get(ACCESS_COOKIE)
+    if not token:
         raise HTTPException(status_code=401, detail="缺少认证信息")
-    user_id = decode_access_token(credentials.credentials)
+    user_id = decode_access_token(token)
     user = await session.get(User, user_id)
     if user is None or user.status != "active":
         raise HTTPException(status_code=401, detail="用户不存在或已停用")

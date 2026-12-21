@@ -88,7 +88,8 @@ async def test_basemap_upload_is_deduped_and_authenticated(api, db) -> None:  # 
     assert r2.json()["asset_id"] == asset_id
     assert len(fake.objects) == 1
 
-    # 内容必须带鉴权才能读
+    # 内容必须带鉴权才能读（登录后的 client 带 cookie，先清掉 cookie 才测未认证）
+    client.cookies.clear()
     assert (await client.get(f"/api/assets/{asset_id}/content")).status_code == 401
     r = await client.get(f"/api/assets/{asset_id}/content", headers=headers)
     assert r.status_code == 200

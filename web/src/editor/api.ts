@@ -4,7 +4,6 @@ import {
   bootstrap as sharedBootstrap,
   getToken,
   login as sharedLogin,
-  setToken,
 } from '../shared/auth'
 
 export interface BasemapAsset {
@@ -22,13 +21,13 @@ export interface Site {
   name: string
 }
 
-export { getToken, setToken }
+export { getToken }
 
 export const bff = {
   // 保持既有返回形状（{access_token}），内部已存储 refresh
   login: async (username: string, password: string) => {
-    const access_token = await sharedLogin(username, password)
-    return { access_token }
+    await sharedLogin(username, password) // 令牌在 httpOnly cookie 里
+    return { access_token: '' }
   },
 
   bootstrap: (body: {

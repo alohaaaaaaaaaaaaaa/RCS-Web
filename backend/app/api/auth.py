@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,8 @@ from app.core.client_ip import get_client_ip
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.security import (
+    ACCESS_COOKIE,
+    REFRESH_COOKIE,
     CurrentUser,
     find_user_by_username,
     hash_password,
@@ -59,6 +61,44 @@ async def _audit_login(
     await session.commit()
 
 
+
+
+def _cookie_secure(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _set_auth_cookies(
+    response: Response, request: Request, access: str, refresh: str
+) -> None:
+    """httpOnly cookie：JS 读不到；路径限定到 /api（refresh 只在 /api/auth 下发送）。"""
+    settings = get_settings()
+    secure = _cookie_secure(request)
+    response.set_cookie(
+        ACCESS_COOKIE,
+        access,
+        max_age=settings.access_token_ttl_min * 60,
+        path="/api",
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+    )
+    response.set_cookie(
+        REFRESH_COOKIE,
+        refresh,
+        max_age=settings.refresh_token_ttl_days * 86400,
+        path="/api/auth",
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+    )
+
+
+def _clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie(ACCESS_COOKIE, path="/api")
+    response.delete_cookie(REFRESH_COOKIE, path="/api/auth")
+
+
 class LoginBody(BaseModel):
     username: str
     password: str
@@ -92,6 +132,7 @@ async def auth_status(session: Annotated[AsyncSession, Depends(get_session)]) ->
 async def login(
     body: LoginBody,
     request: Request,
+    response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
     key = _login_key(request, body.username)
@@ -123,6 +164,7 @@ async def login(
     _login_fails.pop(key, None)
     user.last_login_at = datetime.now(UTC)
     access, refresh = await issue_pair(session, user, request.headers.get("user-agent"))
+    _set_auth_cookies(response, request, access, refresh)
     await _audit_login(session, "auth.login", body.username, user.id)
     return TokenResponse(
         access_token=access,
@@ -133,16 +175,21 @@ async def login(
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(
-    body: RefreshBody,
     request: Request,
+    response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
+    body: RefreshBody | None = None,
 ):
+    plain = (body.refresh_token if body else "") or request.cookies.get(REFRESH_COOKIE) or ""
+    if not plain:
+        raise HTTPException(status_code=401, detail="缺少刷新令牌")
     try:
         access, new_refresh = await rotate(
-            session, body.refresh_token, request.headers.get("user-agent")
+            session, plain, request.headers.get("user-agent")
         )
     except TokenError as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
+    _set_auth_cookies(response, request, access, new_refresh)
     return TokenResponse(
         access_token=access,
         refresh_token=new_refresh,
@@ -152,10 +199,15 @@ async def refresh(
 
 @router.post("/logout")
 async def logout(
-    body: RefreshBody,
+    request: Request,
+    response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
+    body: RefreshBody | None = None,
 ) -> dict:
-    await revoke(session, body.refresh_token)
+    plain = (body.refresh_token if body else "") or request.cookies.get(REFRESH_COOKIE) or ""
+    if plain:
+        await revoke(session, plain)
+    _clear_auth_cookies(response)
     return {"ok": True}
 
 

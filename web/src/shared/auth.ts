@@ -1,40 +1,23 @@
-// 共享认证工具：令牌存取（access + refresh）、登录、引导
-// session：全局响应式登录态。登录门卡由 App 外壳统一渲染，各视图只在已登录时挂载。
+// 共享认证工具：令牌只放在 httpOnly cookie 里（JS 读不到），本文件只管登录态。
 import { reactive } from 'vue'
 
-const TOKEN_KEY = 'otw_token'
-const REFRESH_KEY = 'otw_refresh'
 const USER_KEY = 'otw_user'
+// 旧版本把 token 存在 localStorage；启动时清掉遗留
+const LEGACY_KEYS = ['otw_token', 'otw_refresh']
 
 export const session = reactive({
-  loggedIn: Boolean(localStorage.getItem(TOKEN_KEY)),
+  loggedIn: false,
   username: localStorage.getItem(USER_KEY) ?? '',
 })
 
+/** 仅用于各视图“是否已登录”的判断（不是真令牌）。 */
 export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY)
-}
-
-export function setToken(t: string | null): void {
-  if (t) localStorage.setItem(TOKEN_KEY, t)
-  else localStorage.removeItem(TOKEN_KEY)
-  session.loggedIn = Boolean(t)
-}
-
-export function getRefreshToken(): string | null {
-  return localStorage.getItem(REFRESH_KEY)
-}
-
-export function setTokens(access: string, refresh: string): void {
-  localStorage.setItem(TOKEN_KEY, access)
-  localStorage.setItem(REFRESH_KEY, refresh)
-  session.loggedIn = true
+  return session.loggedIn ? 'cookie' : null
 }
 
 export function clearTokens(): void {
-  localStorage.removeItem(TOKEN_KEY)
-  localStorage.removeItem(REFRESH_KEY)
   localStorage.removeItem(USER_KEY)
+  for (const k of LEGACY_KEYS) localStorage.removeItem(k)
   session.loggedIn = false
   session.username = ''
 }
@@ -44,34 +27,43 @@ export function setSessionUser(username: string): void {
   session.username = username
 }
 
-/** Revoke the refresh token server-side, then clear local credentials. */
-export async function endSession(): Promise<void> {
-  const refresh = getRefreshToken()
-  if (refresh) {
-    try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refresh }),
-      })
-    } catch {
-      /* offline: still clear the local session */
+/** 页面加载时用 cookie 问一次 /auth/me，决定是否已登录。 */
+export async function initSession(): Promise<void> {
+  for (const k of LEGACY_KEYS) localStorage.removeItem(k)
+  try {
+    const res = await fetch('/api/auth/me')
+    if (!res.ok) {
+      session.loggedIn = false
+      return
     }
+    const me = (await res.json()) as { username?: string; display_name?: string }
+    session.loggedIn = true
+    if (me.username) setSessionUser(me.username)
+  } catch {
+    /* 离线时保持未登录 */
+  }
+}
+
+/** Revoke the refresh cookie server-side, then clear local state. */
+export async function endSession(): Promise<void> {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' })
+  } catch {
+    /* offline: still clear the local session */
   }
   clearTokens()
 }
 
-export async function login(username: string, password: string): Promise<string> {
+export async function login(username: string, password: string): Promise<void> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password }),
   })
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
-  const data = (await res.json()) as { access_token: string; refresh_token: string }
-  setTokens(data.access_token, data.refresh_token)
+  // 令牌在 Set-Cookie 里（httpOnly），这里只认状态
+  session.loggedIn = true
   setSessionUser(username)
-  return data.access_token
 }
 
 export async function bootstrap(

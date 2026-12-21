@@ -30,7 +30,7 @@ import {
 } from '@lucide/vue'
 import { useI18n } from './i18n'
 import { SOURCE_URL } from './shared/about'
-import { endSession, session } from './shared/auth'
+import { endSession, initSession, session } from './shared/auth'
 import { themeOverrides } from './shared/theme'
 import LoginGate from './shared/LoginGate.vue'
 import ApprovalsView from './approvals/ApprovalsView.vue'
@@ -140,6 +140,7 @@ function onPopState() {
 
 onMounted(async () => {
   window.addEventListener('popstate', onPopState)
+  await initSession() // cookie 还在就恢复登录态；旧 localStorage token 会在这里清掉
   if (window.location.pathname === '/' || !validTabs.has(window.location.pathname.split('/').filter(Boolean)[0] as Tab)) {
     writeRoute({ tab: 'monitor' }, true)
   } else if (window.location.pathname === '/ops') {

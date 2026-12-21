@@ -1,5 +1,5 @@
 // 统一 HTTP 客户端（ADR-014）：鉴权 + 401 单飞刷新重试 + 登出回调 + SSE 票据
-import { clearTokens, getRefreshToken, getToken, setTokens } from './auth'
+import { clearTokens } from './auth'
 
 type UnauthorizedHandler = () => void
 let onUnauthorized: UnauthorizedHandler | null = null
@@ -12,18 +12,10 @@ export function setUnauthorizedHandler(fn: UnauthorizedHandler): void {
 let refreshPromise: Promise<boolean> | null = null
 
 async function doRefresh(): Promise<boolean> {
-  const rt = getRefreshToken()
-  if (!rt) return false
   try {
-    const res = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: rt }),
-    })
-    if (!res.ok) return false
-    const data = (await res.json()) as { access_token: string; refresh_token: string }
-    setTokens(data.access_token, data.refresh_token)
-    return true
+    // refresh 令牌在 httpOnly cookie 里，同源 fetch 会自动带上
+    const res = await fetch('/api/auth/refresh', { method: 'POST' })
+    return res.ok
   } catch {
     return false
   }
@@ -52,8 +44,7 @@ async function authenticatedFetch(
     const headers: Record<string, string> = {
       ...(init.headers as Record<string, string> | undefined),
     }
-    const token = getToken()
-    if (token) headers.Authorization = `Bearer ${token}`
+    // 鉴权走 httpOnly cookie（同源 fetch 自动携带），不再往 header 塞 JWT
     // JSON 字符串体自动补 Content-Type（否则 fetch 用 text/plain → FastAPI pydantic 422；
     // 此前 login 等"手解 json"的端点侥幸可用，模板/批量/用户等模型端点全被拒）
     if (typeof init.body === 'string' && !headers['Content-Type']) {
