@@ -14,6 +14,7 @@ M3 骨架：
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from collections.abc import Collection
 from datetime import UTC, datetime
@@ -40,6 +41,10 @@ class DuplicateOrderName(ValueError):
 
 class IdempotencyConflict(ValueError):
     """An idempotency key cannot select a different job."""
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
 
 
 def _same_intent(
@@ -122,7 +127,7 @@ class OrderLedgerService:
         ).scalars().first()
 
     async def dispatch(
-        self, site_id: uuid.UUID, name: str, destinations: list[dict[str, Any]],
+        self, site_id: uuid.UUID, name: str | None, destinations: list[dict[str, Any]],
         intended: str | None, actor: uuid.UUID, key: str | None,
     ) -> tuple[OrderLedger, bool, str | None]:
         """Single, bulk and template orders use identical eligibility checks."""
@@ -196,7 +201,7 @@ class OrderLedgerService:
     async def submit(
         self,
         site_id: uuid.UUID,
-        name: str,
+        name: str | None,
         payload: dict[str, Any],
         created_by: uuid.UUID,
         idempotency_key: str | None,
@@ -204,17 +209,29 @@ class OrderLedgerService:
         requested_vehicle: str | None = None,
     ) -> tuple[OrderLedger, bool, str | None]:
         """单笔和批量共用。调用方持有模型读锁，确认建单后再单独触发调度。"""
-        ledger, reused = await self.record_order(
-            site_id, name, payload, created_by, idempotency_key, commit=False,
-            requested_vehicle=requested_vehicle,
-        )
+        # 同毫秒并发或时钟回拨时，由账本唯一索引裁决。仅预留自动单号时重试，
+        # 不改调用方指定的名称，也不因内核超时而换号重发。
+        number = _now_ms() if name is None else 0
+        for _ in range(32):
+            try:
+                ledger, reused = await self.record_order(
+                    site_id, name or f"TOrder-{number:013d}", payload, created_by,
+                    idempotency_key, commit=False, requested_vehicle=requested_vehicle,
+                )
+                break
+            except DuplicateOrderName:
+                if name is not None:
+                    raise
+                number = max(number + 1, _now_ms())
+        else:
+            raise DuplicateOrderName("自动分配订单号连续冲突，请稍后重试")
         if reused:
             return ledger, True, await self.check_reuse(ledger)
 
         # 先持久化待确认状态，避免进程在 POST 前后退出时被对账误判为可重放。
         ledger.state = "RECONCILING"
         audit = await AuditService(self._session).record(
-            site_id, "order.created", "order", name, actor=created_by, ok=False,
+            site_id, "order.created", "order", ledger.kernel_name, actor=created_by, ok=False,
             reason="等待内核确认建单",
         )
         await self._session.commit()

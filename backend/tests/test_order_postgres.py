@@ -89,6 +89,46 @@ async def test_postgres_concurrent_idempotent_submission(pg_session_factory, mon
         assert audit.ok and audit.target_id == ledger.kernel_name
 
 
+async def test_postgres_concurrent_auto_names_same_millisecond(pg_session_factory, monkeypatch):
+    async with pg_session_factory() as session:
+        site = Site(code="site-001", name="Test")
+        user = User(username="tester", password_hash="unused")
+        session.add_all([site, user])
+        await session.commit()
+        site_id, actor = site.id, user.id
+
+    monkeypatch.setattr("app.application.orders.service._now_ms", lambda: 1797823369239)
+    kernel = FakeKernel()
+    kernel.create_transport_order = AsyncMock(wraps=kernel.create_transport_order)
+    gate = asyncio.Barrier(2)
+
+    async def dispatch(key):
+        async with pg_session_factory() as session, order_submission_lock(session):
+            await gate.wait()
+            ledger, reused, error = await OrderLedgerService(session, kernel).dispatch(
+                site_id, None, [{"locationName": key}], None, actor, key
+            )
+            assert not reused and error is None
+            return ledger.kernel_name
+
+    async with asyncio.timeout(10):
+        names = await asyncio.gather(dispatch("L1"), dispatch("L2"))
+    assert sorted(names) == ["TOrder-1797823369239", "TOrder-1797823369240"]
+    assert set(kernel.orders) == set(names)
+    assert kernel.create_transport_order.await_count == 2
+    async with pg_session_factory() as session:
+        query = select(OrderLedger).order_by(OrderLedger.idempotency_key)
+        rows = (await session.scalars(query)).all()
+        assert [row.kernel_name for row in rows] == names
+        for row, key in zip(rows, ("L1", "L2"), strict=True):
+            assert row.state == "CREATED" and row.idempotency_key == key
+            assert row.payload == kernel.orders[row.kernel_name]["payload"]
+            assert row.payload["destinations"] == [{"locationName": key}]
+        audits = (await session.scalars(select(AuditLog))).all()
+        assert sorted(a.target_id for a in audits) == sorted(names)
+        assert all(a.ok and a.action == "order.created" and a.actor == actor for a in audits)
+
+
 async def test_postgres_large_kernel_snapshot_uses_one_array_parameter(pg_session_factory):
     """asyncpg 单条语句最多 32767 个参数，内核快照可能更大。"""
     async with pg_session_factory() as session:

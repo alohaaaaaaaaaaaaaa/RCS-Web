@@ -79,7 +79,7 @@ async def create_order(
         svc = OrderLedgerService(session, gateway)
         try:
             ledger, reused, error = await svc.dispatch(
-                site_id, body.name or f"TOrder-{uuid.uuid4().hex}",
+                site_id, body.name,
                 body.destinations, body.intendedVehicle, user.id, body.idempotency_key,
             )
         except (DuplicateOrderName, IdempotencyConflict, SelectionError) as exc:

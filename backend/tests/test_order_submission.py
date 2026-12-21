@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+import uuid
+from unittest.mock import AsyncMock, Mock
 
 import pytest_asyncio
 from sqlalchemy import func, select
@@ -27,6 +28,49 @@ async def orders(api, db):  # noqa: F811
     assert r.status_code == 200, r.text
     client.headers["Authorization"] = f"Bearer {r.json()['access_token']}"
     return client, kernel, sessions
+
+
+async def test_short_order_numbers_survive_clock_rollback_and_retries(orders, monkeypatch):
+    client, kernel, sessions = orders
+    ms = 1797823369239
+    clock = Mock(return_value=ms)
+    monkeypatch.setattr("app.application.orders.service._now_ms", clock)
+    kernel.create_transport_order = AsyncMock(wraps=kernel.create_transport_order)
+    first = {"destinations": DESTS, "idempotency_key": "first"}
+    original = (await client.post("/orders", json=first)).json()
+    assert original["name"] == f"TOrder-{ms}"
+    assert str(uuid.UUID(original["id"])) == original["id"]
+
+    clock.return_value = ms + 1
+    second = (await client.post("/orders", json={"destinations": DESTS})).json()
+    assert second["name"] == f"TOrder-{ms + 1}"
+    clock.return_value = ms
+    third = (await client.post("/orders", json={**first, "idempotency_key": "third"})).json()
+    assert third["name"] == f"TOrder-{ms + 2}"
+
+    retry = (await client.post("/orders", json=first)).json()
+    assert retry["reused"] and retry["id"] == original["id"] and retry["name"] == original["name"]
+    assert kernel.create_transport_order.await_count == 3
+    assert list(kernel.orders) == [original["name"], second["name"], third["name"]]
+    async with sessions() as session:
+        targets = await session.scalars(
+            select(AuditLog.target_id).where(AuditLog.action == "order.created")
+        )
+        assert sorted(targets) == sorted(kernel.orders)
+
+
+async def test_short_number_is_not_reassigned_after_kernel_timeout(orders, monkeypatch):
+    client, kernel, _ = orders
+    monkeypatch.setattr("app.application.orders.service._now_ms", lambda: 1797823369239)
+    kernel.create_transport_order = AsyncMock(side_effect=TimeoutError())
+    body = {"destinations": DESTS, "idempotency_key": "lost-response"}
+    first = await client.post("/orders", json=body)
+    assert first.status_code == 502 and first.headers["X-Order-State"] == "RECONCILING"
+    name = "TOrder-1797823369239"
+    kernel.orders[name] = {"name": name, "state": "FINISHED"}
+    retry = (await client.post("/orders", json=body)).json()
+    assert retry["reused"] and retry["name"] == name and retry["state"] == "FINISHED"
+    kernel.create_transport_order.assert_awaited_once()
 
 
 async def test_dispatch_failure_does_not_fail_accepted_order(orders):
