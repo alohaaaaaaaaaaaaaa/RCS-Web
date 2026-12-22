@@ -1,4 +1,5 @@
 // M0/M1：kernel 只读访问（经 BFF 代理，浏览器不直连 kernel）
+import type { KernelPath } from '../shared/pathDirections'
 import { openEventSource, request } from '../shared/http'
 
 export interface Triple {
@@ -14,15 +15,10 @@ export interface PlantModelPoint {
   vehicleOrientationAngle?: number | string
 }
 
-export interface PlantModelPath {
+export interface PlantModelPath extends KernelPath {
   vehicleEnvelopes?: { key?: string; vertices: { x: number; y: number }[] }[]
-  name: string
-  srcPointName: string
-  destPointName: string
-  length?: number
   maxVelocity: number
   maxReverseVelocity: number
-  locked?: boolean
 }
 
 export interface PlantModelLocation {

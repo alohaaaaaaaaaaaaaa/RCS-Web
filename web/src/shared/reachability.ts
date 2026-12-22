@@ -22,7 +22,7 @@ function graphOf(model: PlantModel): Map<string, Set<string>> {
   for (const path of model.paths) {
     if (path.locked || !graph.has(path.srcPointName) || !graph.has(path.destPointName)) continue
     if ((path.maxVelocity ?? 1) > 0) graph.get(path.srcPointName)!.add(path.destPointName)
-    if ((path.maxReverseVelocity ?? 0) > 0) {
+    if (path.returnPathName || (path.maxReverseVelocity ?? 0) > 0) {
       graph.get(path.destPointName)!.add(path.srcPointName)
     }
   }
