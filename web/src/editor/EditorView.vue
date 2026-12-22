@@ -634,7 +634,9 @@ function locKindLabel(typeName?: string) {
 function locKindColor(typeName?: string) {
   return LOCATION_KIND_COLOR[locationKind(typeName ?? '')]
 }
-/** 毫米 ↔ 米：模型单位是 mm，面板用 m 更好读 */
+/** 毫米 ↔ 米：模型单位是 mm，面板用 m 更好读。
+ * 数值框在 change 时提交。用 v-memo 限制回填，避免保存和检查结果刷新时覆盖输入中的值。
+ */
 function mm(v: number | undefined) {
   return v == null ? '' : (v / 1000).toFixed(v % 10 === 0 ? 2 : 3)
 }
@@ -2744,8 +2746,8 @@ watch(
             <div class="field">
               <span class="field-label">{{ t('editor.position') }} <small>m</small></span>
               <div class="xy">
-                <label><i>X</i><input :value="mm(selectedPoint.position.x)" type="number" step="0.1" @change="setMm(selectedPoint.position, 'x', $event)" /></label>
-                <label><i>Y</i><input :value="mm(selectedPoint.position.y)" type="number" step="0.1" @change="setMm(selectedPoint.position, 'y', $event)" /></label>
+                <label><i>X</i><input v-memo="[selectedPoint.position, selectedPoint.position.x]" :value="mm(selectedPoint.position.x)" type="number" step="0.1" @change="setMm(selectedPoint.position, 'x', $event)" /></label>
+                <label><i>Y</i><input v-memo="[selectedPoint.position, selectedPoint.position.y]" :value="mm(selectedPoint.position.y)" type="number" step="0.1" @change="setMm(selectedPoint.position, 'y', $event)" /></label>
               </div>
             </div>
             <div v-if="locationsForPoint(selectedPoint.name).length" class="field">
@@ -2803,7 +2805,7 @@ watch(
             </div>
             <div class="field">
               <span class="field-label">{{ t(selectedPathObj.returnPathName ? 'monitor.speedLimit' : 'editor.speedLimit') }} <small>m/s</small></span>
-              <input :value="mm(selectedPathObj.maxVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxVelocity', $event)" />
+              <input v-memo="[selectedPathObj, selectedPathObj.maxVelocity]" :value="mm(selectedPathObj.maxVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxVelocity', $event)" />
             </div>
             <div v-if="!selectedPathObj.returnPathName && (reversible || editorMode === 'advanced')" class="switch-field" @click="reversible = !reversible">
               <span><b>{{ t('editor.allowReverse') }}</b><small>{{ t('editor.allowReverseHint') }}</small></span>
@@ -2811,7 +2813,7 @@ watch(
             </div>
             <div v-if="reversible" class="field">
               <span class="field-label">{{ t('editor.reverseSpeedLimit') }} <small>m/s</small></span>
-              <input :value="mm(selectedPathObj.maxReverseVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxReverseVelocity', $event)" />
+              <input v-memo="[selectedPathObj, selectedPathObj.maxReverseVelocity]" :value="mm(selectedPathObj.maxReverseVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxReverseVelocity', $event)" />
             </div>
             <div class="switch-field" @click="pushHistory(); selectedPathObj!.locked = !selectedPathObj!.locked; draw()">
               <span><b>{{ t(pathPair ? 'editor.lockDirection' : 'editor.lockPath') }}</b><small>{{ t(pathPair ? 'editor.lockDirectionHint' : 'editor.lockPathHint') }}</small></span>
@@ -2873,8 +2875,8 @@ watch(
             <div class="field">
               <span class="field-label">{{ t('editor.displayPosition') }} <small>m</small></span>
               <div class="xy">
-                <label><i>X</i><input :value="mm(selectedLocObj.position.x)" type="number" step="0.1" @change="setMm(selectedLocObj.position, 'x', $event)" /></label>
-                <label><i>Y</i><input :value="mm(selectedLocObj.position.y)" type="number" step="0.1" @change="setMm(selectedLocObj.position, 'y', $event)" /></label>
+                <label><i>X</i><input v-memo="[selectedLocObj.position, selectedLocObj.position.x]" :value="mm(selectedLocObj.position.x)" type="number" step="0.1" @change="setMm(selectedLocObj.position, 'x', $event)" /></label>
+                <label><i>Y</i><input v-memo="[selectedLocObj.position, selectedLocObj.position.y]" :value="mm(selectedLocObj.position.y)" type="number" step="0.1" @change="setMm(selectedLocObj.position, 'y', $event)" /></label>
               </div>
             </div>
             <div class="obj-actions">

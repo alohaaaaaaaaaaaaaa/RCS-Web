@@ -262,6 +262,28 @@ test('回程名称避开已有自定义名称和其他双向路径的回程名�
   await expect(speed).toHaveCount(1)
 })
 
+test('上次自动保存完成时保留正在输入的限速，失焦后保存新值', async ({ page }) => {
+  const saved = await mockMap(page, [])
+  const click = await startLink(page, '双向')
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => { release = resolve })
+  await page.route('**/api/maps/shop/draft', async (route) => {
+    await pending
+    await route.fallback()
+  }, { times: 1 })
+  await click(0)
+  await click(1)
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.save-state.busy')).toBeVisible()
+  const speed = page.locator('.pane input[type=number]')
+  await speed.fill('0.425')
+  release()
+  await expect(page.locator('.save-state.ok')).toBeVisible()
+  expect(await speed.inputValue()).toBe('0.425')
+  await speed.press('Tab')
+  await expect.poll(saved).toMatchObject([{ ...twoWay, maxVelocity: 425 }])
+})
+
 test('框选点后改选一条路径，删除只移除该路径', async ({ page }) => {
   const other = lane('C', 'D')
   const saved = await mockMap(page, [twoWay, other])
