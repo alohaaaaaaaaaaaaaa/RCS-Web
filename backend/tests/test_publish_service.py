@@ -10,6 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import AuditLog, Map, MapVersion, Site, User
+from app.application.maps.service import MapService
+from app.application.plant_model.precheck import compile_model
 from app.application.publish.service import PublishError, PublishService
 
 
@@ -147,6 +149,151 @@ async def test_happy_path(session):
     assert {p["name"] for p in fake.model["points"]} == {"A", "B"}
     assert fake.paused == ["V1"]
     assert fake.resumed == ["V1"]
+
+
+async def test_two_way_draft_stays_compact_across_publish_and_republish(session):
+    m = await setup_map(session)
+    maps = MapService(session)
+    draft = await maps.get_or_create_draft(m.id)
+    p = payload()
+    p["paths"][0]["returnPathName"] = "B-A"
+    p["blocks"] = [{"name": "aisle", "memberNames": ["A-B"]}]
+    await maps.save_draft(draft.id, p)
+    version = await maps.submit_draft(draft.id, uuid.uuid4())
+    assert (await maps.get_or_create_draft(m.id)).payload == p
+    assert version.payload["blocks"][0]["memberNames"] == ["A-B", "B-A"]
+    assert [path["name"] for path in version.payload["paths"]] == ["A-B", "B-A"]
+    assert version.payload["paths"][1]["properties"] == [{"name": "rcs:returnOf", "value": "A-B"}]
+
+    fake = FakeKernel()
+    for _ in range(2):
+        svc, job = await make_job(session, fake, version)
+        await svc.execute(job.id)
+        assert job.state == "ACTIVE"
+    assert fake.puts == [version.payload, version.payload]
+
+
+async def test_return_path_collision_with_live_vehicle_aborts_before_pause(session):
+    fake = FakeKernel()
+    fake.model = payload()
+    m = await setup_map(session)
+    p = payload()
+    p["vehicles"] = []
+    p["paths"][0]["returnPathName"] = "V1"
+    v = await add_version(session, m, 1, compile_model(p))
+    svc, job = await make_job(session, fake, v)
+    with pytest.raises(PublishError, match="重名.*V1"):
+        await svc.execute(job.id)
+    assert job.state == "FAILED" and not fake.paused and not fake.puts
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+async def test_lost_return_marker_triggers_rollback_on_publish_and_recovery(session, recovering):
+    m = await setup_map(session)
+    p = payload()
+    p["paths"][0]["returnPathName"] = "B-A"
+    p["paths"][0]["maxVelocity"] = 700
+    target = compile_model(p)
+    p["paths"][0]["maxVelocity"] = 900
+    snapshot = compile_model(p)
+    fake = FakeKernel()
+    fake.model = copy.deepcopy(snapshot)
+    v = await add_version(session, m, 1, target)
+    svc, job = await make_job(session, fake, v)
+    if recovering:
+        job.state = "VERIFYING"
+        job.pre_publish_model = {"model": snapshot, "vehicle_states": {}}
+        fake.model = copy.deepcopy(target)
+        fake.model["paths"][1]["properties"] = []
+        await session.commit()
+        await svc.recover(job)
+    else:
+        original_put = fake.put_plant_model
+
+        async def drop_marker(model):
+            await original_put(model)
+            if len(fake.puts) == 1:
+                fake.model["paths"][1]["properties"] = []
+
+        fake.put_plant_model = drop_marker
+        with pytest.raises(PublishError, match="校验失败.*B-A"):
+            await svc.execute(job.id)
+    assert job.state == "ROLLED_BACK" and not job.verify_result["ok"]
+    assert fake.puts[-1] == fake.model == snapshot
+
+
+def test_verify_checks_return_marker_without_comparing_unrelated_properties():
+    expected = payload()
+    expected["paths"][0]["returnPathName"] = "B-A"
+    expected = compile_model(expected)
+    fetched = copy.deepcopy(expected)
+    outbound, back = fetched["paths"]
+    outbound["properties"] = [{"name": "extra", "value": "kernel"}]
+    assert PublishService._verify(expected, fetched)["ok"]
+    back["properties"][0]["value"] = "other"
+    assert not PublishService._verify(expected, fetched)["ok"]
+    back["properties"][0]["value"] = "A-B"
+    back["properties"] *= 2
+    assert not PublishService._verify(expected, fetched)["ok"]
+    back["properties"] = []
+    assert not PublishService._verify(fetched, expected)["ok"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"length": 2001}, {"layout": {"layerId": 4}},
+    {"vehicleEnvelopes": None},
+    {"vehicleEnvelopes": [{"key": "agv", "vertices": [{"x": 0, "y": 0}]}]},
+    {"peripheralOperations": [{"operation": "open"}]},
+    {"properties": [{"name": "rcs:returnOf", "value": "A-B"}, {"name": "x", "value": "y"}]},
+])
+def test_verify_rejects_one_sided_changes_that_break_a_pair(changes):
+    p = payload()
+    p["paths"][0]["returnPathName"] = "B-A"
+    expected = compile_model(p)
+    fetched = copy.deepcopy(expected)
+    fetched["paths"][1].update(changes)
+    result = PublishService._verify(expected, fetched)
+    assert not result["ok"] and "B-A" in result["detail"]
+
+
+def test_verify_accepts_symmetric_kernel_defaults_and_envelope_order():
+    p = payload()
+    p["paths"][0]["returnPathName"] = "B-A"
+    expected = compile_model(p)
+    fetched = copy.deepcopy(expected)
+    for path in fetched["paths"]:
+        path.update(length=2001, layout={"layerId": 3}, vehicleEnvelopes=[
+            {"key": "small", "vertices": []}, {"key": "large", "vertices": []},
+        ])
+    fetched["paths"][1]["vehicleEnvelopes"].reverse()
+    fetched["paths"].reverse()
+    assert PublishService._verify(expected, fetched)["ok"]
+
+
+def test_verify_requires_the_return_curve_to_follow_the_outbound_curve():
+    p = payload()
+    p["paths"][0].update(returnPathName="B-A", layout={
+        "connectionType": "BEZIER_3", "controlPoints": [{"x": 30, "y": 4}, {"x": 75, "y": 9}],
+    })
+    expected = compile_model(p)
+    fetched = copy.deepcopy(expected)
+    assert PublishService._verify(expected, fetched)["ok"]
+    fetched["paths"][1]["layout"]["controlPoints"].reverse()
+    assert not PublishService._verify(expected, fetched)["ok"]
+
+
+def test_verify_rollback_of_external_snapshot_with_only_one_intact_pair():
+    p = payload()
+    p["paths"][0]["returnPathName"] = "B-A"
+    p["paths"].append({**p["paths"][0], "name": "out", "returnPathName": "back"})
+    snapshot = compile_model(p)
+    # 第一组在现场已经被独立修改，第二组仍可作为双向连线还原。
+    snapshot["paths"][1]["layout"] = {"layerId": 2}
+    fetched = copy.deepcopy(snapshot)
+    assert PublishService._verify(snapshot, fetched)["ok"]
+    fetched["paths"][3]["length"] = 321
+    result = PublishService._verify(snapshot, fetched)
+    assert not result["ok"] and "back" in result["detail"] and "B-A" not in result["detail"]
 
 
 async def test_publish_restores_vehicle_integration_level(session):

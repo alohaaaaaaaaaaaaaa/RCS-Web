@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.application.plant_model.precheck import compile_model
 from app.application.plant_model.reachability import (
     analyze_map,
     analyze_routes,
@@ -199,6 +200,50 @@ def test_only_proven_lock_groups_repeated_failures_and_keeps_details() -> None:
     assert lock["details"][-1] == {"location": "L-D", "others": ["L-A", "L-B"]}
     m["paths"][1]["locked"] = False
     assert [i["code"] for i in publish_route_issues(m)] == ["M5"]
+
+
+def test_locked_two_way_paths_report_editor_names_and_distinct_locations() -> None:
+    m = compile_model({
+        "points": [{"name": p} for p in "ABCDE"],
+        "paths": [
+            _path("A", "B"), _path("C", "D"),
+            {**_path("B", "C", locked=True, reverse=0), "returnPathName": "C-B"},
+            {**_path("E", "A", locked=True, reverse=0), "returnPathName": "A-E"},
+        ],
+        "locations": [_location(p) for p in "ABCD"],
+    })
+    m["paths"].reverse()
+    issues = publish_route_issues(m)
+    assert [i["code"] for i in issues] == ["M5", "M7"]
+    assert issues[0]["params"] == {"point": "E", "paths": ["E-A"]}
+    assert issues[1]["params"] == {"path": "B-C", "n": 4, "targets": 4}
+    assert issues[1]["details"] == [
+        {"location": f"L-{p}", "others": ["L-C", "L-D"] if p in "AB" else ["L-A", "L-B"]}
+        for p in "ABCD"
+    ]
+
+    # 相同端点但独立绘制的反向路径仍各自是一个解锁操作。
+    for path in m["paths"]:
+        path["properties"] = []
+    issues = publish_route_issues(m)
+    assert [i["code"] for i in issues] == ["M5", "M7", "M7"]
+    assert issues[0]["params"]["paths"] == ["A-E", "E-A"]
+    assert [i["params"] for i in issues[1:]] == [
+        {"path": "B-C", "n": 2, "targets": 2},
+        {"path": "C-B", "n": 2, "targets": 2},
+    ]
+
+
+def test_locked_return_at_location_reports_drawn_path_in_both_checks() -> None:
+    m = compile_model({
+        "points": [{"name": p} for p in "AB"],
+        "paths": [{**_path("A", "B", locked=True, reverse=0), "returnPathName": "B-A"}],
+        "locations": [_location("B")],
+    })
+    for check in (publish_route_issues, analyze_map):
+        issues = check(m)
+        assert [i["code"] for i in issues] == ["M1", "M5"]
+        assert [i["params"]["paths"] for i in issues] == [["A-B"], ["A-B"]]
 
 
 def test_multiple_or_ambiguous_lock_causes_do_not_blame_a_single_path() -> None:

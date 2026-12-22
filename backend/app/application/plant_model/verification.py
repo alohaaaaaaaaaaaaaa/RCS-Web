@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from app.application.plant_model.path_directions import restorable_returns, return_path_markers
+
 
 def verify_model(compiled: dict[str, Any], fetched: dict[str, Any]) -> dict[str, Any]:
     """发布后核对：名字集 + 关键语义字段（坐标/端点/限速）都要一致。
@@ -27,6 +29,8 @@ def verify_model(compiled: dict[str, Any], fetched: dict[str, Any]) -> dict[str,
                     "destPointName": item.get("destPointName"),
                     "maxVelocity": item.get("maxVelocity"),
                     "maxReverseVelocity": item.get("maxReverseVelocity"),
+                    # 标记丢失或被误加会改变重新导入时的编辑语义。
+                    "returnOf": return_path_markers(item),
                 }
             elif key == "blocks":
                 payload = {
@@ -67,4 +71,10 @@ def verify_model(compiled: dict[str, Any], fetched: dict[str, Any]) -> dict[str,
             changed = [n for n in sa if sa[n] != sb.get(n)]
             if changed:
                 diffs.append(f"{key}: 内容与提交不一致 {changed[:5]}")
+    if not diffs and (expected := restorable_returns(compiled)):
+        # 允许内核对往返同时补全布局或重算长度，但不能使原本可还原的关联断开。
+        actual = restorable_returns(fetched)
+        lost = [back for back, name in expected.items() if actual.get(back) != name]
+        if lost:
+            diffs.append(f"paths: 双向路径无法还原 {lost[:5]}")
     return {"ok": not diffs, "detail": "; ".join(diffs)}

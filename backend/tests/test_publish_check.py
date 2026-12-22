@@ -50,6 +50,17 @@ async def test_check_reads_only_the_supplied_model_and_requires_map_read(api, db
     valid = await client.post(url, json=body, headers=headers)
     assert valid.json() == {"issues": [], "errors": 0, "warnings": 0}
 
+    path = body["payload"]["paths"][0]
+    path["returnPathName"] = "B-A"
+    invalid = await client.post(url, json=body, headers=headers)
+    assert invalid.status_code == 200 and invalid.json()["errors"] == 1
+    issue = invalid.json()["issues"][0]
+    assert issue["code"] == "P15" and issue["params"] == {"path": path["name"]}
+    with pytest.raises(PublishError) as rejected:
+        PublishService._validate_for_publish(body["payload"])
+    assert issue["detail"] in str(rejected.value)
+    del path["returnPathName"]
+
     # No save precedes the check. The same payload must be rejected at publish time.
     body["payload"]["paths"][0]["locked"] = True
     result = (await client.post(url, json=body, headers=headers)).json()

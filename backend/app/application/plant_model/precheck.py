@@ -10,6 +10,7 @@
   P7 block 成员重叠（同一路径出现在多个 block，语义冲突）
   P9 拓扑连通：所有库位 link 点应属于同一连通分量（多分量=局部断网，警告级）
   P10 路径正反向限速应为非负整数，至少一个方向可通行
+  P15 双向连线须一一对应、两端相反，往返均为前进通行
 
 输出：issue 列表 [{severity: error|warning, code, detail}]；存在 error 时禁止发布。
 """
@@ -19,6 +20,12 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
+from app.application.plant_model.path_directions import (
+    ReturnPathError,
+    expand_return_paths,
+    path_velocities,
+)
+
 Issue = dict[str, Any]
 
 
@@ -26,55 +33,42 @@ def _names(items: list[dict[str, Any]]) -> set[str]:
     return {str(i.get("name")) for i in items if i.get("name")}
 
 
-def path_velocities(path: dict[str, Any]) -> tuple[int, int]:
-    """A zero disables one direction. Invalid values must never open a route."""
-    def speed(value: Any) -> int:
-        if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
-            return -1
-        try:
-            return int(value)
-        except (TypeError, ValueError, OverflowError):
-            return -1
-
-    return speed(path.get("maxVelocity", 1000)), speed(path.get("maxReverseVelocity", 0))
+def name_conflicts(model: dict[str, Any]) -> list[Issue]:
+    """P1，展开回程后检查全局重名。发布合入现场车辆后仍需核对一次。"""
+    issues: list[Issue] = []
+    seen: dict[str, str] = {}
+    for kind in ("point", "path", "location", "locationType", "block", "vehicle"):
+        for item in model.get(f"{kind}s") or []:
+            name = str(item.get("name"))
+            if name in seen:
+                issues.append({
+                    "severity": "error",
+                    "code": "P1",
+                    "detail": f"重名 '{name}'：{seen[name]} 与 {kind}",
+                    "params": {"name": name, "first": seen[name], "second": kind},
+                })
+            else:
+                seen[name] = kind
+    return issues
 
 
 def precheck_model(model: dict[str, Any], *, check_connectivity: bool = True) -> list[Issue]:
-    issues: list[Issue] = []
+    # 保存草稿直接校验原始内容，和编译后的预检共用 P1 重名、P5/P7 区块检查。
+    try:
+        model = expand_return_paths(model)
+    except ReturnPathError as exc:
+        return [exc.issue]
+    issues = name_conflicts(model)
 
     points = model.get("points", []) or []
     paths = model.get("paths", []) or []
     locations = model.get("locations", []) or []
     location_types = model.get("locationTypes", []) or []
     blocks = model.get("blocks", []) or []
-    vehicles = model.get("vehicles", []) or []
 
     point_names = _names(points)
     path_names = _names(paths)
     lt_names = _names(location_types)
-
-    # P1 全局重名
-    seen: dict[str, str] = {}
-    for item, kind in [
-        *[(pt, "point") for pt in points],
-        *[(ph, "path") for ph in paths],
-        *[(lo, "location") for lo in locations],
-        *[(lt, "locationType") for lt in location_types],
-        *[(bl, "block") for bl in blocks],
-        *[(ve, "vehicle") for ve in vehicles],
-    ]:
-        name = str(item.get("name"))
-        if name in seen:
-            issues.append(
-                {
-                    "severity": "error",
-                    "code": "P1",
-                    "detail": f"重名 '{name}'：{seen[name]} 与 {kind}",
-                    "params": {"name": name, "first": seen[name], "second": kind},
-                }
-            )
-        else:
-            seen[name] = kind
 
     # P2 路径引用不存在的点
     for p in paths:
@@ -224,6 +218,7 @@ def compile_model(draft_payload: dict[str, Any]) -> dict[str, Any]:
       4) 未知字段（如 rechargeOperation/acceptableOrderTypes 属 v8）→ 剔除
     另外：path/point/location 的 layout（layerId 等）与包络（key/vertices）按 v1 形状保留。
     """
+    draft_payload = expand_return_paths(draft_payload)
 
     def _triple(pos: dict[str, Any] | None) -> dict[str, float]:
         pos = pos or {}
@@ -312,6 +307,15 @@ def compile_model(draft_payload: dict[str, Any]) -> dict[str, Any]:
                 "connectionType": layout.get("connectionType") or "DIRECT",
                 "layerId": int(layout.get("layerId", 0)),
             }
+            if controls := layout.get("controlPoints"):
+                path["layout"]["controlPoints"] = [
+                    {"x": int(c["x"]), "y": int(c["y"])} for c in controls
+                ]
+        if operations := p.get("peripheralOperations"):
+            fields = ("operation", "locationName", "executionTrigger", "completionRequired")
+            path["peripheralOperations"] = [
+                {key: op[key] for key in fields if key in op} for op in operations
+            ]
         envs = _envelopes(p.get("vehicleEnvelopes"))
         if envs:
             path["vehicleEnvelopes"] = envs

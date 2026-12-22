@@ -30,7 +30,7 @@ from app.application.fleet.discovery import get_discovery
 from app.application.fleet.model_state import VehicleStateError
 from app.application.fleet.service import FleetError, FleetService
 from app.application.orders.service import OrderLedgerService
-from app.application.plant_model.precheck import path_velocities
+from app.application.plant_model.path_directions import path_velocities
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.deps import GatewayDep

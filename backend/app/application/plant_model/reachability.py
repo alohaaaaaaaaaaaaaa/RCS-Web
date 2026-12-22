@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from typing import Any
 
-from app.application.plant_model.precheck import path_velocities
+from app.application.plant_model.path_directions import path_velocities, restorable_returns
 
 Issue = dict[str, Any]
 LockedEdge = tuple[str, str, str]  # directed source, destination, path name
@@ -346,6 +346,9 @@ def _route_summary(code: str, path: str, affected: dict[str, set[str]]) -> Issue
 def _map_issues(model: dict[str, Any], *, grouped: bool) -> list[Issue]:
     locks: list[LockedEdge] = []
     active, points = _build_graph(model, locks)
+    if locks and (returns := restorable_returns(model)):
+        # 可达性仍按两个有向边计算，锁定提示与解锁原因按编辑器的一条路径统计。
+        locks = [(src, dst, returns.get(name, name)) for src, dst, name in locks]
     for point in points:
         active[point].discard(point)  # A self-loop cannot take a vehicle off the point.
     stops = list(dict.fromkeys(

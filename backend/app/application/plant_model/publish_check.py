@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from app.application.plant_model.path_directions import ReturnPathError
 from app.application.plant_model.precheck import Issue, compile_model, precheck_model
 from app.application.plant_model.reachability import publish_route_issues
 
@@ -12,6 +13,9 @@ def check_for_publish(payload: dict[str, Any]) -> tuple[dict[str, Any], list[Iss
         model = compile_model(payload)
         # 发布时由路线检查区分独立区域、方向及锁定，不再重复显示无向图的 P9。
         issues = precheck_model(model, check_connectivity=False)
+    except ReturnPathError as exc:
+        # 双向关联错误无需降级为 HTTP 422。没有可靠的编译结果时也不推算路线问题。
+        return {}, [exc.issue]
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
         raise ValueError(f"地图编译失败，无法检查发布条件（{exc}）") from exc
 

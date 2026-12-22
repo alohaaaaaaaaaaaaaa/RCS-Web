@@ -38,7 +38,7 @@ from app.application.fleet.model_state import (
     pause_and_verify,
     restore_states,
 )
-from app.application.plant_model.precheck import compile_model
+from app.application.plant_model.precheck import compile_model, name_conflicts
 from app.application.plant_model.publish_check import check_for_publish
 from app.application.plant_model.verification import verify_model
 from app.core.site_context import resolve_site_or_none
@@ -166,6 +166,8 @@ class PublishService:
             model = model_for_put(await self._gateway.get_plant_model())
             if model.get("vehicles"):
                 compiled["vehicles"] = model["vehicles"]
+                if conflicts := name_conflicts(compiled):
+                    raise PublishError("静态预检失败：" + "；".join(i["detail"] for i in conflicts))
             states = await capture_states(self._gateway, model=model)
             job.pre_publish_model = {"model": model, "vehicle_states": states}
             await self._session.commit()
