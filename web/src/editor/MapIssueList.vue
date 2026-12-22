@@ -16,7 +16,7 @@ const id = useId()
 
 // 分类只影响侧栏展示。错误等级和每一条诊断都沿用发布检查结果。
 const categories = [
-  { title: 'editor.issues.structure', codes: ['P1', 'P2', 'P3', 'P4', 'P5', 'P7', 'P10', 'P11', 'P12', 'P13', 'P14'] },
+  { title: 'editor.issues.structure', codes: ['P1', 'P2', 'P3', 'P4', 'P5', 'P7', 'P10', 'P11', 'P12', 'P13', 'P14', 'P15'] },
   { title: 'editor.issues.stopExit', codes: ['M1'] },
   { title: 'editor.issues.unreachable', codes: ['M2', 'M9'] },
   { title: 'editor.issues.lockedRoutes', codes: ['M7', 'M8'] },

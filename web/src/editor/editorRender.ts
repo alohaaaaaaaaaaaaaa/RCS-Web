@@ -7,29 +7,25 @@ import {
   paintDots,
   paintEnvelopes,
   paintLabels,
+  paintLaneArrows,
   paintLanes,
   paintLink,
   paintLocation,
   paintPoint,
-  paintRoute,
+  projectLanes,
   type LaneSeg,
   type Painter,
   type Seg,
 } from '../shared/mapPaint'
 import type { Viewport } from '../shared/mapViewport'
+import { planLink, type PathLink } from '../shared/pathDirections'
 
 export interface EdPoint {
   name: string
   position: { x: number; y: number }
   type: string
 }
-export interface EdPath {
-  name: string
-  srcPointName: string
-  destPointName: string
-  maxVelocity?: number
-  maxReverseVelocity?: number
-  locked?: boolean
+export interface EdPath extends PathLink {
   vehicleEnvelopes?: { vertices: { x: number; y: number }[] }[]
 }
 export interface EdLocation {
@@ -73,6 +69,7 @@ export interface EditorScene {
   hover: { kind: 'point' | 'path' | 'location'; name: string } | null
   /** 连线工具：起点与光标 */
   linkFrom: string | null
+  linkBoth: boolean
   cursor: { x: number; y: number } | null
   /** 加点 / 加库位工具：在光标处画幽灵标记 */
   ghost: 'point' | 'location' | null
@@ -95,7 +92,7 @@ export function paintEditor(ctx: CanvasRenderingContext2D, vp: Viewport, scene: 
   ctx.fillRect(0, 0, w, h)
   if (!vp.ready) return
   const m = scene.model
-  const p: Painter = { ctx, k: vp.k, zoom: vp.zoom, labels: [] }
+  const p: Painter = { ctx, k: vp.k, labels: [] }
   const pos = new Map(m.points.map((pt) => [pt.name, pt.position]))
   const S = (q: { x: number; y: number }) => [vp.sx(q.x), vp.sy(q.y)] as const
   const segOf = (a: string, b: string): Seg | null => {
@@ -128,35 +125,26 @@ export function paintEditor(ctx: CanvasRenderingContext2D, vp: Viewport, scene: 
     )
   }
 
-  const lanes: LaneSeg[] = []
-  for (const path of m.paths) {
+  // 吸附到已有线段时，把已有箭头和新增箭头一起排版，落笔前后位置保持一致。
+  const targetName = scene.hover?.kind === 'point' ? scene.hover.name : null
+  const plan = scene.linkFrom && targetName ? planLink(m.paths, scene.linkFrom, targetName, scene.linkBoth) : null
+  const upgrade = plan?.action === 'upgrade' && scene.pathAlpha(plan.match) === 1 ? plan.match : null
+  const otherSide = plan?.action === 'create' ? new Set(plan.existing.filter((path) => scene.pathAlpha(path) !== null)) : null
+  const previewArrows: LaneSeg['arrows'] = scene.linkBoth ? 'both' : otherSide?.size ? 'out' : undefined
+  const lanes = projectLanes(m.paths, (path) => {
     const alpha = scene.pathAlpha(path)
-    if (alpha === null) continue
+    if (alpha === null) return null
     const g = segOf(path.srcPointName, path.destPointName)
-    if (!g) continue
-    lanes.push({
+    return g && {
       ...g,
       alpha,
-      locked: !!path.locked,
+      arrows: path === upgrade ? 'none' : otherSide?.has(path) ? 'out' : undefined,
       hot: scene.hover?.kind === 'path' && scene.hover.name === path.name,
-      forward: (path.maxVelocity ?? 1) > 0,
-      reversible: (path.maxReverseVelocity ?? 0) > 0,
-    })
-  }
+      selected: scene.selectedPath === path.name,
+      candidate: scene.blockSel.has(path.name),
+    }
+  })
   paintLanes(p, lanes, scene.showDirections)
-
-  // 互斥区候选路径（Shift 多选）
-  const cand = m.paths
-    .filter((path) => scene.blockSel.has(path.name))
-    .map((path) => segOf(path.srcPointName, path.destPointName))
-    .filter((g): g is Seg => g !== null)
-  for (const g of cand) paintRoute(p, [g], MAP_COLORS.block, 3)
-
-  if (scene.selectedPath) {
-    const path = m.paths.find((x) => x.name === scene.selectedPath)
-    const g = path ? segOf(path.srcPointName, path.destPointName) : null
-    if (g) paintRoute(p, [g], MAP_COLORS.accent, 3.5)
-  }
 
   // 包络绘制中
   if (scene.envelopeVertices.length) {
@@ -199,20 +187,26 @@ export function paintEditor(ctx: CanvasRenderingContext2D, vp: Viewport, scene: 
     ctx.restore()
   }
 
-  // 连线预览：起点 → 光标
-  if (scene.linkFrom && scene.cursor) {
+  // 连线预览吸附到可选终点，沿用实际路径的箭头位置。
+  if (scene.linkFrom && scene.cursor && (!plan || plan.action === 'create' || upgrade)) {
     const a = pos.get(scene.linkFrom)
     if (a) {
+      const target = targetName ? pos.get(targetName) : null
+      const [x1, y1] = S(a)
+      const [x2, y2] = target ? S(target) : [scene.cursor.x, scene.cursor.y]
       ctx.save()
       ctx.strokeStyle = MAP_COLORS.accent
       ctx.lineWidth = 2.5
       ctx.lineCap = 'round'
       ctx.setLineDash([6, 5])
       ctx.beginPath()
-      ctx.moveTo(vp.sx(a.x), vp.sy(a.y))
-      ctx.lineTo(scene.cursor.x, scene.cursor.y)
+      ctx.moveTo(x1, y1)
+      ctx.lineTo(x2, y2)
       ctx.stroke()
       ctx.restore()
+      if (scene.showDirections) {
+        paintLaneArrows(p, { x1, y1, x2, y2, preview: true, locked: upgrade?.locked, arrows: previewArrows })
+      }
     }
   }
 

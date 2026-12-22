@@ -1,6 +1,6 @@
-// 地图绘制原语：实时监控与地图编辑器共用，保证两边地图长得一样。
-// 这里只管"怎么画"，坐标换算、数据和交互由各自的渲染器负责。
+// 实时监控与地图编辑器共用的绘制和命中规则。各视图负责坐标换算和过滤。
 import type { LocationKind } from './vehicleStatus'
+import { coversDirection, type PathLink } from './pathDirections'
 
 export const FONT = "'Inter Variable', 'Noto Sans SC Variable', sans-serif"
 export const MONO = "'JetBrains Mono Variable', monospace"
@@ -77,8 +77,6 @@ export interface Painter {
   ctx: CanvasRenderingContext2D
   /** 元素尺寸系数：随缩放温和变化 */
   k: number
-  /** 当前缩放（相对适应画布） */
-  zoom: number
   labels: LabelReq[]
   /** 标记占用的区域（车辆、库位图标）：标签优先避开，避不开的低优先级标签不画 */
   obstacles?: Rect[]
@@ -95,8 +93,13 @@ export interface Seg {
 export interface LaneSeg extends Seg {
   locked?: boolean
   hot?: boolean
-  forward?: boolean
-  reversible?: boolean
+  selected?: boolean
+  candidate?: boolean
+  preview?: boolean
+  /** 普通单向居中，双向共用路径画两个箭头，独立方向各画靠近目标的半段。 */
+  arrows?: 'both' | 'half' | 'out' | 'none'
+  /** 交互时让同一路段的两个独立方向一起显示。 */
+  revealPair?: boolean
   /** 0–1，锁定图层等场景淡化 */
   alpha?: number
 }
@@ -118,6 +121,89 @@ export function distanceToSegment(px: number, py: number, x1: number, y1: number
   if (len2 === 0) return Math.hypot(px - x1, py - y1)
   const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / len2))
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+}
+
+/** 同一对点的重合路径，点击靠近哪一端就选驶向哪一端的路径，隐藏箭头时也适用。 */
+export function pickLane<T extends PathLink>(
+  px: number, py: number, paths: readonly T[], segment: (path: T) => Seg | null,
+): string | null {
+  let best: T | null = null
+  let bestDistance = 7
+  let bestFacing = false
+  for (const path of paths) {
+    const g = segment(path)
+    if (!g) continue
+    const { x1, y1, x2, y2 } = g
+    const d = distanceToSegment(px, py, x1, y1, x2, y2)
+    if (d > 7 || d > bestDistance + 1e-6) continue
+    const sameEnds = best && (
+      (best.srcPointName === path.srcPointName && best.destPointName === path.destPointName) ||
+      (best.srcPointName === path.destPointName && best.destPointName === path.srcPointName)
+    )
+    const towardEnd = (2 * px - x1 - x2) * (x2 - x1) + (2 * py - y1 - y2) * (y2 - y1) >= 0
+    const { srcPointName: a, destPointName: b } = path
+    const facing = towardEnd ? coversDirection(path, a, b) : coversDirection(path, b, a)
+    const preferred = facing !== bestFacing ? facing : best?.locked && !path.locked
+    if (!best || (sameEnds ? preferred : d < bestDistance - 1e-6)) {
+      best = path
+      bestDistance = d
+      bestFacing = facing
+    }
+  }
+  return best?.name ?? null
+}
+
+/** 按点名合并可见的方向，避免误合并同坐标的其他点或交叉路线。 */
+export function projectLanes<T extends PathLink>(
+  paths: readonly T[], project: (path: T) => LaneSeg | null,
+): LaneSeg[] {
+  type Direction = LaneSeg & { name: string }
+  const pairs = new Map<string, { forward?: Direction; reverse?: Direction }>()
+  // 导入地图可能有多条同向路径，优先展示用户正在操作的那条。
+  const rank = (g: LaneSeg) => g.selected ? 4 : g.candidate ? 3 : g.hot ? 2 : g.locked ? 0 : 1
+  const choose = (old: Direction | undefined, next: Direction) => !old || rank(next) > rank(old) ? next : old
+  const lanes: LaneSeg[] = []
+  for (const path of paths) {
+    const projection = project(path)
+    if (!projection) continue
+    const g = { ...projection, name: path.name, locked: path.locked }
+    const a = path.srcPointName
+    const b = path.destPointName
+    const forward = coversDirection(path, a, b)
+    const reverse = coversDirection(path, b, a)
+    if (!forward && !reverse) {
+      lanes.push({ ...g, arrows: 'none' })
+      continue
+    }
+    const key = JSON.stringify(a < b ? [a, b] : [b, a])
+    let pair = pairs.get(key)
+    if (!pair) {
+      pair = {}
+      pairs.set(key, pair)
+    }
+    const out = a < b ? 'forward' : 'reverse'
+    const back = a < b ? 'reverse' : 'forward'
+    if (forward) pair[out] = choose(pair[out], g)
+    if (reverse) pair[back] = choose(pair[back], { ...g, x1: g.x2, y1: g.y2, x2: g.x1, y2: g.y1 })
+  }
+  for (const { forward, reverse } of pairs.values()) {
+    if (forward && reverse) {
+      if (forward.name === reverse.name) {
+        lanes.push({ ...forward, arrows: 'both' })
+        continue
+      }
+      const revealPair = isActiveLane(forward) || isActiveLane(reverse)
+      for (const lane of [forward, reverse]) {
+        lane.arrows = 'half'
+        lane.revealPair = revealPair
+        lane.x1 = (lane.x1 + lane.x2) / 2
+        lane.y1 = (lane.y1 + lane.y2) / 2
+      }
+    }
+    if (forward) lanes.push(forward)
+    if (reverse) lanes.push(reverse)
+  }
+  return lanes
 }
 
 const overlaps = (a: Rect, b: Rect) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
@@ -158,6 +244,12 @@ export function paintLanes(p: Painter, segs: LaneSeg[], directions: boolean) {
     ctx.lineTo(g.x2, g.y2)
     ctx.stroke()
   }
+  // 先画选中路径和互斥区候选，避免高亮遮挡封锁标记与方向箭头。
+  for (const g of segs) {
+    if (!g.selected && !g.candidate) continue
+    ctx.globalAlpha = g.alpha ?? 1
+    paintRoute(p, [g], g.selected ? MAP_COLORS.accent : MAP_COLORS.block, g.selected ? 3.5 : 3)
+  }
   // 封锁路径：中线红色虚线
   ctx.setLineDash([5, 4])
   ctx.strokeStyle = MAP_COLORS.locked
@@ -171,34 +263,54 @@ export function paintLanes(p: Painter, segs: LaneSeg[], directions: boolean) {
     ctx.stroke()
   }
   ctx.restore()
-  if (!directions) return
-  for (const g of segs) {
-    const len = Math.hypot(g.x2 - g.x1, g.y2 - g.y1)
-    if (len <= 70 / Math.min(1.4, p.zoom)) continue
-    const mx = (g.x1 + g.x2) / 2
-    const my = (g.y1 + g.y2) / 2
-    const color = g.locked ? MAP_COLORS.locked : MAP_COLORS.chevron
-    ctx.globalAlpha = g.alpha ?? 1
-    if (g.forward !== false) paintChevron(p, mx, my, Math.atan2(g.y2 - g.y1, g.x2 - g.x1), color)
-    if (g.reversible) paintChevron(p, mx, my, Math.atan2(g.y1 - g.y2, g.x1 - g.x2), color)
-    ctx.globalAlpha = 1
-  }
+  if (directions) for (const g of segs) paintLaneArrows(p, g)
 }
 
-export function paintChevron(p: Painter, x: number, y: number, ang: number, color: string) {
+function isActiveLane(g: LaneSeg) {
+  return g.hot || g.selected || g.candidate || g.preview || g.arrows === 'out'
+}
+
+export function paintLaneArrows(p: Painter, g: LaneSeg) {
+  if (g.arrows === 'none') return
+  const dx = g.x2 - g.x1
+  const dy = g.y2 - g.y1
+  // 用整段屏幕长度和图标尺寸判断空间。居中箭头距端点 1/2，双向各距 1/3。
+  const fullLength = Math.hypot(dx, dy) * (g.arrows === 'half' ? 2 : 1)
+  const spare = fullLength / p.k - (g.arrows ? 42 : 28)
+  if (spare < 0) return
+  // 留出端点所需空间后，在接下来的 8 像素内平滑淡入。交互时两侧同步显示。
+  const fade = g.revealPair || isActiveLane(g) ? 1 : Math.min(1, spare / 8)
+  if (fade === 0) return
+  const t = g.arrows === 'half' ? 1 / 3 : g.arrows === 'both' || g.arrows === 'out' ? 2 / 3 : 1 / 2
+  // 沿箭头本身描边，让细虚线和高亮路径上的箭头保持完整。
+  const color = g.locked ? MAP_COLORS.locked : g.preview ? MAP_COLORS.accent : MAP_COLORS.chevron
+  const outline = g.locked || g.preview ? MAP_COLORS.chevron :
+    g.selected ? MAP_COLORS.accent : g.candidate ? MAP_COLORS.block : undefined
+  p.ctx.globalAlpha = (g.alpha ?? 1) * fade * fade * (3 - 2 * fade)
+  paintChevron(p, g.x1 + dx * t, g.y1 + dy * t, Math.atan2(dy, dx), color, outline)
+  if (g.arrows === 'both') paintChevron(p, g.x2 - dx * t, g.y2 - dy * t, Math.atan2(-dy, -dx), color, outline)
+  p.ctx.globalAlpha = 1
+}
+
+function paintChevron(p: Painter, x: number, y: number, ang: number, color: string, outline?: string) {
   const { ctx } = p
   const s = 2.6 * p.k
   ctx.save()
   ctx.translate(x, y)
   ctx.rotate(ang)
-  ctx.strokeStyle = color
-  ctx.lineWidth = 1.6 * p.k
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
   ctx.beginPath()
   ctx.moveTo(-s * 0.7, -s)
   ctx.lineTo(s * 0.7, 0)
   ctx.lineTo(-s * 0.7, s)
+  if (outline) {
+    ctx.strokeStyle = outline
+    ctx.lineWidth = 3.2 * p.k
+    ctx.stroke()
+  }
+  ctx.strokeStyle = color
+  ctx.lineWidth = 1.6 * p.k
   ctx.stroke()
   ctx.restore()
 }

@@ -2,6 +2,7 @@
 import { computed, h, onActivated, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { bff, getToken, type DraftRef, type MapCheck, type MapIssue } from './api'
 import {
+  ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
   ChevronDown,
@@ -38,7 +39,11 @@ import {
 } from '@lucide/vue'
 import { useI18n } from '../i18n'
 import { NInputNumber, NPopover, NSelect, NSlider, NSwitch, NTooltip, useDialog, useMessage, type SelectOption } from 'naive-ui'
-import { distanceToSegment } from '../shared/mapPaint'
+import { pickLane } from '../shared/mapPaint'
+import {
+  coversDirection, directionPair, pathKind, pathsBetween, planLink, restoreTwoWayPaths, type KernelPath,
+} from '../shared/pathDirections'
+import PathPicker from '../shared/PathPicker.vue'
 import { createViewport, syncCanvasSize } from '../shared/mapViewport'
 import { friendlyError } from '../shared/errors'
 import { HttpError } from '../shared/http'
@@ -58,15 +63,9 @@ interface MPoint {
   layout?: { layerId?: number }
   [k: string]: unknown
 }
-interface MPath {
-  name: string
-  srcPointName: string
-  destPointName: string
-  maxVelocity?: number
-  maxReverseVelocity?: number
-  locked?: boolean
-  vehicleEnvelopes?: { envelopeKey: string; vertices: { x: number; y: number }[] }[]
-  layout?: { layerId?: number; connectionType?: string }
+interface MPath extends KernelPath {
+  vehicleEnvelopes?: { envelopeKey?: string; key?: string; vertices: { x: number; y: number }[] }[]
+  layout?: { layerId?: number; connectionType?: string; controlPoints?: { x: number; y: number }[] }
   [k: string]: unknown
 }
 interface MLocation {
@@ -266,10 +265,17 @@ function setObjectLayer(obj: LayerObject, id: number) {
   pushHistory()
   obj.layout = { ...(obj.layout ?? {}), layerId: id }
   currentLayer.value = id
+  pruneHiddenSelection()
   draw()
 }
 
 function pruneHiddenSelection() {
+  if (selectedPoints.value.size) {
+    selectedPoints.value = new Set(model.value?.points.filter((p) => selectedPoints.value.has(p.name) && editable(p)).map((p) => p.name))
+  }
+  if (blockSel.value.size) {
+    blockSel.value = new Set(model.value?.paths.filter((p) => blockSel.value.has(p.name) && editable(p)).map((p) => p.name))
+  }
   if (selected.value) {
     const p = model.value?.points.find((x) => x.name === selected.value)
     if (p && (!isLayerVisible(layerOf(p)) || isLayerLocked(layerOf(p)))) selected.value = null
@@ -346,7 +352,7 @@ const model = ref<MModel | null>(null)
 const pointsByName = computed(() => new Map((model.value?.points ?? []).map((point) => [point.name, point])))
 type Tool = 'select' | 'link' | 'add' | 'addloc' | 'envelope'
 const tool = ref<Tool>('select')
-let linkFrom: string | null = null
+const linkBoth = ref(false)
 let envelopePath: string | null = null
 const envelopeVertices = ref<{ x: number; y: number }[]>([])
 
@@ -589,6 +595,18 @@ const selectedPoint = computed(() =>
 const selectedPathObj = computed(() =>
   model.value?.paths.find((p) => p.name === selectedPath.value) ?? null,
 )
+function editable(obj: LayerObject) {
+  return isLayerVisible(layerOf(obj)) && !isLayerLocked(layerOf(obj))
+}
+const parallelPaths = computed(() => {
+  const p = selectedPathObj.value
+  return p && model.value ? pathsBetween(model.value.paths, p.srcPointName, p.destPointName) : []
+})
+const pathChoices = computed(() => tool.value === 'envelope' ? [] : parallelPaths.value.filter(editable))
+const pathPair = computed(() => directionPair(pathChoices.value, model.value?.points ?? []))
+const selectedBlock = computed(() =>
+  model.value?.blocks?.find((block) => selectedPath.value && block.memberNames.includes(selectedPath.value)),
+)
 const selectedLocObj = computed(() =>
   model.value?.locations.find((l) => l.name === selectedLoc.value) ?? null,
 )
@@ -649,7 +667,7 @@ const reversible = computed({
   get: () => (selectedPathObj.value?.maxReverseVelocity ?? 0) > 0,
   set: (on: boolean) => {
     const p = selectedPathObj.value
-    if (!p) return
+    if (!p || p.returnPathName) return
     if (!on && p.maxVelocity === 0) {
       message.warning(t('editor.invalidNumber'))
       return
@@ -661,14 +679,15 @@ const reversible = computed({
 })
 function reversePath() {
   const p = selectedPathObj.value
-  if (!p || !model.value) return
-  const name = `${p.destPointName} --- ${p.srcPointName}`
-  if (model.value.paths.some((x) => x.name === name)) {
+  if (!p || p.returnPathName || !model.value) return
+  if (model.value.paths.some((x) => x !== p && coversDirection(x, p.destPointName, p.srcPointName))) {
     message.info(t('editor.reversePathExists'))
     return
   }
+  const name = nextPathName(usedNames(model.value), p.destPointName, p.srcPointName)
   pushHistory()
   ;[p.srcPointName, p.destPointName] = [p.destPointName, p.srcPointName]
+  p.layout?.controlPoints?.reverse()
   for (const b of model.value.blocks ?? []) {
     b.memberNames = b.memberNames.map((n) => (n === p.name ? name : n))
   }
@@ -712,9 +731,7 @@ const TOOLS = [
 const toolHint = computed(() => {
   if (calibrating.value) return calHint.value
   if (tool.value === 'link') {
-    return linkFromName.value
-      ? t('editor.linkFrom', { name: linkFromName.value })
-      : t('editor.linkPickStart')
+    return t(linkFromName.value ? 'editor.linkEnd' : 'editor.linkPickStart')
   }
   if (tool.value === 'add') return t('editor.toolAddHint')
   if (tool.value === 'addloc') return t('editor.toolAddLocHint')
@@ -735,22 +752,30 @@ function pushHistory() {
 /** 撤销历史只对当前地图有意义；切图时必须清空，避免把上一张图恢复进来。 */
 function resetHistory() {
   history.splice(0, history.length)
+  selected.value = selectedPath.value = selectedLoc.value = null
+  selectedPoints.value = new Set()
+  blockSel.value = new Set()
+  setTool('select')
 }
 
 /** 删除/反转路径后同步 Block 成员，避免留下 P5 悬空引用。 */
 function removePathsFromBlocks(pathNames: Set<string>) {
-  if (!model.value?.blocks?.length || !pathNames.size) return
+  if (!model.value || !pathNames.size) return
+  blockSel.value = new Set([...blockSel.value].filter((n) => !pathNames.has(n)))
+  if (!model.value.blocks?.length) return
   const next = model.value.blocks
     .map((b) => ({ ...b, memberNames: b.memberNames.filter((n) => !pathNames.has(n)) }))
     .filter((b) => b.memberNames.length > 0)
   model.value.blocks = next
-  blockSel.value = new Set([...blockSel.value].filter((n) => !pathNames.has(n)))
 }
 
 function undo() {
   const prev = history.pop()
   if (prev) {
     model.value = JSON.parse(prev) as MModel
+    linkFromName.value = null
+    if (!selectedPathObj.value) selectedPath.value = null
+    blockSel.value = new Set()
     draw()
     msg.value = ''
   }
@@ -850,6 +875,7 @@ function paint() {
     blockSel: blockSel.value,
     hover: hover.value,
     linkFrom: tool.value === 'link' ? linkFromName.value : null,
+    linkBoth: linkBoth.value,
     cursor: cursor.value,
     ghost: tool.value === 'add' ? 'point' : tool.value === 'addloc' ? 'location' : null,
     envelopePath,
@@ -880,8 +906,8 @@ function hitTest(px: number, py: number): string | null {
   if (!model.value) return null
   let best: string | null = null
   let bestD = 11 * (vp?.k ?? 1)
-  for (const p of model.value.points) {
-    if (!isLayerVisible(layerOf(p)) || isLayerLocked(layerOf(p))) continue
+  for (const p of toRaw(model.value).points) {
+    if (!editable(p)) continue
     const dx = sx(p.position.x) - px
     const dy = sy(p.position.y) - py
     const d = Math.hypot(dx, dy)
@@ -895,28 +921,21 @@ function hitTest(px: number, py: number): string | null {
 
 function hitPath(px: number, py: number): string | null {
   if (!model.value) return null
-  let best: string | null = null
-  let bestD = 7
-  for (const p of model.value.paths) {
-    if (!isLayerVisible(layerOf(p)) || isLayerLocked(layerOf(p))) continue // 隐藏/锁定图层不可选
-    const a = pointsByName.value.get(p.srcPointName)
-    const b = pointsByName.value.get(p.destPointName)
-    if (!a || !b) continue
-    const d = distanceToSegment(px, py, sx(a.position.x), sy(a.position.y), sx(b.position.x), sy(b.position.y))
-    if (d < bestD) {
-      best = p.name
-      bestD = d
-    }
-  }
-  return best
+  const points = pointsByName.value
+  return pickLane(px, py, toRaw(model.value).paths, (p) => {
+    if (!editable(p)) return null
+    const a = toRaw(points.get(p.srcPointName))?.position
+    const b = toRaw(points.get(p.destPointName))?.position
+    return a && b ? { x1: sx(a.x), y1: sy(a.y), x2: sx(b.x), y2: sy(b.y) } : null
+  })
 }
 
 function hitLoc(px: number, py: number): string | null {
   if (!model.value) return null
   let best: string | null = null
   let bestD = 14 * (vp?.k ?? 1)
-  for (const l of model.value.locations) {
-    if (!isLayerVisible(layerOf(l)) || isLayerLocked(layerOf(l))) continue
+  for (const l of toRaw(model.value).locations) {
+    if (!editable(l)) continue
     const pos = locationDisplayPos(l)
     const d = Math.hypot(sx(pos.x) - px, sy(pos.y) - py)
     if (d < bestD) {
@@ -949,6 +968,13 @@ function addLink() {
 }
 
 function selectPointByName(pointName: string) {
+  const point = pointsByName.value.get(pointName)
+  if (!point) return
+  if (!editable(point)) {
+    message.info(t('editor.issueLayerUnavailable', { name: layerLabel(ensureLayer(layerOf(point))) }))
+    return
+  }
+  selectedPoints.value = new Set()
   selected.value = pointName
   selectedLoc.value = null
   selectedPath.value = null
@@ -972,6 +998,88 @@ function deleteLocation() {
   selectedLoc.value = null
   msg.value = ''
   draw()
+}
+
+// 回程在草稿中没有独立记录，名称仍需在整个模型中保留。
+function usedNames(model: MModel) {
+  const m = toRaw(model)
+  const names = new Set([m.points, m.paths, m.locations, m.locationTypes, m.blocks, m.vehicles]
+    .flatMap((items) => items?.map((item) => item.name) ?? []))
+  for (const path of m.paths) if (path.returnPathName) names.add(path.returnPathName)
+  return names
+}
+
+function nextPathName(names: Set<string>, from: string, to: string) {
+  const base = `${from} --- ${to}`
+  let name = base
+  for (let suffix = 2; names.has(name); suffix++) name = `${base} (${suffix})`
+  names.add(name)
+  return name
+}
+
+function setTwoWay(p: MPath, enabled: boolean) {
+  const m = model.value
+  if (!m || !editable(p) || !!p.returnPathName === enabled) return
+  function apply() {
+    if (!m || m !== model.value || !m.paths.includes(p) || !editable(p)) return
+    pushHistory()
+    if (enabled) {
+      p.maxVelocity ??= 1000
+      p.returnPathName = nextPathName(usedNames(m), p.destPointName, p.srcPointName)
+    } else {
+      delete p.returnPathName
+    }
+    draw()
+  }
+  if (enabled && (p.properties?.length || p.peripheralOperations?.length)) {
+    dialog.warning({
+      title: t('editor.pathPropertiesTitle'),
+      content: t('editor.pathPropertiesNote', { from: p.srcPointName, to: p.destPointName }),
+      positiveText: t('editor.twoWayTravel'),
+      negativeText: t('common.cancel'),
+      onPositiveClick: apply,
+    })
+  } else apply()
+}
+
+function connectPoints(from: string, to: string) {
+  const m = model.value
+  const start = pointsByName.value.get(from)
+  const end = pointsByName.value.get(to)
+  if (!m || !start || !end || !editable(start) || !editable(end)) return
+  const layerId = currentLayer.value
+  if (!isLayerVisible(layerId) || isLayerLocked(layerId)) {
+    message.warning(t('editor.linkLayerUnavailable'))
+    return
+  }
+
+  const plan = planLink(m.paths, from, to, linkBoth.value)
+  if (plan.action !== 'create') {
+    const { match } = plan
+    if (!editable(match)) {
+      message.info(t('editor.issueLayerUnavailable', { name: layerLabel(ensureLayer(layerOf(match))) }))
+      return
+    }
+    selectedPath.value = match.name
+    if (plan.action === 'multiple') message.info(t('editor.pathsIndependent'))
+    else if (plan.action === 'reverse') message.info(t(match.maxVelocity === 0 ? 'editor.pathReverseOnly' : 'editor.pathUsesReverse'))
+    else if (plan.action === 'upgrade') setTwoWay(match, true)
+    else message.info(t('editor.pathAlreadyExists'))
+    return
+  }
+
+  const names = usedNames(m)
+  const path: MPath = {
+    name: nextPathName(names, from, to),
+    srcPointName: from, destPointName: to,
+    maxVelocity: 1000, maxReverseVelocity: 0,
+    layout: { layerId, connectionType: 'DIRECT' },
+  }
+  if (linkBoth.value) path.returnPathName = nextPathName(names, to, from)
+  pushHistory()
+  m.paths.push(path)
+  selectedPath.value = path.name
+  msg.value = ''
 }
 
 function onDown(e: MouseEvent) {
@@ -999,6 +1107,8 @@ function onDown(e: MouseEvent) {
       if (pathHit) {
         envelopePath = pathHit
         envelopeVertices.value = []
+        selected.value = selectedLoc.value = null
+        selectedPoints.value = new Set()
         selectedPath.value = pathHit
         msg.value = t('editor.envelopePlacing')
         draw()
@@ -1067,44 +1177,19 @@ function onDown(e: MouseEvent) {
   }
 
   if (tool.value === 'link') {
-    if (hit) {
-      if (!linkFrom) {
-        linkFrom = hit
-        linkFromName.value = hit
-        selected.value = hit
-      } else if (linkFrom !== hit && model.value) {
-        const name = `${linkFrom} --- ${hit}`
-        if (!model.value.paths.some((p) => p.name === name)) {
-          pushHistory()
-          model.value.paths.push({
-            name,
-            srcPointName: linkFrom,
-            destPointName: hit,
-            maxVelocity: 1000,
-            maxReverseVelocity: 0,
-            layout: { layerId: currentLayer.value, connectionType: 'DIRECT' },
-          })
-          msg.value = ''
-          selected.value = null
-          selectedLoc.value = null
-          selectedPoints.value = new Set()
-          selectedPath.value = name
-        } else {
-          message.info(t('editor.pathAlreadyExists'))
-          selected.value = null
-          selectedLoc.value = null
-          selectedPoints.value = new Set()
-          selectedPath.value = name
-        }
-        linkFrom = null
-        linkFromName.value = null
-        draw()
-      }
-    } else {
-      linkFrom = null
+    const from = linkFromName.value
+    selected.value = null
+    selectedPath.value = null
+    selectedLoc.value = null
+    selectedPoints.value = new Set()
+    if (hit && from && hit !== from) {
+      connectPoints(from, hit)
       linkFromName.value = null
-      draw()
+    } else {
+      linkFromName.value = hit
+      selected.value = hit
     }
+    draw()
     return
   }
 
@@ -1156,7 +1241,9 @@ function onDown(e: MouseEvent) {
     const pathHit = hitLoc(px, py) ? null : hitPath(px, py)
     if (pathHit) {
       selectedLoc.value = null
+      selectedPoints.value = new Set()
       if (e.shiftKey || e.ctrlKey) {
+        selectedPath.value = null
         const next = new Set(blockSel.value)
         if (next.has(pathHit)) next.delete(pathHit)
         else next.add(pathHit)
@@ -1437,7 +1524,7 @@ function onUp() {
     const inside = model.value.points.filter(
       (p) =>
         p.position.x >= minX && p.position.x <= maxX &&
-        p.position.y >= minY && p.position.y <= maxY,
+        p.position.y >= minY && p.position.y <= maxY && editable(p),
     )
     if (inside.length === 1) {
       selected.value = inside[0].name
@@ -1594,7 +1681,7 @@ async function createNewMap() {
       const tpl = templateMap.value
       if (!tpl) throw new Error(t('editor.templateMissing'))
       const td = await bff.getDraft(tpl.id)
-      model.value = structuredClone(td.payload) as MModel
+      model.value = restoreTwoWayPaths(structuredClone(td.payload) as MModel)
       model.value.name = name
       meta = structuredClone(td.editor_meta ?? {})
       applyLayerMeta(meta.layers as { current?: number; items?: LayerState[] } | undefined)
@@ -1603,7 +1690,7 @@ async function createNewMap() {
     } else {
       const km = await bff.kernelModel() as MModel
       km.name = name
-      model.value = km
+      model.value = restoreTwoWayPaths(km)
       fit()
     }
     syncLayers()
@@ -1692,6 +1779,8 @@ async function openMap() {
   try {
     const d = await bff.getDraft(mapSel.value)
     resetHistory()
+    layers.value = []
+    currentLayer.value = 0
     mapId.value = mapSel.value
     setDraftBase(d)
     const payload = d.payload as MModel | Record<string, never>
@@ -1710,7 +1799,7 @@ async function openMap() {
       markClean(null)
       message.warning(t('editor.draftEmpty'))
     } else {
-      model.value = payload as MModel
+      model.value = restoreTwoWayPaths(payload as MModel)
       syncLayers()
       const meta = d.editor_meta as {
         basemap?: Basemap
@@ -1963,7 +2052,10 @@ type IssueTarget =
 const issueTargets = computed(() => {
   const objects = new Map<string, IssueTarget>()
   for (const item of model.value?.points ?? []) objects.set(item.name, { kind: 'point', item })
-  for (const item of model.value?.paths ?? []) objects.set(item.name, { kind: 'path', item })
+  for (const item of model.value?.paths ?? []) {
+    objects.set(item.name, { kind: 'path', item })
+    if (item.returnPathName) objects.set(item.returnPathName, { kind: 'path', item })
+  }
   for (const item of model.value?.locations ?? []) objects.set(item.name, { kind: 'location', item })
   return objects
 })
@@ -2032,7 +2124,7 @@ function updateDiff(draft: MModel, km: MModel) {
   const changed = draft.paths.filter((p) => {
     const kp = kPaths.get(p.name)
     return kp && (kp.srcPointName !== p.srcPointName || kp.destPointName !== p.destPointName ||
-      !!kp.locked !== !!p.locked || (kp.maxVelocity ?? 1000) !== (p.maxVelocity ?? 1000) ||
+      kp.returnPathName !== p.returnPathName || !!kp.locked !== !!p.locked || (kp.maxVelocity ?? 1000) !== (p.maxVelocity ?? 1000) ||
       (kp.maxReverseVelocity ?? 0) !== (p.maxReverseVelocity ?? 0))
   })
   if (changed.length) lines.push(t('editor.diffPathsChanged', { n: changed.length }))
@@ -2063,7 +2155,7 @@ async function showCheck(mode: CheckMode) {
       }
       preview = { map, base: draftBase }
     }
-    if (km) updateDiff(draft, km)
+    if (km) updateDiff(draft, restoreTwoWayPaths(km))
     else {
       diffLines.value = [t('editor.diffUnavailable')]
       diffRemoved.value = 0
@@ -2209,6 +2301,7 @@ function onKey(e: KeyboardEvent) {
   const target = e.target as HTMLElement | null
   if (target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return
   if (!props.active) return
+  if (e.key === ' ' && target?.closest('button')) return
   if (e.key === ' ' && !spaceDown) {
     spaceDown = true
     canvasEl.value?.classList.add('pan')
@@ -2251,11 +2344,7 @@ function onKey(e: KeyboardEvent) {
     e.preventDefault()
     undo()
   } else if (e.key === 'Escape') {
-    tool.value = 'select'
-    linkFrom = null
-    linkFromName.value = null
-    envelopePath = null
-    envelopeVertices.value = []
+    setTool('select')
     blockSel.value = new Set()
     selectedPoints.value = new Set()
     marquee.value = null
@@ -2271,13 +2360,11 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 function setTool(next: Tool) {
+  if (next !== 'link') linkBoth.value = false
   tool.value = next
-  linkFrom = null
   linkFromName.value = null
-  if (next === 'envelope') {
-    envelopePath = null
-    envelopeVertices.value = []
-  }
+  envelopePath = null
+  envelopeVertices.value = []
   draw()
 }
 
@@ -2355,7 +2442,7 @@ watch([model, basemap, layers, currentLayer], () => {
   scheduleAutoSave()
 }, { deep: true })
 
-watch(selected, draw)
+watch([selected, linkBoth], draw)
 watch([selected, selectedPath, selectedLoc], ([a, b, c]) => {
   if (a || b || c) sideTab.value = 'props'
 })
@@ -2583,6 +2670,14 @@ watch(
             <button class="primary small" :disabled="envelopeVertices.length < 3" @click="finishEnvelope">{{ t('editor.finish') }}</button>
           </template>
           <template v-else>
+            <div v-if="tool === 'link'" class="segmented link-mode" role="group" :aria-label="t('editor.link')">
+              <button :class="{ active: !linkBoth }" :aria-pressed="!linkBoth" @click="linkBoth = false">
+                <ArrowRight :size="14" aria-hidden="true" />{{ t('editor.oneway') }}
+              </button>
+              <button :class="{ active: linkBoth }" :aria-pressed="linkBoth" :title="t('editor.linkBothHint')" @click="linkBoth = true">
+                <ArrowLeftRight :size="14" aria-hidden="true" />{{ t('editor.bidirectional') }}
+              </button>
+            </div>
             <span>{{ toolHint }}</span>
             <button v-if="tool !== 'select'" class="ghost small" @click="setTool('select')">{{ t('editor.finish') }} <kbd>Esc</kbd></button>
           </template>
@@ -2666,22 +2761,36 @@ watch(
 
           <template v-else-if="selectedPathObj">
             <div class="obj-head">
-              <span class="obj-icon path"><ArrowRight :size="18" :stroke-width="1.75" /></span>
+              <span class="obj-icon path"><component :is="selectedPathObj.maxVelocity === 0 ? ArrowLeft : pathPair || selectedPathObj.returnPathName || reversible ? ArrowLeftRight : ArrowRight" :size="18" :stroke-width="1.75" /></span>
               <div class="obj-title">
                 <h3>{{ t('editor.path') }}</h3>
-                <span class="obj-kind">{{ t(reversible ? 'editor.bidirectional' : 'editor.oneway') }}{{ selectedPathObj.locked ? ' · ' + t('editor.locked') : '' }}</span>
+                <span class="obj-kind">{{ t(pathKind(selectedPathObj, !!pathPair)) }}{{ selectedPathObj.locked ? ' · ' + t('editor.locked') : '' }}</span>
               </div>
             </div>
-            <div class="path-ends">
-              <button class="chip mono" @click="selectPointByName(selectedPathObj.srcPointName)">{{ selectedPathObj.srcPointName }}</button>
-              <ArrowRight :size="14" :stroke-width="2" class="muted" />
-              <button class="chip mono" @click="selectPointByName(selectedPathObj.destPointName)">{{ selectedPathObj.destPointName }}</button>
-              <NTooltip>
+            <PathPicker :paths="pathChoices" :selected="selectedPathObj" :pair="pathPair"
+              @pick="selectedPath = $event; draw()" @point="selectPointByName">
+              <NTooltip v-if="!selectedPathObj.returnPathName">
                 <template #trigger>
                   <button class="ghost icon-btn" :aria-label="t('editor.reverseDirection')" @click="reversePath"><ArrowLeftRight :size="15" :stroke-width="1.75" /></button>
                 </template>
                 {{ t('editor.reverseDirection') }}
               </NTooltip>
+            </PathPicker>
+            <div v-if="!reversible && selectedPathObj.maxVelocity !== 0 && parallelPaths.length === 1" class="field">
+              <span class="field-label">{{ t('editor.pathDirection') }}</span>
+              <div class="segmented full" role="group" :aria-label="t('editor.pathDirection')">
+                <button :class="{ active: !selectedPathObj.returnPathName }" :aria-pressed="!selectedPathObj.returnPathName"
+                  @click="setTwoWay(selectedPathObj!, false)">
+                  {{ t('editor.oneway') }}
+                </button>
+                <button :class="{ active: !!selectedPathObj.returnPathName }" :aria-pressed="!!selectedPathObj.returnPathName"
+                  :title="t('editor.linkBothHint')" @click="setTwoWay(selectedPathObj!, true)">
+                  {{ t('editor.bidirectional') }}
+                </button>
+              </div>
+              <small v-if="selectedPathObj.returnPathName" class="muted path-note">
+                {{ selectedBlock ? t('monitor.blocks') + colon + selectedBlock.name : t('editor.aisleHint') }}
+              </small>
             </div>
             <div v-if="editorMode === 'advanced'" class="field">
               <span class="field-label">{{ t('editor.layer') }}</span>
@@ -2693,10 +2802,10 @@ watch(
               />
             </div>
             <div class="field">
-              <span class="field-label">{{ t('editor.speedLimit') }} <small>m/s</small></span>
+              <span class="field-label">{{ t(selectedPathObj.returnPathName ? 'monitor.speedLimit' : 'editor.speedLimit') }} <small>m/s</small></span>
               <input :value="mm(selectedPathObj.maxVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxVelocity', $event)" />
             </div>
-            <div class="switch-field" @click="reversible = !reversible">
+            <div v-if="!selectedPathObj.returnPathName && (reversible || editorMode === 'advanced')" class="switch-field" @click="reversible = !reversible">
               <span><b>{{ t('editor.allowReverse') }}</b><small>{{ t('editor.allowReverseHint') }}</small></span>
               <NSwitch :value="reversible" size="small" @click.stop @update:value="(v: boolean) => (reversible = v)" />
             </div>
@@ -2705,20 +2814,20 @@ watch(
               <input :value="mm(selectedPathObj.maxReverseVelocity)" type="number" step="0.001" min="0" @change="setMm(selectedPathObj, 'maxReverseVelocity', $event)" />
             </div>
             <div class="switch-field" @click="pushHistory(); selectedPathObj!.locked = !selectedPathObj!.locked; draw()">
-              <span><b>{{ t('editor.lockPath') }}</b><small>{{ t('editor.lockPathHint') }}</small></span>
+              <span><b>{{ t(pathPair ? 'editor.lockDirection' : 'editor.lockPath') }}</b><small>{{ t(pathPair ? 'editor.lockDirectionHint' : 'editor.lockPathHint') }}</small></span>
               <NSwitch :value="!!selectedPathObj.locked" size="small" @click.stop @update:value="(v: boolean) => { pushHistory(); selectedPathObj!.locked = v; draw() }" />
             </div>
             <div v-if="editorMode === 'advanced' && (selectedPathObj.vehicleEnvelopes ?? []).length" class="field">
               <span class="field-label">{{ t('editor.vehicleEnvelope') }}</span>
-              <div v-for="(env, i) in selectedPathObj.vehicleEnvelopes ?? []" :key="env.envelopeKey" class="row-card">
+              <div v-for="(env, i) in selectedPathObj.vehicleEnvelopes ?? []" :key="env.envelopeKey ?? env.key" class="row-card">
                 <Hexagon :size="14" :stroke-width="1.75" class="muted" />
-                <span class="grow mono">{{ env.envelopeKey }}</span>
+                <span class="grow mono">{{ env.envelopeKey ?? env.key }}</span>
                 <small class="muted">{{ t('editor.vertexCount', { n: env.vertices.length }) }}</small>
                 <button class="ghost icon-btn" :aria-label="t('editor.deleteEnvelope')" @click="deleteEnvelope(selectedPathObj.name, i)"><X :size="14" :stroke-width="1.75" /></button>
               </div>
             </div>
             <div class="obj-actions">
-              <button class="danger" @click="deleteSelectedPath"><Trash2 :size="15" :stroke-width="1.75" />{{ t('editor.deletePath') }}<kbd>Del</kbd></button>
+              <button class="danger" @click="deleteSelectedPath"><Trash2 :size="15" :stroke-width="1.75" />{{ t(pathPair ? 'editor.deleteDirection' : 'editor.deletePath') }}<kbd>Del</kbd></button>
             </div>
           </template>
 
@@ -3050,6 +3159,7 @@ kbd {
   min-height: 0;
 }
 .stage {
+  container-type: inline-size;
   position: relative;
   flex: 1;
   min-width: 0;
@@ -3140,6 +3250,51 @@ kbd {
   box-shadow: var(--shadow-float);
   font-size: 13px;
   white-space: nowrap;
+}
+.hint-bar:has(.link-mode) {
+  width: max-content;
+  padding-left: 5px;
+}
+.link-mode {
+  flex: none;
+  background: rgba(255, 255, 255, 0.12);
+}
+.link-mode button {
+  gap: 5px;
+  padding: 0 9px;
+}
+.link-mode button:not(.active) {
+  color: rgba(255, 255, 255, 0.85);
+}
+.link-mode button:not(.active):hover {
+  color: white;
+  background: rgba(255, 255, 255, 0.08);
+}
+@container (max-width: 540px) {
+  .hint-bar:has(.link-mode) {
+    gap: 6px;
+    max-width: calc(100% - 140px);
+  }
+  .link-mode button {
+    padding: 0 7px;
+  }
+  .hint-bar:has(.link-mode) kbd {
+    display: none;
+  }
+}
+@container (max-width: 445px) {
+  .link-mode svg {
+    display: none;
+  }
+}
+@container (max-width: 395px) {
+  .hint-bar:has(.link-mode) {
+    max-width: calc(100% - 88px);
+    left: calc(50% + 26px);
+  }
+  .hint-bar:has(.link-mode) > span {
+    display: none;
+  }
 }
 .hint-bar > span {
   overflow: hidden;
@@ -3404,6 +3559,11 @@ kbd {
 .field > input {
   width: 100%;
 }
+.path-note {
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .segmented.full {
   display: flex;
 }
@@ -3472,9 +3632,6 @@ kbd {
   color: var(--muted);
 }
 .path-ends {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   margin-bottom: 18px;
 }
 .chips {

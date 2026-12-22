@@ -6,7 +6,6 @@ import { ACTIVE_ORDER_STATES, BLOCK_CONFIRM_MS, findNextBlockedStep, remainingSt
 import { LOCATION_KIND_COLOR, locationKind, VEHICLE_STATUS, vehicleStatus } from '../shared/vehicleStatus'
 import {
   circleRect,
-  distanceToSegment,
   MAP_COLORS,
   paintBlocks,
   paintDots,
@@ -20,7 +19,8 @@ import {
   paintRoute,
   paintStopBadge,
   paintVehicle,
-  type LaneSeg,
+  pickLane,
+  projectLanes,
   type Painter,
   type Seg,
 } from '../shared/mapPaint'
@@ -142,18 +142,14 @@ export function createRenderer(canvas: HTMLCanvasElement) {
       )
     }
 
-    const lanes: LaneSeg[] = []
-    for (const path of model.paths) {
+    const lanes = projectLanes(model.paths, (path) => {
       const g = segOf(path.srcPointName, path.destPointName)
-      if (!g) continue
-      lanes.push({
+      return g && {
         ...g,
-        locked: !!path.locked,
         hot: hover?.kind === 'path' && hover.name === path.name,
-        forward: (path.maxVelocity ?? 1) > 0,
-        reversible: (path.maxReverseVelocity ?? 0) > 0,
-      })
-    }
+        selected: selection?.kind === 'path' && selection.name === path.name,
+      }
+    })
     paintLanes(p, lanes, layers.directions)
 
     for (const loc of model.locations) {
@@ -193,7 +189,7 @@ export function createRenderer(canvas: HTMLCanvasElement) {
     if (!model || !vp.ready) return
     const key = JSON.stringify([
       canvas.width, canvas.height, w, h, vp.sx(0), vp.sy(0), vp.pxPerUnit(), vp.zoom, layers,
-      selection?.kind === 'point' ? selection.name : null,
+      selection?.kind === 'point' || selection?.kind === 'path' ? selection : null,
       hover?.kind === 'point' || hover?.kind === 'path' ? hover : null,
     ])
     if (key !== networkKey) {
@@ -202,11 +198,11 @@ export function createRenderer(canvas: HTMLCanvasElement) {
       const background = network.getContext('2d')!
       background.setTransform(ctx.getTransform())
       networkLabels = []
-      paintNetwork({ ctx: background, k: vp.k, zoom: vp.zoom, labels: networkLabels }, model, w, h)
+      paintNetwork({ ctx: background, k: vp.k, labels: networkLabels }, model, w, h)
       networkKey = key
     }
     ctx.drawImage(network, 0, 0, w, h)
-    const p: Painter = { ctx, k: vp.k, zoom: vp.zoom, labels: [...networkLabels], obstacles: [] }
+    const p: Painter = { ctx, k: vp.k, labels: [...networkLabels], obstacles: [] }
     // 一次只高亮一条路线：正在预览派车或让行时，先收起选中车辆原来的路线
     if (!previewRoute && !yieldPick) drawActiveRoute(p)
     if (previewRoute && previewRoute.points.length > 1) {
@@ -294,12 +290,6 @@ export function createRenderer(canvas: HTMLCanvasElement) {
       }
     }
 
-    if (selection?.kind === 'path') {
-      const path = pathsByName.get(selection.name)
-      const g = path ? segOf(path.srcPointName, path.destPointName) : null
-      if (g) paintRoute(p, [g], MAP_COLORS.accent, 3)
-    }
-
     paintLabels(p)
   }
 
@@ -377,14 +367,8 @@ export function createRenderer(canvas: HTMLCanvasElement) {
     }
     for (const loc of model.locations) if (near(loc.position, 14)) return { kind: 'location', name: loc.name }
     for (const pt of model.points) if (near(pt.position, 8)) return { kind: 'point', name: pt.name }
-    let best: { name: string; d: number } | null = null
-    for (const path of model.paths) {
-      const g = segOf(path.srcPointName, path.destPointName)
-      if (!g) continue
-      const d = distanceToSegment(px, py, g.x1, g.y1, g.x2, g.y2)
-      if (d <= 7 && (!best || d < best.d)) best = { name: path.name, d }
-    }
-    return best ? { kind: 'path', name: best.name } : null
+    const name = pickLane(px, py, model.paths, (path) => segOf(path.srcPointName, path.destPointName))
+    return name ? { kind: 'path', name } : null
   }
 
   function vehiclePos(v: VehicleState): Triple | null {

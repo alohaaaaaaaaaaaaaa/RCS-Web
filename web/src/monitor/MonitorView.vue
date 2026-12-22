@@ -4,6 +4,7 @@ import { NDropdown, NPopover, NSwitch, NTooltip, useDialog, useMessage, type Dro
 import { h } from 'vue'
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
   BatteryLow,
   Clock,
@@ -34,6 +35,8 @@ import { HttpError } from '../shared/http'
 import { friendlyError } from '../shared/errors'
 import DispatchBar from '../shared/DispatchBar.vue'
 import { formatDistance, routeLength } from '../shared/routing'
+import { directionPair, pathKind, pathLabel, pathsBetween, restoreTwoWayPaths } from '../shared/pathDirections'
+import PathPicker from '../shared/PathPicker.vue'
 import {
   canDispatch,
   integrationLabel,
@@ -470,12 +473,25 @@ function locationsForPoint(pointName: string): PlantModelLocation[] {
     l.links.some((link) => link.pointName === pointName),
   )
 }
-function pathsFromPoint(pointName: string) {
-  return (plantModel.value?.paths ?? []).filter((p) => p.srcPointName === pointName)
-}
-function pathsToPoint(pointName: string) {
-  return (plantModel.value?.paths ?? []).filter((p) => p.destPointName === pointName)
-}
+const pathChoices = computed(() => {
+  const p = pickedPath.value
+  return p && plantModel.value ? pathsBetween(plantModel.value.paths, p.srcPointName, p.destPointName) : []
+})
+const pathPair = computed(() => directionPair(pathChoices.value, plantModel.value?.points ?? []))
+const pathIcon = computed(() => {
+  const path = pickedPath.value
+  if (path?.maxVelocity === 0) return ArrowLeft
+  if (pathPair.value || path?.returnPathName || (path?.maxReverseVelocity ?? 0) > 0) return ArrowLeftRight
+  return ArrowRight
+})
+const pointConnections = computed(() => {
+  const graph = topology.value?.graph
+  const name = pickedPoint.value?.name
+  if (!graph || !name) return { out: 0, in: 0 }
+  let incoming = 0
+  for (const neighbors of graph.values()) if (neighbors.has(name)) incoming++
+  return { out: graph.get(name)?.size ?? 0, in: incoming }
+})
 function vehiclesAtLocation(loc: PlantModelLocation): VehicleState[] {
   const points = new Set(loc.links.map((l) => l.pointName))
   return vehicles.filter((v) => v.currentPosition && points.has(v.currentPosition))
@@ -876,7 +892,7 @@ function hoverText(sel: MapSelection): { text: string; sub?: string } {
   }
   if (sel.kind === 'path') {
     const p = plantModel.value?.paths.find((item) => item.name === sel.name)
-    return { text: p ? `${p.srcPointName} → ${p.destPointName}` : sel.name, sub: t('monitor.path') }
+    return { text: p ? pathLabel(p) : sel.name, sub: t(p?.locked ? 'monitor.locked' : 'monitor.path') }
   }
   if (yielding.value && sel.kind === 'point') return { text: sel.name, sub: t('monitor.clickYieldPoint') }
   if (sel.kind === 'location') {
@@ -1112,7 +1128,7 @@ async function connectSse() {
 }
 
 async function loadSnapshot(source: EventSource, signal: AbortSignal) {
-  const [ver, model, vs, os, ledger] = await Promise.all([
+  const [ver, snapshot, vs, os, ledger] = await Promise.all([
     api.version(signal).catch(() => null),
     api.plantModel(signal),
     api.vehicles(signal),
@@ -1122,6 +1138,7 @@ async function loadSnapshot(source: EventSource, signal: AbortSignal) {
   if (es !== source) return
   clearSelection() // 离线时操作的仍是旧地图，必须在新快照上重新选目标
   if (ver) kernelVer.value = ver.baselineVersion
+  const model = restoreTwoWayPaths(snapshot)
   plantModel.value = model
   locations.value = dispatchableLocations(model.locations, model.locationTypes)
   renderer?.setModel(model)
@@ -1738,28 +1755,24 @@ onBeforeUnmount(() => {
                   <span v-if="!locationsForPoint(pickedPoint.name).length" class="muted">{{ t('common.none') }}</span>
                 </dd>
               </div>
-              <div><dt>{{ t('monitor.connections') }}</dt><dd>{{ t('monitor.connectionsText', { out: pathsFromPoint(pickedPoint.name).length, in: pathsToPoint(pickedPoint.name).length }) }}</dd></div>
+              <div><dt>{{ t('monitor.connections') }}</dt><dd>{{ t('monitor.connectionsText', pointConnections) }}</dd></div>
               <div><dt>{{ t('monitor.coordinates') }}</dt><dd class="mono">{{ fmtPos(pickedPoint.position) }}</dd></div>
             </dl>
           </div>
 
           <div v-else-if="pickedPath" class="detail">
             <div class="d-head">
-              <span class="d-icon"><ArrowRight :size="20" :stroke-width="1.75" /></span>
+              <span class="d-icon"><component :is="pathIcon" :size="20" :stroke-width="1.75" /></span>
               <div class="d-title">
                 <h3>{{ t('monitor.path') }}</h3>
-                <span class="tag" :class="{ err: pickedPath.locked }">{{ pickedPath.locked ? t('monitor.locked') : pickedPath.maxVelocity === 0 ? t('monitor.reverseOnly') : (pickedPath.maxReverseVelocity ?? 0) > 0 ? t('monitor.bidirectional') : t('monitor.oneway') }}</span>
+                <span class="tag" :class="{ err: pickedPath.locked }">{{ pickedPath.locked ? t('monitor.locked') : t(pathKind(pickedPath, !!pathPair)) }}</span>
               </div>
             </div>
-            <div class="path-ends">
-              <button class="chip mono" @click="selectPointByName(pickedPath.srcPointName)">{{ pickedPath.srcPointName }}</button>
-              <ArrowLeft v-if="pickedPath.maxVelocity === 0" :size="14" :stroke-width="2" class="muted" />
-              <ArrowRight v-else :size="14" :stroke-width="2" class="muted" />
-              <button class="chip mono" @click="selectPointByName(pickedPath.destPointName)">{{ pickedPath.destPointName }}</button>
-            </div>
+            <PathPicker :paths="pathChoices" :selected="pickedPath" :pair="pathPair"
+              @pick="select({ kind: 'path', name: $event })" @point="selectPointByName" />
             <dl class="kv-list">
               <div><dt>{{ t('monitor.length') }}</dt><dd>{{ pickedPath.length != null ? `${(pickedPath.length / 1000).toFixed(2)} m` : '—' }}</dd></div>
-              <div><dt>{{ t('editor.speedLimit') }}</dt><dd>{{ pickedPath.maxVelocity / 1000 }} m/s</dd></div>
+              <div><dt>{{ t(pickedPath.returnPathName ? 'monitor.speedLimit' : 'editor.speedLimit') }}</dt><dd>{{ pickedPath.maxVelocity / 1000 }} m/s</dd></div>
               <div v-if="pickedPath.maxReverseVelocity > 0"><dt>{{ t('editor.reverseSpeedLimit') }}</dt><dd>{{ pickedPath.maxReverseVelocity / 1000 }} m/s</dd></div>
               <div v-if="blocksForPath(pickedPath.name).length"><dt>{{ t('monitor.blocks') }}</dt><dd>{{ blocksForPath(pickedPath.name).map((b) => b.name).join('、') }}</dd></div>
               <div v-if="pathEnvelopeKeys(pickedPath.name).length"><dt>{{ t('monitor.envelopes') }}</dt><dd>{{ pathEnvelopeKeys(pickedPath.name).join('、') }}</dd></div>
@@ -2932,9 +2945,6 @@ button.small {
   font-size: 11.5px;
 }
 .path-ends {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   margin-top: 14px;
 }
 .d-actions {

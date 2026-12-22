@@ -7,6 +7,9 @@ export default defineConfig({
   testDir: './tests',
   testMatch: [
     '**/editor-basemap.spec.ts',
+    '**/bidirectional.spec.ts',
+    '**/lane-render.spec.ts',
+    '**/path-roundtrip.spec.ts',
     '**/map-template.spec.ts',
     '**/ops-tabs.spec.ts',
     '**/e2e.spec.ts',

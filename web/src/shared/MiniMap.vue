@@ -56,7 +56,7 @@ function draw() {
     vp.centerOn(props.marker)
   }
   const k = props.focus > 1 ? 0.85 : 0.62
-  const p: Painter = { ctx, k, zoom: 1, labels: [] }
+  const p: Painter = { ctx, k, labels: [] }
   const pos = new Map(m.points.map((pt) => [pt.name, pt.position]))
   const S = (x: number, y: number) => [vp!.sx(x), vp!.sy(y)] as const
 

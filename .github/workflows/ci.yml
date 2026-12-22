@@ -83,4 +83,4 @@ jobs:
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true' EXIT
           curl --fail --retry 15 --retry-connrefused --retry-delay 1 "$E2E_BASE_URL/" > /dev/null
-          pnpm exec playwright test tests/reliability.spec.ts
+          pnpm exec playwright test tests/reliability.spec.ts tests/bidirectional.spec.ts tests/lane-render.spec.ts tests/path-roundtrip.spec.ts
