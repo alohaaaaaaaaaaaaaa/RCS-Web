@@ -544,7 +544,7 @@ watch(
     try {
       const r = (await bff.routes(name, [d], at, controller.signal)).routes[0]
       if (controller.signal.aborted) return
-      dispatchPreview.value = r ? { source: at, points: r.points, length: routeLength(model, r.points) } : null
+      dispatchPreview.value = r ? { source: at, points: r.points, length: r.length_mm ?? routeLength(model, r.points) } : null
     } catch {
       if (!controller.signal.aborted) dispatchPreview.value = null
     }
@@ -702,7 +702,7 @@ async function yieldSpots(blocker: VehicleState, victim: VehicleState): Promise<
     .map((r) => ({
       point: r.destination,
       route: r.points,
-      distance: routeLength(m, r.points),
+      distance: r.length_mm ?? routeLength(m, r.points),
       park: types.get(r.destination) === 'PARK_POSITION',
     }))
     .sort((a, b) => Number(b.park) - Number(a.park) || a.distance - b.distance)

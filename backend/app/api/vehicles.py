@@ -113,6 +113,11 @@ async def compute_routes(
         routes = await gateway.compute_routes(name, points, body.source)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"调度内核算路线失败: {str(e)[:200]}") from e
+    lengths = {
+        path["name"]: path["length"]
+        for path in model.get("paths") or []
+        if path.get("name") and isinstance(path.get("length"), int) and path["length"] > 0
+    }
     best: dict[str, dict[str, Any]] = {}
     for r in routes:
         steps = r.get("steps") or []
@@ -125,6 +130,9 @@ async def compute_routes(
             pts.append(steps[-1]["destinationPoint"])
         item = {"destination": dest, "point": r.get("destinationPoint"), "points": pts,
                 "costs": r.get("costs")}
+        # 同一对点可能有多条不同长度的路径。只返回完整里程，缺失时由旧版点序列逻辑估算。
+        if all(step.get("path") in lengths for step in steps):
+            item["length_mm"] = sum(lengths[step["path"]] for step in steps)
         if dest not in best or item["costs"] < best[dest]["costs"]:
             best[dest] = item
     return {"routes": [best[d] for d in body.destinations if d in best]}

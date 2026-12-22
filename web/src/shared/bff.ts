@@ -163,7 +163,7 @@ export const bff = {
 
   /** 调度内核算出的路线（和真正派单同一个路由器），只算不派 */
   routes: (vehicle: string, destinations: string[], source?: string, signal?: AbortSignal) =>
-    request<{ routes: { destination: string; point: string; points: string[]; costs: number }[] }>(
+    request<{ routes: { destination: string; point: string; points: string[]; costs: number; length_mm?: number }[] }>(
       `/vehicles/${encodeURIComponent(vehicle)}/routes`,
       { method: 'POST', signal, timeoutMs: 15000, body: JSON.stringify({ destinations, ...(source ? { source } : {}) }) },
     ),

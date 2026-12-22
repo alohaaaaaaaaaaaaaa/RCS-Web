@@ -174,6 +174,29 @@ test('侧栏收起时可用键盘打开交流反馈，剪贴板不可用时选�
   await expect(trigger).toBeFocused()
 })
 
+for (const length_mm of [6500, undefined]) {
+  test(`派车距离${length_mm ? '采用内核所选路径总长' : '兼容旧接口且不会被逆向或封锁路径覆盖'}`, async ({ page }) => {
+    const lane = { ...model.paths[0], length: 5000, maxReverseVelocity: 0 }
+    await page.route('**/api/kernel/v1/plantModel', (route) => route.fulfill({ json: {
+      ...model,
+      paths: [
+        lane,
+        ...(length_mm ? [{ ...lane, name: 'Parallel', length: length_mm }] : []),
+        { ...lane, name: 'Return', srcPointName: 'P2', destPointName: 'P1', length: 8000 },
+        { ...lane, name: 'Closed', locked: true, length: 9000 },
+      ],
+    } }))
+    await page.route('**/api/vehicles/*/routes', (route) =>
+      route.fulfill({ json: { routes: [{ points: ['P1', 'P2'], length_mm }] } }))
+    await page.goto('/monitor')
+    await expect(page.locator('.conn')).toHaveText('实时')
+    await selectDestination(page, 'Goods out 02')
+    await page.locator('.dispatch .veh').click()
+    await page.locator('.veh-menu .m-item', { hasText: vehicle.name }).click()
+    await expect(page.locator('.dispatch .dist')).toHaveText(length_mm ? '6.5 m' : '5.0 m')
+  })
+}
+
 test('派车距离只随路线起点更新，换点等待期间保留读数，无路线时清空', async ({ page }) => {
   await page.route('**/api/kernel/v1/plantModel', (route) => route.fulfill({ json: {
     ...model,

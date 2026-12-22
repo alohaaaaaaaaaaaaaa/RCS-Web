@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -308,6 +309,42 @@ async def test_route_query_maps_locations_to_points(api, db) -> None:  # noqa: F
     assert [x["destination"] for x in routes] == ["Dock", "A"]
     assert routes[0]["point"] == "B"
     assert kernel.route_queries == [("V1", ["B", "A"], "A")]
+
+
+async def test_route_distance_uses_selected_paths_only_when_complete(api, db) -> None:  # noqa: F811
+    client, kernel = api
+    _, factory = db
+    async with factory() as session:
+        await seed_user_and_site(session)
+    kernel.model = _model()
+    kernel.model["points"].extend([{"name": "C"}, {"name": "D"}])
+    kernel.model["paths"] = [
+        {"name": "out", "srcPointName": "A", "destPointName": "B", "length": 5000},
+        {"name": "back", "srcPointName": "B", "destPointName": "A", "length": 8000},
+        {"name": "other", "srcPointName": "A", "destPointName": "B", "length": 9000},
+        {"name": "reverse", "srcPointName": "C", "destPointName": "B", "length": 2500,
+         "maxReverseVelocity": 1000},
+    ]
+    first = {"sourcePoint": "A", "destinationPoint": "B", "path": "out"}
+    kernel.compute_routes = AsyncMock(return_value=[
+        {"destinationPoint": "C", "costs": 42, "steps": [
+            first, {"sourcePoint": "B", "destinationPoint": "C", "path": "reverse"},
+        ]},
+        {"destinationPoint": "D", "costs": 84, "steps": [
+            first, {"sourcePoint": "B", "destinationPoint": "D"},
+        ]},
+    ])
+    response = await client.post(
+        "/api/vehicles/V1/routes",
+        headers=await _login(client),
+        json={"destinations": ["C", "D"], "source": "A"},
+    )
+    assert response.status_code == 200, response.text
+    complete, incomplete = response.json()["routes"]
+    assert complete["length_mm"] == 7500
+    assert complete["costs"] == 42
+    assert complete["points"] == ["A", "B", "C"]
+    assert "length_mm" not in incomplete
 
 
 async def test_onboard_rejects_unseen_vehicle(api, db) -> None:  # noqa: F811
