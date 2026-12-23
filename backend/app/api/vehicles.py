@@ -16,6 +16,7 @@ from app.adapters.persistence.models import User
 from app.application.audit.service import AuditService
 from app.application.fleet.activation import set_checked_level
 from app.application.fleet.model_state import VehicleStateError
+from app.application.fleet.resume import resume_device
 from app.core.db import get_session
 from app.core.deps import GatewayDep
 from app.core.model_lock import ModelBusyError, order_submission_lock, plant_model_write_lock
@@ -80,6 +81,50 @@ async def set_integration_level(
     if audit_row is not None:
         await session.commit()
     return {"ok": True, "vehicle": name, "level": body.level}
+
+
+class ResumeBody(BaseModel):
+    topic_prefix: str = Field(min_length=1, max_length=512)
+    current_position: str = Field(min_length=1, max_length=512, pattern=r"\S")
+
+
+@router.post("/vehicles/{name}/resume")
+async def resume_vehicle(
+    name: str,
+    body: ResumeBody,
+    session: SessionDep,
+    user: CurrentUser,
+    _perm: Annotated[User, Depends(require_permission("vehicle:control"))],
+    gateway: GatewayDep,
+) -> dict[str, Any]:
+    """解除指定车辆的车端暂停。确认恢复后只占位，需另行启用调度。"""
+    try:
+        site = await resolve_site(session)
+    except SiteResolutionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    audit = await AuditService(session).record(
+        site.id, "vehicle.resume", "vehicle", name, actor=user.id, before=body.model_dump(),
+        ok=False, reason="恢复结果待确认", commit=True,
+    )
+    try:
+        async with plant_model_write_lock(session):
+            level = await resume_device(
+                gateway, name, topic_prefix=body.topic_prefix,
+                current_position=body.current_position,
+            )
+    except (VehicleStateError, ModelBusyError) as exc:
+        audit.reason = str(exc)[:500]
+        await session.commit()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        audit.reason = "内核通信异常，未能确认车辆恢复结果，请核对现场"
+        await session.commit()
+        raise HTTPException(status_code=502, detail=audit.reason) from exc
+    audit.ok = True
+    audit.reason = ""
+    audit.after = {"level": level, "device_paused": False, "paused": False}
+    await session.commit()
+    return {"ok": True, "vehicle": name, "level": level}
 
 
 class RouteQueryBody(BaseModel):

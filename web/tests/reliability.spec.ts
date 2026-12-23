@@ -1409,6 +1409,201 @@ test('仅逆向的路径在起点不可驶出，暂停车辆不可显示为空�
   await expect(page.locator('.vrow')).toContainText('已暂停')
 })
 
+async function pausedVda(page: Page) {
+  const v = {
+    name: vehicle.name, manufacturer: 'acme', serial_number: '01', topic_prefix: 'uagv/v2/acme/01',
+    state: 'IDLE', proc_state: 'IDLE', current_position: 'P1', integration_level: 'TO_BE_RESPECTED',
+    transport_order: null as string | null, paused: false, device_paused: true as boolean | null, errors: {},
+  }
+  const seen = {
+    key: v.topic_prefix, topic_prefix: v.topic_prefix, manufacturer: 'acme', serial_number: '01',
+    connection_state: 'ONLINE', silent_s: 0, last_node_id: 'P1', node_known: true, registered_as: v.name,
+    driving: false, paused: true, errors: [],
+  }
+  const user = { username: 'tester', permissions: ['vehicle:control', 'vehicle:read'] }
+  await page.route('**/api/auth/me', (route) => route.fulfill({ json: user }))
+  await page.route('**/api/integration/vda5050/vehicles', (route) => route.fulfill({ json: { vehicles: [v] } }))
+  await page.route('**/api/integration/vda5050/discovered', (route) =>
+    route.fulfill({ json: { listening: true, vehicles: [seen] } }))
+  return { v, seen, user }
+}
+
+test('内核未暂停但车端暂停，监控禁止接入并定位到单车核查，解除后仍需手动参与调度', async ({ page }) => {
+  const { v, seen } = await pausedVda(page)
+  const commands: unknown[] = []
+  await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({ json: [{
+    ...vehicle, integrationLevel: 'TO_BE_RESPECTED', paused: false, properties: { 'vda5050:paused': 'true' },
+  }] }))
+  await page.route('**/api/vehicles/AGV-01/resume', (route) => {
+    commands.push(route.request().postDataJSON())
+    v.device_paused = seen.paused = false
+    return route.fulfill({ json: { ok: true, vehicle: v.name, level: v.integration_level } })
+  })
+  await page.route('**/api/vehicles/AGV-01/integrationLevel', (route) => {
+    commands.push(route.request().postDataJSON())
+    v.integration_level = 'TO_BE_UTILIZED'
+    return route.fulfill({ json: { ok: true } })
+  })
+  await page.goto('/monitor')
+  await expect(page.locator('.vrow')).toContainText('车端已暂停')
+  await page.locator('.vrow').click()
+  await expect(page.locator('.level-btn')).toBeDisabled()
+  await expect(page.getByRole('button', { name: '解除暂停' })).toHaveCount(0)
+  await page.getByRole('button', { name: '查看车辆管理' }).click()
+  await expect(page.locator('.sheet-title')).toContainText('AGV-01')
+  await expect(page.locator('.sheet-title')).toContainText('已暂停')
+  const resume = page.getByRole('button', { name: '解除暂停', exact: true })
+  const join = page.getByRole('button', { name: '参与调度', exact: true })
+  await expect(join).toHaveCount(0)
+  await resume.click()
+  const dialog = page.locator('.n-dialog')
+  await expect(dialog).toContainText('AGV-01')
+  await expect(dialog).toContainText('uagv/v2/acme/01')
+  await expect(dialog).toContainText('P1')
+  await expect(dialog).toContainText('解除暂停可能使车辆恢复动作')
+  await dialog.getByRole('button', { name: '取消' }).click()
+  await expect(dialog).toBeHidden()
+  expect(commands).toEqual([])
+  await resume.click()
+  await dialog.getByRole('button', { name: '已确认安全，解除暂停' }).click()
+  await expect(page.getByText('AGV-01 已解除暂停，仍未参与调度。')).toBeVisible()
+  await expect(page.locator('.sheet-title')).toContainText('未调度')
+  await expect(resume).toHaveCount(0)
+  await expect(join).toBeEnabled()
+  expect(commands).toEqual([{ topic_prefix: 'uagv/v2/acme/01', current_position: 'P1' }])
+  await join.click()
+  await expect.poll(() => commands.length).toBe(2)
+  expect(commands[1]).toEqual({ level: 'TO_BE_UTILIZED' })
+})
+
+test('监控批量接入跳过车端暂停，实时帧中的暂停属性同步限制下单', async ({ page }) => {
+  const names: string[] = []
+  const paused = { ...vehicle, paused: false, integrationLevel: 'TO_BE_RESPECTED', properties: { 'vda5050:paused': 'true' } }
+  await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({ json: [
+    paused, { ...vehicle, name: 'AGV-02', currentPosition: 'P2', integrationLevel: 'TO_BE_RESPECTED' },
+  ] }))
+  await page.route('**/api/vehicles/*/integrationLevel', (route) => {
+    names.push(new URL(route.request().url()).pathname.split('/')[3])
+    return route.fulfill({ json: { ok: true } })
+  })
+  await page.goto('/monitor')
+  await expect(page.locator('.vrow', { hasText: vehicle.name })).toContainText('车端已暂停')
+  await page.locator('.topbar .actions > .icon-btn').click()
+  await page.getByText('全部接入调度').click()
+  await expect(page.getByText('1 辆车已接入调度')).toBeVisible()
+  expect(names).toEqual(['AGV-02'])
+  for (const paused of [false, true]) {
+    await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
+      JSON.stringify({ currentObjectState: {
+        ...vehicle, paused: false, properties: [{ key: 'vda5050:paused', value: String(paused) }],
+      } }))
+    await expect(page.locator('.vrow', { hasText: vehicle.name })).toContainText(paused ? '车端已暂停' : '空闲')
+  }
+  await page.locator('.dispatch .veh').click()
+  await expect(page.locator('.veh-menu .m-item', { hasText: vehicle.name })).toBeDisabled()
+})
+
+test('内核单独暂停、无权限、挂单、车端未停稳或点位不一致时均不提供解除入口', async ({ page }) => {
+  await page.clock.install()
+  const { v, seen, user } = await pausedVda(page)
+  v.paused = true
+  v.device_paused = false
+  seen.paused = false
+  await page.goto('/vehicles')
+  await page.locator('.vcard.clickable').click()
+  await expect(page.locator('.checks')).toContainText('调度内核已暂停该车')
+  const resume = page.getByRole('button', { name: '解除暂停', exact: true })
+  await expect(resume).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '参与调度', exact: true })).toHaveCount(0)
+  v.device_paused = seen.paused = true
+  const poll = async () => {
+    const response = page.waitForResponse('**/api/integration/vda5050/vehicles')
+    await page.clock.fastForward(3100)
+    await (await response).finished()
+    await expect(page.locator('.checks')).toContainText('车端已暂停')
+  }
+  v.transport_order = 'Order-99'
+  await poll()
+  await expect(resume).toHaveCount(0)
+  v.transport_order = null
+  seen.driving = true
+  await poll()
+  await expect(resume).toHaveCount(0)
+  seen.driving = false
+  seen.last_node_id = 'P2'
+  await poll()
+  await expect(resume).toHaveCount(0)
+  seen.last_node_id = 'P1'
+  await poll()
+  await expect(resume).toBeEnabled()
+  user.permissions = ['vehicle:read']
+  await page.reload()
+  await page.locator('.vcard.clickable').click()
+  await expect(page.locator('.checks')).toContainText('车端已暂停')
+  await expect(resume).toHaveCount(0)
+})
+
+test('仅匹配完整车端主题，暂停记录冲突时既不解除暂停也不启用调度', async ({ page }) => {
+  const { v, seen } = await pausedVda(page)
+  v.device_paused = false
+  await page.route('**/api/integration/vda5050/discovered', (route) => route.fulfill({ json: {
+    listening: true, vehicles: [seen, { ...seen, key: 'other/v2/acme/01', topic_prefix: 'other/v2/acme/01', paused: false }],
+  } }))
+  await page.goto('/vehicles')
+  await page.locator('.vcard.clickable').click()
+  await expect(page.locator('.sheet-title')).toContainText('暂停待核实')
+  await expect(page.locator('.checks')).toContainText('车端与内核的暂停记录不一致')
+  await expect(page.getByRole('button', { name: /解除暂停|参与调度/ })).toHaveCount(0)
+})
+
+test('确认期间车辆换点拒绝旧操作，车端拒绝恢复后不自动重试或参与调度', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('rcs_locale', 'en'))
+  const { v, seen } = await pausedVda(page)
+  v.integration_level = 'TO_BE_UTILIZED'
+  const requests: unknown[] = []
+  await page.route('**/api/vehicles/AGV-01/*', (route) => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ status: 409, json: { detail: 'Vehicle not stationary' } })
+  })
+  await page.goto('/vehicles')
+  await page.locator('.vcard.clickable').click()
+  const resume = page.getByRole('button', { name: 'Resume vehicle', exact: true })
+  const confirm = page.getByRole('button', { name: 'Verified safe, resume vehicle' })
+  await resume.click()
+  v.current_position = seen.last_node_id = 'P2'
+  await confirm.click()
+  await expect(page.getByText(/position or permissions changed/)).toBeVisible()
+  await expect(page.locator('.n-dialog')).toBeHidden()
+  expect(requests).toEqual([])
+  await resume.click()
+  await expect(page.locator('.n-dialog')).toContainText('P2')
+  await confirm.click()
+  await expect(page.getByText(/Resume unconfirmed.*Vehicle not stationary/)).toBeVisible()
+  await expect(page.locator('.n-dialog')).toBeHidden()
+  await expect(page.locator('.sheet-title')).toContainText('Paused')
+  expect(requests).toEqual([{ topic_prefix: 'uagv/v2/acme/01', current_position: 'P2' }])
+})
+
+test('新发现的暂停车辆可以登记，但不会立即参与调度', async ({ page }) => {
+  const { seen } = await pausedVda(page)
+  await page.route('**/api/integration/vda5050/vehicles', (route) => route.fulfill({ json: { vehicles: [] } }))
+  await page.route('**/api/integration/vda5050/discovered', (route) =>
+    route.fulfill({ json: { listening: true, vehicles: [
+      { ...seen, registered_as: null, version: '2.0', interface_name: 'uagv' },
+    ] } }))
+  let submitted: { utilize: boolean } | undefined
+  await page.route('**/api/integration/vda5050/onboard', (route) => {
+    submitted = route.request().postDataJSON()
+    return route.fulfill({ json: { ok: true, utilized: false } })
+  })
+  await page.goto('/vehicles')
+  await page.locator('.vcard.new button').click()
+  await expect(page.locator('.switch-row')).toContainText('车端已暂停')
+  await page.locator('.switch-row').click()
+  await page.locator('.n-modal').getByRole('button', { name: '接入', exact: true }).click()
+  await expect.poll(() => submitted?.utilize).toBe(false)
+})
+
 test('车辆登记后定位未确认时保留告警并打开该车详情', async ({ page }) => {
   let added = false
   const found = {

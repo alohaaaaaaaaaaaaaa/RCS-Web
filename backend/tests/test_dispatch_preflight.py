@@ -148,6 +148,8 @@ async def test_auto_skips_unconfirmed_vda_and_explicit_request_cannot_fall_back(
         {"currentPosition": "missing"},
         {"paused": True},
         {"properties": {"vda5050:paused": "true"}},
+        {"properties": [{"name": "vda5050:paused", "value": True}]},
+        {"properties": [{"key": "vda5050:paused", "value": "unknown"}]},
         {"integrationLevel": "TO_BE_RESPECTED"},
         {"state": "ERROR"},
     ],

@@ -39,6 +39,7 @@ import { directionPair, pathKind, pathLabel, pathsBetween, restoreTwoWayPaths } 
 import PathPicker from '../shared/PathPicker.vue'
 import {
   canDispatch,
+  devicePaused,
   integrationLabel,
   LOCATION_KIND_COLOR,
   locationKindLabel,
@@ -74,6 +75,7 @@ import {
 const { t } = useI18n()
 const message = useMessage()
 const dialog = useDialog()
+const emit = defineEmits<{ (e: 'open-vehicle', name: string): void }>()
 
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 type ConnState = 'loading' | 'live' | 'offline' | 'error'
@@ -214,7 +216,8 @@ const pickedStuck = computed(() => (pickedVehicle.value ? stuckOrderOf(pickedVeh
 const vehicleNow = computed(() => {
   const v = pickedVehicle.value
   if (!v) return { label: '', tone: '', color: '#8b94a1', sentence: '' }
-  const meta = VEHICLE_STATUS[vehicleStatus(v)]
+  const status = vehicleStatus(v)
+  const meta = VEHICLE_STATUS[status]
   const ending = pickedEnding.value
   if (ending?.phase === 'wrapping') {
     return {
@@ -232,6 +235,9 @@ const vehicleNow = computed(() => {
       color: '#c26a0a',
       sentence: v.paused ? t('monitor.orderStuckSentence', { state: orderStateLabel(stuck.state, stuck) }) : t('monitor.pauseBeforeRelease'),
     }
+  }
+  if (status === 'paused') {
+    return { label: pauseLabel(v), tone: meta.tone, color: meta.color, sentence: pauseHint(v) }
   }
   const routeProblem = routeProblems.value.get(v.name)
   if (routeProblem) {
@@ -251,13 +257,19 @@ const vehicleNow = computed(() => {
   const order = pickedOrder.value
   // 普通空闲/未调度不需要再写一句“可以接受派单/不会派单”：
   // 状态标签和下面的信息行已经表达了，重复反而显得吵。
-  let sentence =
-    ['offline', 'error', 'paused'].includes(vehicleStatus(v)) ? statusHint(vehicleStatus(v)) : ''
+  const sentence = ['offline', 'error'].includes(status) ? statusHint(status) : ''
   if (order && autoOrderKind(order)) {
     return { label: autoLabel(order), tone: '', color: meta.color, sentence: '' }
   }
-  return { label: statusLabel(vehicleStatus(v)), tone: meta.tone, color: meta.color, sentence }
+  return { label: statusLabel(status), tone: meta.tone, color: meta.color, sentence }
 })
+
+function pauseLabel(v: VehicleState) {
+  return devicePaused(v) ? t('monitor.devicePaused') : statusLabel('paused')
+}
+function pauseHint(v: VehicleState) {
+  return devicePaused(v) ? t('monitor.checkPause') : statusHint('paused')
+}
 
 /** 订单最后一个目的地的操作；仅到达时不显示 */
 function orderOp(o: OrderState): string {
@@ -293,7 +305,7 @@ const queueHints = computed(() => {
   if (!queued.length) return hints
   const byName = new Map(vehicles.map((v) => [v.name, v]))
   const fleet = vehicles.filter((v) => v.integrationLevel === 'TO_BE_UTILIZED')
-  const busy = (v: VehicleState) => !!v.transportOrder && v.procState === 'PROCESSING_ORDER' && v.state === 'EXECUTING' && !v.paused
+  const busy = (v: VehicleState) => !!v.transportOrder && v.procState === 'PROCESSING_ORDER' && vehicleStatus(v) === 'executing'
   const fleetHint = !fleet.length ? t('oi.queueNoVehicles')
     : fleet.every(busy) ? t('oi.queueAllBusy')
     : fleet.every((v) => !canDispatch(v) || !v.currentPosition) ? t('oi.queueUnavailable') : ''
@@ -342,7 +354,10 @@ function bucketOf(v: VehicleState): Bucket {
 function rowOf(v: VehicleState): { label: string; tone: string; text: string } {
   const s = vehicleStatus(v)
   if (s === 'offline') return { label: t('vehicle.status.offline.label'), tone: '', text: t('monitor.offlineHint') }
-  if (s === 'paused') return { label: statusLabel(s), tone: 'warn', text: statusHint(s) }
+  if (s === 'paused') {
+    const text = devicePaused(v) && v.currentPosition ? t('vehicles.atPoint', { point: v.currentPosition }) : pauseHint(v)
+    return { label: pauseLabel(v), tone: 'warn', text }
+  }
   if (s === 'standby') return { label: t('vehicle.status.standby.label'), tone: '', text: t('monitor.standbyHint') }
   if (s === 'error') return { label: t('vehicle.status.error.label'), tone: 'err', text: t('monitor.errorHint') }
   if (stuckOrderOf(v)) return { label: t('monitor.orderStuck'), tone: 'warn', text: t('monitor.stuckHint') }
@@ -1236,11 +1251,12 @@ const pickedLevelAction = computed<{ label: string; disabled: boolean; title: st
   if (inService) {
     return { label: t('monitor.exitDispatch'), disabled: levelBusy.value, title: t('monitor.exitDispatchHint') }
   }
-  const offline = ['offline', 'error', 'paused'].includes(vehicleStatus(v))
+  const status = vehicleStatus(v)
+  const offline = status === 'offline' || status === 'error'
   return {
     label: t('monitor.joinDispatch'),
-    disabled: levelBusy.value || offline,
-    title: offline ? t('monitor.joinDispatchOffline') : t('monitor.joinDispatchHint'),
+    disabled: levelBusy.value || offline || status === 'paused',
+    title: status === 'paused' ? pauseHint(v) : t(offline ? 'monitor.joinDispatchOffline' : 'monitor.joinDispatchHint'),
   }
 })
 
@@ -1405,7 +1421,8 @@ function onMore(key: string) {
 async function bringVehiclesOnline() {
   const targets = vehicles.filter((v) => vehicleStatus(v) === 'standby')
   if (!targets.length) {
-    message.info(vehicles.some((v) => vehicleStatus(v) === 'offline') ? t('monitor.allJoining') : t('monitor.allJoined'))
+    const allJoined = vehicles.length && vehicles.every((v) => v.integrationLevel === 'TO_BE_UTILIZED')
+    message.info(t(allJoined ? 'monitor.allJoined' : 'monitor.noneToJoin'))
     return
   }
   const results = await Promise.allSettled(targets.map((v) => api.setIntegrationLevel(v.name, 'TO_BE_UTILIZED')))
@@ -1753,7 +1770,14 @@ onBeforeUnmount(() => {
               </div>
               <div v-else-if="!pickedStuck && vehicleNow.sentence">
                 <dt>{{ t('monitor.note') }}</dt>
-                <dd>{{ vehicleNow.sentence }}</dd>
+                <dd>
+                  {{ vehicleNow.sentence }}
+                  <button
+                    v-if="vehicleStatus(pickedVehicle) === 'paused' && devicePaused(pickedVehicle)"
+                    class="text-action"
+                    @click="emit('open-vehicle', pickedVehicle.name)"
+                  >{{ t('monitor.checkVehicle') }}</button>
+                </dd>
               </div>
 
               <div><dt>{{ t('monitor.position') }}</dt><dd class="mono">{{ pickedVehicle.currentPosition ?? t('monitor.notReported') }}</dd></div>

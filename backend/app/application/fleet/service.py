@@ -199,11 +199,20 @@ class FleetService:
                 logger.warning("fleet apply failed, restoring previous model: %s", exc)
                 try:
                     # PUT may reset paused flags. Recheck before writing even on rollback.
-                    await self._prepare_write(
-                        await capture_states(self._gateway),
-                        await self._gateway.get_plant_model(),
-                        old_model,
-                    )
+                    live = await self._gateway.get_plant_model()
+                    current = await capture_states(self._gateway, model=live)
+                    await self._prepare_write(current, live, old_model)
+                    # A rejected removal may leave the vehicle attached. In that
+                    # case the rollback is the first write that pauses it.
+                    for name, state in current.items():
+                        original = previous.get(name)
+                        if (
+                            original and state.get("pause_owned")
+                            and original.get("device_paused") is False
+                            and state.get("vda_key") == original.get("vda_key")
+                            and state.get("node") == original.get("node")
+                        ):
+                            original["pause_owned"] = True
                     await self._write_and_check(model_for_put(old_model))
                     reverted = True
                 except Exception as rollback_error:

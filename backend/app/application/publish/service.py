@@ -26,6 +26,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import MapVersion, PublishJob
@@ -175,6 +176,8 @@ class PublishService:
             await self._require_idle()
 
             # 先提交状态再请求内核。崩溃后 QUIESCING 绝不可能已经写图。
+            # The per-vehicle device state and pause ownership are nested JSON.
+            flag_modified(job, "pre_publish_model")
             await self._set_state(job, "PUBLISHING")
             attempted = True
             await self._gateway.put_plant_model(compiled)
@@ -338,6 +341,12 @@ class PublishService:
         version = await self._get_version(job.map_version_id)
         if await self._get_map_site(version.map_id) != job.site_id:
             raise PublishError("待恢复的地图版本不属于当前站点")
+        # An operator may have paused the vehicle again while the worker was
+        # down. A restarted job may restore the model but must not send stopPause.
+        _, states = _snapshot(job)
+        for state in states.values():
+            if "vda_key" in state:
+                state.pop("pause_owned", None)
         if job.state == "QUIESCING":
             if "vehicle_states" in (job.pre_publish_model or {}):
                 job.error = "恢复：写入前中断，发布已取消"

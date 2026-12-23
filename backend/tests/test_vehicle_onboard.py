@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 
-from app.application.fleet.discovery import VdaBinding, VdaDiscovery, set_discovery
+from app.application.fleet.discovery import VdaBinding, VdaDiscovery, get_discovery, set_discovery
 from app.application.fleet.service import FleetError, FleetService
 from tests.fakes import FakeKernel
 from tests.test_api_smoke import api, seed_user_and_site  # noqa: F401  (fixture 复用)
@@ -17,6 +18,7 @@ SAFE_STATE = {
     "manufacturer": "acme", "serialNumber": "1", "errors": [],
     "operatingMode": "AUTOMATIC", "safetyState": {"eStop": "NONE", "fieldViolation": False},
     "driving": False, "lastNodeId": "A",
+    "nodeStates": [], "edgeStates": [], "actionStates": [],
 }
 VDA = "org.opentcs.commadapter.vehicle.vda5050.CommAdapterFactoryImpl"
 
@@ -49,21 +51,34 @@ def _model() -> dict:
 
 
 class ReportingDiscovery(VdaDiscovery):
-    """Stand in for a vehicle publishing fresh paused state throughout the test."""
+    """Simulate a device whose pause survives a kernel model replacement."""
 
-    def confirmed_standstill(self, key, since, *, paused=None):
+    paused = False
+
+    def stationary_state(self, binding, since):
         self.record("uagv", "v2", "acme", "1", "state", {
             **SAFE_STATE,
             "timestamp": datetime.now(UTC).isoformat(),
-            "driving": False, "paused": bool(paused), "lastNodeId": "A",
+            "paused": self.paused,
         })
-        return super().confirmed_standstill(key, since, paused=paused)
+        return super().stationary_state(binding, since)
 
 
 @pytest.fixture(autouse=True)
-def reports():
-    set_discovery(_discovery())
-    yield
+def reports(monkeypatch):
+    def simulate(command, paused):
+        async def send(kernel, name):
+            await command(kernel, name)
+            discovery = get_discovery()
+            if isinstance(discovery, ReportingDiscovery) and name == "V1":
+                discovery.paused = paused
+        return send
+
+    monkeypatch.setattr(FakeKernel, "pause_vehicle", simulate(FakeKernel.pause_vehicle, True))
+    monkeypatch.setattr(FakeKernel, "resume_vehicle", simulate(FakeKernel.resume_vehicle, False))
+    discovery = _discovery()
+    set_discovery(discovery)
+    yield discovery
     set_discovery(None)
 
 
@@ -71,7 +86,6 @@ def _discovery() -> VdaDiscovery:
     d = ReportingDiscovery("localhost", 1883)
     d.connected = True
     d.record("uagv", "v2", "acme", "1", "state", {"version": "2.0.0", "lastNodeId": "A"})
-    d.record("uagv", "v2", "acme", "2", "connection", {"connectionState": "ONLINE"})
     d.record(
         "uagv", "v2", "acme", "2", "state",
         {**SAFE_STATE, "serialNumber": "2", "version": "2.0.0", "lastNodeId": "B",
@@ -287,6 +301,8 @@ async def test_remove_and_test_drive(api, db, lost_response) -> None:  # noqa: F
     r = await client.delete("/api/integration/vda5050/vehicles/V1", headers=headers)
     assert r.status_code == 200, r.text
     assert kernel.model["vehicles"] == []
+    assert not kernel.paused
+    assert kernel.integration_levels == [("V1", "TO_BE_RESPECTED")]
 
 
 @pytest.mark.parametrize("offline", [False, True])
@@ -409,7 +425,8 @@ async def test_fleet_pause_must_be_confirmed_before_put(monkeypatch):
     assert kernel.puts == []
 
 
-async def test_fleet_resync_restores_operator_paused_state():
+async def test_fleet_resync_restores_operator_paused_state(reports):
+    reports.paused = True
     kernel = FakeKernel()
     kernel.model = _model()
     kernel.vehicles[0]["paused"] = True
@@ -423,6 +440,117 @@ async def test_fleet_resync_restores_operator_paused_state():
     await FleetService(kernel).resync("V1")
     assert kernel.vehicles[0]["paused"] is True
     assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_remove_withdraws_dispatch_without_touching_device_pause(reports, paused):
+    kernel = FakeKernel()
+    kernel.model = _model()
+    vehicle = kernel.vehicles[0]
+    reports.paused = paused
+    vehicle["properties"] = {"vda5050:paused": str(paused).lower()}
+    kernel.resume_vehicle = AsyncMock()
+    put = kernel.put_plant_model
+
+    async def remove(model):
+        assert vehicle["integrationLevel"] == "TO_BE_RESPECTED"
+        assert not vehicle["paused"] and reports.paused is paused
+        await put(model)
+        kernel.vehicles.clear()
+
+    kernel.put_plant_model = remove
+    await FleetService(kernel).remove("V1")
+    assert not kernel.model["vehicles"] and not kernel.paused
+    assert reports.paused is paused
+    kernel.resume_vehicle.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["ignored-level", "new-order", "rejected-put"])
+async def test_remove_failure_restores_eligibility_only_after_safe_readback(
+    failure, monkeypatch, reports,
+):
+    monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
+    kernel = FakeKernel()
+    kernel.model = _model()
+    set_level = kernel.set_integration_level
+
+    async def isolate(name, level):
+        if failure == "ignored-level":
+            return
+        await set_level(name, level)
+        if failure == "new-order" and level == "TO_BE_RESPECTED":
+            kernel.orders["other"] = {"name": "other", "state": "ACTIVE"}
+
+    kernel.set_integration_level = isolate
+    kernel.fail_puts = int(failure == "rejected-put")
+    with pytest.raises(FleetError, match="等级核对失败|在途订单|写入调度内核失败"):
+        await FleetService(kernel).remove("V1")
+    assert kernel.model == _model()
+    assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_UTILIZED"
+    assert not reports.paused and not kernel.vehicles[0]["paused"]
+    if failure != "rejected-put":
+        assert not kernel.puts and not kernel.paused
+
+
+@pytest.mark.parametrize("operation", ["resync", "onboard", "rollback", "legacy"])
+async def test_unowned_device_pause_survives_fleet_change(reports, operation):
+    from app.application.fleet.model_state import restore_states
+
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles[0]["properties"] = {"vda5050:paused": "true"}
+    reports.paused = True
+    kernel.resume_vehicle = AsyncMock()
+    svc = FleetService(kernel)
+    if operation == "onboard":
+        await svc.onboard(
+            "V2", manufacturer="acme", serial="2", version="2.0",
+            interface_name="uagv", map_id="hall",
+        )
+    elif operation == "legacy":
+        await restore_states(kernel, {"V1": {"paused": False, "level": "TO_BE_UTILIZED"}})
+        assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_RESPECTED"
+    elif operation == "rollback":
+        kernel.fail_puts = 1
+        with pytest.raises(FleetError, match="写入调度内核失败"):
+            await svc.resync("V1")
+    else:
+        await svc.resync("V1")
+    assert reports.paused and not kernel.vehicles[0]["paused"]
+    assert not kernel.paused
+    kernel.resume_vehicle.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["resync", "remove"])
+async def test_conflicting_device_evidence_blocks_model_change(monkeypatch, operation):
+    monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.vehicles[0]["properties"] = {"vda5050:paused": "true"}
+    kernel.resume_vehicle = AsyncMock()
+    with pytest.raises(FleetError, match="车端停稳"):
+        await getattr(FleetService(kernel), operation)("V1")
+    assert not kernel.puts and not kernel.paused and not kernel.integration_levels
+    kernel.resume_vehicle.assert_not_called()
+
+
+async def test_new_manual_pause_while_preparing_never_becomes_owned(monkeypatch, reports):
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.resume_vehicle = AsyncMock()
+    read = reports.stationary_state
+
+    def operator_pauses(binding, since):
+        sample = read(binding, since)
+        reports.paused = True
+        read(binding, since)
+        return sample
+
+    monkeypatch.setattr(reports, "stationary_state", operator_pauses)
+    with pytest.raises(FleetError, match="无法安全临时暂停"):
+        await FleetService(kernel).resync("V1")
+    assert reports.paused and not kernel.puts and not kernel.paused
+    kernel.resume_vehicle.assert_not_called()
 
 
 async def test_fleet_rollback_failure_does_not_reenable_dispatch():
@@ -446,7 +574,8 @@ async def test_fleet_missing_vehicle_state_aborts_before_pause(field):
     assert kernel.paused == [] and kernel.puts == [] and kernel.integration_levels == []
 
 
-async def test_fleet_waits_for_level_readback_after_request(monkeypatch):
+async def test_fleet_waits_for_level_readback_after_request(monkeypatch, reports):
+    reports.paused = True
     monkeypatch.setattr("app.application.fleet.model_state.PAUSE_POLL_S", 0)
     kernel = FakeKernel()
     kernel.model = _model()
@@ -466,7 +595,8 @@ async def test_fleet_waits_for_level_readback_after_request(monkeypatch):
     assert reads == 2 and kernel.integration_levels == [("V1", "TO_BE_UTILIZED")]
 
 
-async def test_fleet_checks_operator_pause_again_after_level_change(monkeypatch):
+async def test_fleet_checks_operator_pause_again_after_level_change(monkeypatch, reports):
+    reports.paused = True
     monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
     kernel = FakeKernel()
     kernel.model = _model()
@@ -488,12 +618,22 @@ async def test_fleet_checks_operator_pause_again_after_level_change(monkeypatch)
 ])
 async def test_stale_or_moving_reports_never_authorize_write(monkeypatch, update):
     monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
+    monkeypatch.setattr("app.application.fleet.model_state.RESTORE_TIMEOUT_S", 0)
     kernel = FakeKernel()
     kernel.model = _model()
     discovery = VdaDiscovery("localhost", 1883)
     discovery.connected = True
     set_discovery(discovery)
     original_pause = kernel.pause_vehicle
+    read = kernel.list_vehicles
+
+    async def fresh_until_pause():
+        if not kernel.paused:
+            await asyncio.sleep(0.001)
+            discovery.record("uagv", "v2", "acme", "1", "state", {
+                **SAFE_STATE, "timestamp": datetime.now(UTC).isoformat(), "paused": False,
+            })
+        return await read()
 
     async def pause(name):
         await original_pause(name)
@@ -504,9 +644,13 @@ async def test_stale_or_moving_reports_never_authorize_write(monkeypatch, update
         })
 
     kernel.pause_vehicle = pause
-    with pytest.raises(FleetError, match="车端停稳"):
+    kernel.list_vehicles = fresh_until_pause
+    kernel.resume_vehicle = AsyncMock()
+    with pytest.raises(FleetError, match="车端暂停状态或位置恢复未确认"):
         await FleetService(kernel).resync("V1")
-    assert not kernel.puts
+    assert kernel.paused and not kernel.puts
+    assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_RESPECTED"
+    kernel.resume_vehicle.assert_not_called()
 
 
 async def test_missing_kernel_position_can_be_restored_by_new_stationary_report():
@@ -559,7 +703,8 @@ async def test_stale_order_release_requires_same_paused_stationary_vehicle(updat
     assert kernel.paused == [] and kernel.withdrawn == []
 
 
-async def test_stale_order_release_requires_independent_vehicle_confirmation(monkeypatch):
+async def test_stale_order_release_requires_independent_vehicle_confirmation(monkeypatch, reports):
+    reports.paused = True
     from app.application.fleet.model_state import VehicleStateError, verify_paused_order_vehicle
 
     monkeypatch.setattr("app.application.fleet.model_state.PAUSE_TIMEOUT_S", 0)
@@ -635,11 +780,26 @@ async def test_restore_only_admits_fresh_ready_evidence_on_current_map(monkeypat
     set_discovery(d)
     saved = {"V1": {
         "paused": False, "level": "TO_BE_UTILIZED", "vda_key": "uagv/v2/acme/1", "node": "A",
+        "device_paused": False, "pause_owned": True,
     }}
+    read = kernel.list_vehicles
+
+    async def report_before_resume():
+        if kernel.vehicles[0]["paused"]:
+            # Let the simulated report follow the read request by a distinct
+            # clock tick. The device timestamp has microsecond precision.
+            await asyncio.sleep(0.001)
+            d.record("uagv", "v2", "acme", "1", "state", {
+                **SAFE_STATE, "paused": True, "timestamp": datetime.now(UTC).isoformat(),
+            })
+        return await read()
+
+    kernel.list_vehicles = report_before_resume
     resume = kernel.resume_vehicle
 
     async def resume_with_packet(name):
         await resume(name)
+        await asyncio.sleep(0.001)
         stamp = datetime.now(UTC) - timedelta(seconds=1 if problem == "delayed" else 0)
         d.record("uagv", "v2", "acme", "1", "state", {
             **SAFE_STATE, "paused": False, "timestamp": stamp.isoformat(),
@@ -650,7 +810,7 @@ async def test_restore_only_admits_fresh_ready_evidence_on_current_map(monkeypat
             "errors": [{"errorLevel": "FATAL"}] if problem == "fault" else [],
         })
 
-    kernel.resume_vehicle = resume_with_packet
+    kernel.resume_vehicle = AsyncMock(side_effect=resume_with_packet)
     if problem == "none":
         await restore_states(kernel, saved)
         assert kernel.integration_levels == [("V1", "TO_BE_UTILIZED")]
@@ -658,6 +818,7 @@ async def test_restore_only_admits_fresh_ready_evidence_on_current_map(monkeypat
         with pytest.raises(VehicleStateError, match="恢复未确认"):
             await restore_states(kernel, saved)
         assert kernel.vehicles[0]["paused"] and not kernel.integration_levels
+    kernel.resume_vehicle.assert_awaited_once_with("V1")
 
 
 @pytest.mark.parametrize("update", [

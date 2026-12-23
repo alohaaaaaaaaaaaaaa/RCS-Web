@@ -15,7 +15,7 @@ import pytest
 from app.adapters.kernel_client.admission import GuardUnavailable, PermitPublisher, check_admission
 from app.application.fleet import admission
 from app.application.fleet.discovery import VdaBinding, VdaDiscovery
-from app.application.fleet.model_state import VdaRegistry, VehicleStateError, _vda_key
+from app.application.fleet.model_state import VdaRegistry, VehicleStateError, vda_key
 from app.core.config import get_settings
 
 BASE = "http://kernel:55200/v1"
@@ -271,9 +271,9 @@ def test_disconnect_and_reconnect_require_new_vehicle_report():
 ])
 def test_invalid_registration_cannot_fall_back_to_loopback(extra):
     props = {"vda5050:manufacturer": "acme", "vda5050:serialNumber": "1"}
-    assert _vda_key({"properties": props}) == KEY
+    assert vda_key({"properties": props}) == KEY
     with pytest.raises(VehicleStateError):
-        _vda_key({"properties": {**props, **extra}})
+        vda_key({"properties": {**props, **extra}})
 
 
 @pytest.mark.parametrize("body", [

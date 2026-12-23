@@ -5,6 +5,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NDrawer, NDrawerContent, NModal, NPopover, NSwitch, useDialog, useMessage } from 'naive-ui'
 import { Check, ChevronRight, CircleAlert, Copy, LoaderCircle, Play, RadioTower, Trash2 } from '@lucide/vue'
 import { bff } from '../shared/bff'
+import { request } from '../shared/http'
 import { useRefresh } from '../shared/useRefresh'
 import { api } from '../monitor/api'
 import type { PlantModel } from '../monitor/api'
@@ -13,6 +14,7 @@ import MiniMap from '../shared/MiniMap.vue'
 import type { DiscoveredVehicle, Discovery, VdaDiagnostics, VdaVehicleInfo } from '../shared/bff'
 import { useI18n } from '../i18n'
 
+const props = defineProps<{ initialVehicle?: string }>()
 const message = useMessage()
 const { t: tr } = useI18n()
 const confirm = useDialog()
@@ -27,6 +29,12 @@ let modelTimer: number | null = null
 
 const ALIVE_S = 30
 const ALIGN_TOLERANCE_MM = 500
+const canControl = ref(false)
+const loadControl = useRefresh(
+  (signal) => request<{ permissions?: string[] }>('/auth/me', { signal }),
+  (me) => { canControl.value = me.permissions?.includes('vehicle:control') === true },
+  () => { canControl.value = false },
+)
 
 const refresh = useRefresh(
   (signal) => Promise.all([bff.vdaVehicles(signal), bff.vdaDiscovered(signal)]),
@@ -48,11 +56,20 @@ const loadModel = useRefresh(api.plantModel, (value) => { model.value = value },
 const pointPos = computed(() => new Map((model.value?.points ?? []).map((p) => [p.name, p.position])))
 const heard = computed(() => {
   const m = new Map<string, DiscoveredVehicle>()
-  for (const d of discovery.value?.vehicles ?? []) m.set(`${d.manufacturer}/${d.serial_number}`, d)
+  // 厂商和序列号可以跨不同的接口或协议版本重复，按完整主题匹配。
+  for (const d of discovery.value?.vehicles ?? []) m.set(d.topic_prefix || d.key, d)
   return m
 })
-const heardOf = (v: VdaVehicleInfo) => heard.value.get(`${v.manufacturer}/${v.serial_number}`)
+const heardOf = (v: VdaVehicleInfo) => heard.value.get(v.topic_prefix)
 const alive = (d: DiscoveredVehicle | undefined) => !!d && d.connection_state === 'ONLINE' && d.silent_s < ALIVE_S
+function pauseNotice(v: VdaVehicleInfo) {
+  const h = heardOf(v)
+  if (h && alive(h) && (h.paused === true && !v.device_paused || h.paused === false && v.device_paused)) {
+    return { label: 'vehicles.pauseUnknown', text: 'vehicles.pauseMismatch' }
+  }
+  if (v.device_paused) return { label: 'vehicle.status.paused.label', text: canResume(v) ? 'vehicles.resumeHint' : 'vehicles.devicePaused' }
+  return v.paused ? { label: 'vehicle.status.paused.label', text: 'vehicles.kernelPaused' } : null
+}
 
 function ago(s: number): string {
   if (s < 3) return tr('vehicles.justNow')
@@ -103,6 +120,15 @@ function alignment(v: VdaVehicleInfo): { delta: number | null; moving: boolean }
   return { delta: Math.hypot(p.x - pt.x, p.y - pt.y), moving }
 }
 
+function canResume(v: VdaVehicleInfo): boolean {
+  const h = heardOf(v)
+  if (!canControl.value || loadError.value || !discovery.value?.listening || !h || !alive(h)) return false
+  if (!v.topic_prefix || !v.current_position || !h.node_known || h.last_node_id !== v.current_position) return false
+  return v.device_paused === true && h.paused === true && h.driving === false && !h.errors.length &&
+    v.state === 'IDLE' && v.proc_state === 'IDLE' && !v.transport_order && !Object.values(v.errors).some(Boolean) &&
+    ['TO_BE_UTILIZED', 'TO_BE_RESPECTED'].includes(v.integration_level)
+}
+
 function checks(v: VdaVehicleInfo): Check[] {
   const h = heardOf(v)
   const broker: Check = alive(h)
@@ -115,11 +141,14 @@ function checks(v: VdaVehicleInfo): Check[] {
           ? tr('vehicles.check.brokerStale', { ago: ago(h.silent_s) })
           : tr('vehicles.check.brokerNone', { prefix: v.topic_prefix }),
       }
+  const pause = pauseNotice(v)
   let kernel: Check
   if (v.state === 'UNKNOWN') {
     kernel = { key: 'kernel', title: tr('vehicles.check.kernel'), tone: broker.tone === 'ok' ? 'busy' : 'muted', text: broker.tone === 'ok' ? tr('vehicles.check.establishing') : tr('vehicles.check.waitConnect') }
   } else if (v.errors['vda5050:errors.fatal']) {
     kernel = { key: 'kernel', title: tr('vehicles.check.kernel'), tone: 'err', text: tr('vehicles.check.vehicleFault', { error: v.errors['vda5050:errors.fatal'] }) }
+  } else if (pause) {
+    kernel = { key: 'kernel', title: tr('vehicles.check.kernel'), tone: 'warn', text: tr(pause.text) }
   } else if (v.integration_level !== 'TO_BE_UTILIZED') {
     kernel = { key: 'kernel', title: tr('vehicles.check.kernel'), tone: 'warn', text: tr('vehicles.check.notDispatch') }
   } else {
@@ -168,7 +197,9 @@ function summary(v: VdaVehicleInfo): { tone: Tone; label: string; text: string }
   if (broker.tone === 'err') return { tone: 'err', label: tr('vehicles.summary.notConnected'), text: broker.text }
   if (kernel.tone === 'err') return { tone: 'err', label: tr('vehicles.summary.fault'), text: kernel.text }
   if (kernel.tone === 'busy' || kernel.tone === 'muted') return { tone: 'busy', label: tr('vehicles.summary.connecting'), text: kernel.text }
-  if (kernel.tone === 'warn') return { tone: 'warn', label: tr('vehicles.summary.notDispatch'), text: kernel.text }
+  if (kernel.tone === 'warn') {
+    return { tone: 'warn', label: tr(pauseNotice(v)?.label ?? 'vehicles.summary.notDispatch'), text: kernel.text }
+  }
   if (align.tone === 'err') return { tone: 'warn', label: tr('vehicles.summary.notAligned'), text: align.text }
   if (!v.current_position) return { tone: 'warn', label: tr('vehicles.positionUnknown'), text: route.text }
   if (route.tone === 'err') return { tone: 'warn', label: tr('vehicles.summary.notAligned'), text: route.text }
@@ -187,10 +218,48 @@ const markerOf = (v: VdaVehicleInfo) =>
 const TONE_COLOR: Record<Tone, string> = { ok: '#15803d', warn: '#b45309', err: '#c2312f', muted: '#8b94a1', busy: '#2563eb' }
 
 
-const openName = ref<string | null>(null)
+const openName = ref<string | null>(props.initialVehicle ?? null)
 const opened = computed(() => fleet.value.find((v) => v.name === openName.value) ?? null)
+const resuming = ref(false)
+
+function confirmResume(vehicle: VdaVehicleInfo) {
+  const { name, topic_prefix, current_position } = vehicle
+  if (resuming.value || !current_position || !canResume(vehicle)) return
+  confirm.warning({
+    title: tr('vehicles.resumeTitle', { name }),
+    content: tr('vehicles.resumeCheck', { point: current_position, topic: topic_prefix }),
+    positiveText: tr('vehicles.resumeConfirm'),
+    negativeText: tr('common.cancel'),
+    onPositiveClick: async () => {
+      if (resuming.value) return
+      resuming.value = true
+      try {
+        // 确认期间可能换车、换点或恢复行驶。服务端还会在站点锁内再次核对。
+        await Promise.all([refresh(), loadControl()])
+        const current = opened.value
+        if (!current || current.name !== name || current.topic_prefix !== topic_prefix ||
+            current.current_position !== current_position || !canResume(current)) {
+          message.warning(tr('vehicles.resumeChanged'))
+          return
+        }
+        const result = await bff.resumeVehicle(name, { topic_prefix, current_position })
+        if (result.ok && result.vehicle === name && result.level === 'TO_BE_RESPECTED') {
+          message.success(tr('vehicles.resumeDone', { name }))
+        } else {
+          message.warning(tr('vehicles.resumeUnconfirmed'))
+        }
+      } catch (error) {
+        message.error(tr('vehicles.resumeFailed', { err: friendlyError(error) }))
+      } finally {
+        await refresh()
+        resuming.value = false
+      }
+    },
+  })
+}
 
 async function enableDispatch(name: string) {
+  if (resuming.value || !opened.value || opened.value.name !== name || pauseNotice(opened.value)) return
   try {
     await api.setIntegrationLevel(name, 'TO_BE_UTILIZED')
     message.success(tr('vehicles.enabled', { name }))
@@ -324,6 +393,10 @@ const driveRoute = (name: string) => {
 
 
 const joining = ref<DiscoveredVehicle | null>(null)
+const joiningPaused = computed(() => {
+  const d = joining.value
+  return !!d && (heard.value.get(d.topic_prefix || d.key) ?? d).paused === true
+})
 const form = ref({ name: '', mapId: '', utilize: true })
 const showAdvanced = ref(false)
 const submitting = ref(false)
@@ -364,7 +437,7 @@ async function submitJoin() {
       version: d.version || '2.0',
       interface_name: d.interface_name,
       map_id: form.value.mapId.trim() || null,
-      utilize: form.value.utilize,
+      utilize: !joiningPaused.value && form.value.utilize,
     })
     joining.value = null
     if (result.warning) message.warning(`${name} · ${result.warning}`, { duration: 0, closable: true })
@@ -379,12 +452,14 @@ async function submitJoin() {
 }
 
 onMounted(() => {
+  void loadControl()
   void refresh()
   void loadModel()
   timer = window.setInterval(() => void refresh(true), 3000)
   modelTimer = window.setInterval(() => void loadModel(true), 30_000)
 })
 onBeforeUnmount(() => {
+  openName.value = null
   if (timer !== null) window.clearInterval(timer)
   if (modelTimer !== null) window.clearInterval(modelTimer)
   for (const t of Object.values(driveTimers)) window.clearTimeout(t)
@@ -519,12 +594,12 @@ onBeforeUnmount(() => {
           <small v-if="nameProblem" class="bad">{{ nameProblem }}</small>
           <small v-else>{{ tr('vehicles.join.nameHint') }}</small>
         </label>
-        <div class="switch-row" @click="!submitting && (form.utilize = !form.utilize)">
+        <div class="switch-row" @click="!submitting && !joiningPaused && (form.utilize = !form.utilize)">
           <div>
             <span>{{ tr('vehicles.join.enable') }}</span>
-            <small>{{ tr('vehicles.join.enableHint') }}</small>
+            <small>{{ tr(joiningPaused ? 'vehicles.join.paused' : 'vehicles.join.enableHint') }}</small>
           </div>
-          <NSwitch :value="form.utilize" :disabled="submitting" @click.stop @update:value="(v: boolean) => (form.utilize = v)" />
+          <NSwitch :value="!joiningPaused && form.utilize" :disabled="submitting || joiningPaused" @click.stop @update:value="(v: boolean) => (form.utilize = v)" />
         </div>
         <button class="disclosure" type="button" @click="showAdvanced = !showAdvanced">
           <ChevronRight :size="14" :stroke-width="1.75" :class="{ rot: showAdvanced }" />
@@ -582,8 +657,17 @@ onBeforeUnmount(() => {
               <span>{{ c.text }}</span>
             </div>
             <button
-              v-if="c.key === 'kernel' && c.tone === 'warn'"
+              v-if="c.key === 'kernel' && canResume(opened)"
+              class="sm"
+              :disabled="resuming"
+              @click="confirmResume(opened)"
+            >
+              {{ tr(resuming ? 'common.processing' : 'vehicles.resume') }}
+            </button>
+            <button
+              v-else-if="c.key === 'kernel' && c.tone === 'warn' && !pauseNotice(opened)"
               class="primary sm"
+              :disabled="resuming || !!loadError"
               @click="enableDispatch(opened.name)"
             >
               {{ tr('vehicles.detail.participate') }}
@@ -600,7 +684,7 @@ onBeforeUnmount(() => {
               v-if="c.key === 'drive' && c.tone !== 'busy'"
               class="sm"
               :class="{ primary: c.tone === 'muted' }"
-              :disabled="startingDrives.has(opened.name) || summary(opened).label !== tr('vehicles.summary.ready')"
+              :disabled="resuming || startingDrives.has(opened.name) || summary(opened).label !== tr('vehicles.summary.ready')"
               :title="summary(opened).label !== tr('vehicles.summary.ready') ? tr('vehicles.detail.readyOnly') : ''"
               @click="testDrive(opened)"
             >

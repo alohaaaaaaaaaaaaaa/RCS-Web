@@ -63,6 +63,7 @@ type Mode = 'site' | 'center'
 interface RouteState {
   tab: Tab
   mapId?: string
+  vehicleName?: string
   opsSection?: OpsSection
 }
 
@@ -356,12 +357,12 @@ function logout() {
           </NLayoutSider>
 
           <main class="main">
-            <MonitorView v-if="tab === 'monitor'" />
+            <MonitorView v-if="tab === 'monitor'" @open-vehicle="(vehicleName) => writeRoute({ tab: 'vehicles', vehicleName })" />
             <KeepAlive v-else-if="tab === 'editor'">
               <EditorView :initial-map-id="editorMapId" :active="tab === 'editor'" @map-open="onEditorMap" />
             </KeepAlive>
             <OrdersView v-else-if="tab === 'orders'" />
-            <VehicleOnboardingView v-else-if="tab === 'vehicles'" />
+            <VehicleOnboardingView v-else-if="tab === 'vehicles'" :initial-vehicle="current.vehicleName" />
             <OpsView v-else-if="tab === 'ops'" :section="opsSection" @navigate="goOps" />
             <ApprovalsView v-else-if="tab === 'approvals'" />
             <CenterView v-else-if="tab === 'center'" />

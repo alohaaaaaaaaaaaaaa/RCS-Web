@@ -9,7 +9,12 @@ from app.adapters.kernel_client.admission import GuardUnavailable
 from app.adapters.kernel_client.base import KernelGateway
 from app.application.fleet.admission import ensure_current_admission
 from app.application.fleet.discovery import get_discovery
-from app.application.fleet.model_state import TERMINAL_ORDER_STATES, VdaRegistry, VehicleStateError
+from app.application.fleet.model_state import (
+    TERMINAL_ORDER_STATES,
+    VdaRegistry,
+    VehicleStateError,
+    adapter_paused,
+)
 
 
 class PreflightError(ValueError):
@@ -175,11 +180,10 @@ async def validate_dispatch(
         if vehicle.get("paused") is not False:
             reasons.append(f"{name} 已暂停或暂停状态未知")
             continue
-        props = vehicle.get("properties") or {}
-        if isinstance(props, dict) and str(props.get("vda5050:paused")).lower() == "true":
-            reasons.append(f"{name} 车端尚未恢复")
-            continue
         try:
+            if adapter_paused(vehicle):
+                reasons.append(f"{name} 车端尚未恢复")
+                continue
             vda = registry.binding(vehicle)
         except VehicleStateError as exc:
             reasons.append(str(exc))

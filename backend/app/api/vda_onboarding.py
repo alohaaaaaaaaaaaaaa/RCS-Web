@@ -29,7 +29,12 @@ from app.application.audit.service import AuditService
 from app.application.fleet.activation import check_activation, set_checked_level
 from app.application.fleet.admission import ensure_current_admission
 from app.application.fleet.discovery import get_discovery
-from app.application.fleet.model_state import VehicleStateError, model_properties
+from app.application.fleet.model_state import (
+    VdaRegistry,
+    VehicleStateError,
+    adapter_paused,
+    model_properties,
+)
 from app.application.fleet.service import FleetError, FleetService
 from app.application.orders.service import OrderLedgerService
 from app.application.plant_model.path_directions import path_velocities
@@ -66,6 +71,7 @@ class VdaVehicleInfo(BaseModel):
     energy_level: int | float | None
     transport_order: str | None
     paused: bool
+    device_paused: bool | None
     errors: dict[str, str]
 
 
@@ -76,6 +82,20 @@ def _props(vehicle: dict[str, Any]) -> dict[str, str]:
 def _topic_prefix(interface_name: str, version: str, manufacturer: str, serial: str) -> str:
     major = "v2" if str(version).startswith("2") else "v1"
     return f"{interface_name}/{major}/{manufacturer}/{serial}"
+
+
+def _device_paused(vehicle: dict[str, Any]) -> bool | None:
+    # Diagnostics poll every few seconds. Use live properties here and validate
+    # the full model, point overrides and fresh state only when resuming.
+    try:
+        flag = adapter_paused(vehicle)
+        if flag is not None:
+            return flag
+        discovery = get_discovery()
+        binding = VdaRegistry({}).binding(vehicle)
+        return discovery.device_paused(binding) if discovery and binding else None
+    except VehicleStateError:
+        return None
 
 
 def _vda_info(vehicle: dict[str, Any]) -> VdaVehicleInfo | None:
@@ -108,6 +128,7 @@ def _vda_info(vehicle: dict[str, Any]) -> VdaVehicleInfo | None:
         energy_level=vehicle.get("energyLevel"),
         transport_order=vehicle.get("transportOrder"),
         paused=bool(vehicle.get("paused", False)),
+        device_paused=_device_paused(vehicle),
         errors={
             k: v for k, v in props.items() if k.startswith("vda5050:errors.")
         },

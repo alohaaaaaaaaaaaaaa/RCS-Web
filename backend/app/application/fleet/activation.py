@@ -8,7 +8,7 @@ from typing import Any
 
 from app.adapters.kernel_client.base import KernelGateway
 from app.application.fleet.discovery import get_discovery
-from app.application.fleet.model_state import VdaRegistry, VehicleStateError, model_properties
+from app.application.fleet.model_state import VdaRegistry, VehicleStateError, adapter_paused
 
 ADOPTION_WAIT_S = 4.0
 LEVEL_WAIT_S = 2.0
@@ -45,10 +45,9 @@ def _validate(
     if not discovery or discovery.confirmed_standstill(binding, since) != node:
         raise VehicleStateError(f"车辆 {name} 缺少与内核点位一致的最新停稳回报，或地图编号不符")
     if dispatch:
-        props = model_properties(vehicle)
         if (
             vehicle.get("paused") is not False
-            or str(props.get("vda5050:paused")).lower() == "true"
+            or adapter_paused(vehicle) is True
             or not discovery.dispatch_ready(binding, stationary=True)
         ):
             raise VehicleStateError(f"车辆 {name} 已暂停、离线或存在故障，请确认车端状态")

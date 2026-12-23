@@ -6,6 +6,7 @@ import asyncio
 import copy
 import re
 import time
+from dataclasses import replace
 from typing import Any, NotRequired, TypedDict
 
 from app.adapters.kernel_client.base import KernelGateway
@@ -22,6 +23,9 @@ class VehicleState(TypedDict):
     level: str | None
     vda_key: NotRequired[str]
     node: NotRequired[str]
+    device_paused: NotRequired[bool]
+    pause_owned: NotRequired[bool]
+    isolated: NotRequired[bool]
 
 
 class VehicleStateError(RuntimeError):
@@ -121,7 +125,7 @@ def model_properties(obj: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _vda_key(vehicle: dict[str, Any]) -> str | None:
+def vda_key(vehicle: dict[str, Any]) -> str | None:
     """Mirror the kernel filter. Incomplete VDA registration is never loopback."""
     props = model_properties(vehicle)
     identity = (
@@ -157,8 +161,8 @@ class VdaRegistry:
     def binding(self, vehicle: dict[str, Any]) -> VdaBinding | None:
         name = vehicle.get("name")
         definition = self._definitions.get(name, {})
-        configured = _vda_key(definition)
-        key = _vda_key(vehicle) or configured
+        configured = vda_key(definition)
+        key = vda_key(vehicle) or configured
         if not key:
             return None
         if configured and configured != key:
@@ -179,6 +183,17 @@ def _check_stopped(vehicle: dict[str, Any]) -> None:
         or vehicle.get("transportOrder")
     ):
         raise VehicleStateError(f"车辆 {vehicle.get('name')} 未确认停稳或仍有挂单，禁止改模")
+
+
+def adapter_paused(vehicle: dict[str, Any]) -> bool | None:
+    """The adapter mirrors the device flag independently of kernel.paused."""
+    flag = model_properties(vehicle).get("vda5050:paused")
+    if flag is None:
+        return None
+    value = str(flag).lower()
+    if value not in ("true", "false"):
+        raise VehicleStateError(f"车辆 {vehicle.get('name')} 车端暂停状态无效")
+    return value == "true"
 
 
 async def verify_paused_order_vehicle(
@@ -216,6 +231,53 @@ async def verify_paused_order_vehicle(
         await asyncio.sleep(PAUSE_POLL_S)
 
 
+async def _before_pause(
+    gateway: KernelGateway, states: dict[str, VehicleState], source: VdaRegistry,
+) -> dict[str, VdaBinding]:
+    """Capture the device state before issuing even the first temporary pause."""
+    since = time.monotonic()
+    deadline = since + PAUSE_TIMEOUT_S
+    while True:
+        vehicles = await gateway.list_vehicles()
+        if len(vehicles) != len(states) or {v["name"] for v in vehicles} != states.keys():
+            raise VehicleStateError("暂停前车辆清单发生变化")
+        waiting = []
+        bindings = {}
+        discovery = get_discovery()
+        for vehicle in vehicles:
+            name = vehicle["name"]
+            state = states[name]
+            _check_stopped(vehicle)
+            if (
+                vehicle.get("paused") is not state["paused"]
+                or vehicle.get("integrationLevel") != state["level"]
+            ):
+                raise VehicleStateError(f"车辆 {name} 暂停状态或调度等级已改变")
+            binding = source.binding(vehicle)
+            if (binding.key if binding else None) != state.get("vda_key"):
+                raise VehicleStateError(f"车辆 {name} 的车端标识已改变")
+            if not binding:
+                continue
+            sample = discovery.stationary_state(binding, since) if discovery else None
+            if not sample:
+                waiting.append(name)
+                continue
+            node, paused = sample
+            if (binding.node and binding.node != node) or node != state.get("node", node):
+                raise VehicleStateError(f"车辆 {name} 车端位置与内核位置不一致")
+            if adapter_paused(vehicle) not in (None, paused) or (state["paused"] and not paused):
+                waiting.append(name)
+                continue
+            state["node"] = node
+            state["device_paused"] = paused
+            bindings[name] = replace(binding, node=node)
+        if not waiting:
+            return bindings
+        if time.monotonic() >= deadline:
+            raise VehicleStateError(f"未收到一致的车端停稳及暂停状态：{waiting}")
+        await asyncio.sleep(PAUSE_POLL_S)
+
+
 async def pause_and_verify(
     gateway: KernelGateway,
     states: dict[str, VehicleState],
@@ -230,18 +292,41 @@ async def pause_and_verify(
         raise VehicleStateError("暂停前车辆清单与内核模型不一致")
     retained = {v["name"] for v in target_model.get("vehicles") or []}
     points = {p["name"] for p in target_model.get("points") or []}
-    for vehicle in await gateway.list_vehicles():
-        _check_stopped(vehicle)
+    bindings = await _before_pause(gateway, states, source)
 
     since: dict[str, float] = {}
+    pauses: dict[str, bool] = {}
+    levels: dict[str, str] = {}
     for name, state in states.items():
         since[name] = time.monotonic()
-        if not state["paused"]:
+        pauses[name] = state["paused"]
+        if name not in retained and "vda_key" in state:
+            # After PUT there is no adapter left to undo a physical pause.
+            # Withdraw dispatch eligibility while the vehicle is still attached.
+            if state["level"] == "TO_BE_UTILIZED":
+                state["isolated"] = True
+                await gateway.set_integration_level(name, "TO_BE_RESPECTED")
+                levels[name] = "TO_BE_RESPECTED"
+            continue
+        if not state["paused"] and not state.get("device_paused"):
+            # Other commands may have taken time. Never take ownership over
+            # a new operator pause or put a device we cannot safely resume on hold.
+            if binding := bindings.get(name):
+                discovery = get_discovery()
+                if (
+                    not discovery
+                    or discovery.resume_ready(binding, since=0, paused=False) != binding.node
+                ):
+                    raise VehicleStateError(
+                        f"车辆 {name} 车端状态已变化或未确认空闲，无法安全临时暂停"
+                    )
             try:
                 await gateway.pause_vehicle(name)
+                pauses[name] = True
+                state["pause_owned"] = True
             except Exception as exc:
                 raise VehicleStateError(f"暂停车辆 {name} 失败：{exc}") from exc
-    await _verify_states(gateway, dict.fromkeys(states, True), exact_fleet=True)
+    await _verify_states(gateway, pauses, exact_fleet=True, levels=levels)
 
     deadline = time.monotonic() + PAUSE_TIMEOUT_S
     while True:
@@ -253,17 +338,27 @@ async def pause_and_verify(
         for vehicle in vehicles:
             name = vehicle["name"]
             _check_stopped(vehicle)
-            if vehicle.get("paused") is not True:
+            if vehicle.get("paused") is not pauses[name]:
                 raise VehicleStateError(f"车辆 {name} 暂停状态已改变")
             node = vehicle.get("currentPosition")
             binding = source.binding(vehicle)
+            if (binding.key if binding else None) != states[name].get("vda_key"):
+                raise VehicleStateError(f"车辆 {name} 的车端标识已改变")
             if binding:
                 discovery = get_discovery()
-                reported = discovery.confirmed_pause(binding, since[name]) if discovery else None
-                if not reported:
+                if name not in retained and vehicle.get("integrationLevel") not in (
+                    "TO_BE_RESPECTED", "TO_BE_NOTICED", "TO_BE_IGNORED",
+                ):
+                    raise VehicleStateError(f"车辆 {name} 尚未退出调度，禁止移除")
+                paused = name in retained or states[name]["device_paused"]
+                reported = (
+                    discovery.confirmed_standstill(binding, since[name], paused=paused)
+                    if discovery else None
+                )
+                if not reported or adapter_paused(vehicle) not in (None, paused):
                     waiting.append(name)
                     continue
-                if node and reported != node:
+                if (node and reported != node) or reported != states[name]["node"]:
                     raise VehicleStateError(f"车辆 {name} 车端位置与内核位置不一致")
                 # Resync may legitimately have no kernel position. A fresh VDA
                 # report on a free node can re-establish it without guessing.
@@ -306,21 +401,26 @@ async def _wait_vda_restoration(
     registry: VdaRegistry,
     *,
     sent: dict[str, float] | None = None,
-) -> None:
+) -> dict[str, bool]:
     """Wait for adapter reattachment first, then for a fresh vehicle response."""
     if not keys:
-        return
-    deadline = time.monotonic() + RESTORE_TIMEOUT_S
+        return {}
+    since = time.monotonic()
+    deadline = since + RESTORE_TIMEOUT_S
     while True:
         vehicles = {v["name"]: v for v in await gateway.list_vehicles()}
         discovery = get_discovery()
         waiting = []
+        observed: dict[str, bool] = {}
         occupied: set[str] = set()
         for name, key in keys.items():
             vehicle = vehicles.get(name, {})
             expected = wanted[name]
             node = vehicle.get("currentPosition")
-            if vehicle.get("transportOrder") or vehicle.get("driving"):
+            if (
+                vehicle.get("transportOrder") or vehicle.get("driving")
+                or vehicle.get("procState") not in (None, "IDLE")
+            ):
                 raise VehicleStateError(f"车辆 {name} 恢复时仍有挂单或运动")
             if not node or vehicle.get("state") != "IDLE":
                 waiting.append(name)
@@ -331,17 +431,23 @@ async def _wait_vda_restoration(
             if node in occupied or node != expected.get("node", node):
                 raise VehicleStateError(f"车辆 {name} 恢复时点位冲突或已改变：{node}")
             occupied.add(node)
+            after = sent[name] if sent is not None else since
+            sample = discovery.stationary_state(binding, after) if discovery else None
+            if not sample or sample[0] != node or adapter_paused(vehicle) not in (None, sample[1]):
+                waiting.append(name)
+                continue
+            paused = sample[1]
+            observed[name] = paused
+            if expected.get("pause_owned") and (
+                not discovery or discovery.resume_ready(binding, since=after, paused=paused) != node
+            ):
+                waiting.append(name)
+                continue
             if sent is None:
                 continue
-            paused = expected["paused"]
-            reported = (
-                discovery.confirmed_standstill(binding, sent[name], paused=paused)
-                if discovery else None
-            )
-            flag = model_properties(vehicle).get("vda5050:paused")
             if (
-                vehicle.get("paused") is not paused or reported != node
-                or (flag is not None and str(flag).lower() != str(paused).lower())
+                vehicle.get("paused") is not expected["paused"]
+                or paused is not expected["device_paused"]
                 or (
                     not paused and expected["level"] == "TO_BE_UTILIZED"
                     and (not discovery or not discovery.dispatch_ready(binding, stationary=True))
@@ -349,7 +455,7 @@ async def _wait_vda_restoration(
             ):
                 waiting.append(name)
         if not waiting:
-            return
+            return observed
         if time.monotonic() >= deadline:
             raise VehicleStateError(f"车端暂停状态或位置恢复未确认：{waiting}")
         await asyncio.sleep(PAUSE_POLL_S)
@@ -381,27 +487,34 @@ async def restore_states(
     restore_levels: bool = True,
 ) -> None:
     """Restore pauses before re-enabling dispatch, also after a partial pause failure."""
-    wanted = {name: state for name, state in states.items() if not removed or name not in removed}
+    wanted = {
+        name: state.copy() for name, state in states.items()
+        if (not removed or name not in removed) and (
+            restore_levels or "vda_key" not in state
+            or state.get("pause_owned") or state.get("isolated")
+        )
+    }
     if not wanted:
         return
-    pauses = {name: state["paused"] for name, state in wanted.items()}
     # Older snapshots can have no saved level. Do not guess one.
     levels = {
         name: level
         for name, state in wanted.items()
-        if restore_levels and (level := state["level"])
+        if (restore_levels or state.get("isolated")) and (level := state["level"])
     }
-    current = await capture_states(gateway, names=set(wanted), require_levels=bool(levels))
+    model = await gateway.get_plant_model()
+    current = await capture_states(
+        gateway, names=set(wanted), require_levels=bool(levels), model=model,
+    )
     keys: dict[str, str] = {}
-    if restore_levels:
-        for name, state in wanted.items():
-            key = state.get("vda_key")
-            if not key and name in current:
-                key = current[name].get("vda_key")
-            if key:
-                keys[name] = key
+    for name, state in wanted.items():
+        key = state.get("vda_key")
+        if not key and name in current:
+            key = current[name].get("vda_key")
+        if key:
+            keys[name] = key
     try:
-        await _restore(gateway, wanted, keys, current, pauses, levels)
+        await _restore(gateway, wanted, keys, current, VdaRegistry(model), levels)
     except Exception as exc:
         try:
             await _hold_for_recovery(gateway, keys)
@@ -415,26 +528,41 @@ async def _restore(
     wanted: dict[str, VehicleState],
     keys: dict[str, str],
     current: dict[str, VehicleState],
-    pauses: dict[str, bool],
+    registry: VdaRegistry,
     levels: dict[str, str],
 ) -> None:
     errors: list[str] = []
-    registry = VdaRegistry(await gateway.get_plant_model() if keys else {})
-    await _wait_vda_restoration(gateway, wanted, keys, registry)
+    observed = await _wait_vda_restoration(gateway, wanted, keys, registry)
+    for name, device_paused in observed.items():
+        state = wanted[name]
+        # Old snapshots and interrupted writes cannot prove who paused a vehicle.
+        # Preserve any pause we find. Only a matching live operation may release it.
+        if not state.get("pause_owned"):
+            state["paused"] |= current[name]["paused"]
+            if (
+                device_paused and not state.get("device_paused") and not state["paused"]
+                and levels.get(name) == "TO_BE_UTILIZED"
+            ):
+                levels[name] = "TO_BE_RESPECTED"
+            state["device_paused"] = state["paused"] or device_paused or state.get(
+                "device_paused", False
+            )
+    pauses = {name: state["paused"] for name, state in wanted.items()}
     sent: dict[str, float] = {}
     for name, paused in pauses.items():
         if name not in current:
             errors.append(f"{name} 不存在")
             continue
         try:
-            # A model PUT resets kernel.paused to false even if the physical
-            # vehicle is still paused. Explicitly reissue stopPause in that case.
-            if name in keys or paused != current[name]["paused"]:
-                sent[name] = time.monotonic()
-                if paused:
-                    await gateway.pause_vehicle(name)
-                else:
+            sent[name] = time.monotonic()
+            if paused and (not current[name]["paused"] or observed.get(name) is False):
+                await gateway.pause_vehicle(name)
+            elif not paused and name in keys:
+                # PUT resets kernel.paused even when the device remains paused.
+                if wanted[name].get("pause_owned") and (observed[name] or current[name]["paused"]):
                     await gateway.resume_vehicle(name)
+            elif not paused and current[name]["paused"]:
+                await gateway.resume_vehicle(name)
         except Exception as exc:
             errors.append(f"{name}：{exc}")
     if errors:

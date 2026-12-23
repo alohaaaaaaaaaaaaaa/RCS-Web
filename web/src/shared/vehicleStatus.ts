@@ -29,17 +29,28 @@ export function statusHint(status: VehicleStatus): string {
   return useI18n().t(`vehicle.status.${status}.hint`)
 }
 
-export function vehicleStatus(v: Pick<VehicleState, 'state' | 'integrationLevel' | 'paused'>): VehicleStatus {
+type StatusFields = Pick<VehicleState, 'state' | 'integrationLevel' | 'paused' | 'properties'>
+
+// 重新加载模型后内核 paused 可能已复位，车端仍保持暂停。不能用车端属性替代释放挂单所需的内核暂停确认。
+export function devicePaused(v: Pick<VehicleState, 'properties'>): boolean {
+  const props = v.properties
+  const paused = Array.isArray(props)
+    ? props.find((entry) => (entry?.name ?? entry?.key) === 'vda5050:paused')?.value
+    : props?.['vda5050:paused']
+  return paused === true || (typeof paused === 'string' && paused.trim().toLowerCase() === 'true')
+}
+
+export function vehicleStatus(v: StatusFields): VehicleStatus {
   if (v.state === 'UNKNOWN') return 'offline'
   if (v.state === 'ERROR' || v.state === 'UNAVAILABLE') return 'error'
-  if (v.paused) return 'paused'
+  if (v.paused || devicePaused(v)) return 'paused'
   if (v.integrationLevel !== 'TO_BE_UTILIZED') return 'standby'
   if (v.state === 'EXECUTING') return 'executing'
   if (v.state === 'CHARGING') return 'charging'
   return 'idle'
 }
 
-export function canDispatch(v: Pick<VehicleState, 'state' | 'integrationLevel' | 'paused'>): boolean {
+export function canDispatch(v: StatusFields): boolean {
   const s = vehicleStatus(v)
   return s === 'idle' || s === 'executing' || s === 'charging'
 }

@@ -33,6 +33,7 @@ export interface VdaVehicleInfo {
   energy_level: number | null
   transport_order: string | null
   paused: boolean
+  device_paused: boolean | null
   errors: Record<string, string>
 }
 
@@ -72,6 +73,7 @@ export interface VdaDiagnostics {
 /** 在 Broker 上听到的车 */
 export interface DiscoveredVehicle {
   key: string
+  topic_prefix?: string
   interface_name: string
   manufacturer: string
   serial_number: string
@@ -83,6 +85,7 @@ export interface DiscoveredVehicle {
   position: { x: number; y: number; theta?: number } | null
   battery: number | null
   driving: boolean | null
+  paused?: boolean | null
   errors: { errorType?: string; errorDescription?: string }[]
   registered_as: string | null
   node_known: boolean
@@ -320,6 +323,11 @@ export const bff = {
     }>('/integration/vda5050/onboard', { method: 'POST', body: JSON.stringify(body) }),
   vdaRemove: (name: string) =>
     request<{ ok: boolean }>(`/integration/vda5050/vehicles/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  resumeVehicle: (name: string, body: { topic_prefix: string; current_position: string }) =>
+    request<{ ok: boolean; vehicle: string; level: string }>(
+      `/vehicles/${encodeURIComponent(name)}/resume`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   resyncPosition: (name: string) =>
     request<{ name: string; currentPosition: string | null }>(
       `/vehicles/${encodeURIComponent(name)}/resync`,

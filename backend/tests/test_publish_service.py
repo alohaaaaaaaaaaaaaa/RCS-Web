@@ -469,7 +469,8 @@ async def test_publish_keeps_kernel_vehicles_ignoring_map(session, monkeypatch) 
     """车辆不归地图管：地图里没有车 / 车不一样，发布后内核里的车辆定义保持不变。"""
     fake = FakeKernel()
     discovery = Mock()
-    discovery.confirmed_pause.return_value = "A"
+    discovery.stationary_state.side_effect = lambda *_: ("A", fake.vehicles[0]["paused"])
+    discovery.resume_ready.return_value = "A"
     discovery.confirmed_standstill.return_value = "A"
     monkeypatch.setattr("app.application.fleet.model_state.get_discovery", lambda: discovery)
     vda_vehicle = {
@@ -493,7 +494,8 @@ async def test_publish_keeps_kernel_vehicles_ignoring_map(session, monkeypatch) 
     assert [x["name"] for x in fake.model["vehicles"]] == ["V1"]
     assert fake.model["vehicles"][0]["properties"] == vda_vehicle["properties"]
     assert fake.model["vehicles"][0]["maxVelocity"] == 1500
-    assert discovery.confirmed_pause.call_args.args[0].key == "uagv/v2/acme/SN-1"
+    assert discovery.confirmed_standstill.call_args.args[0].key == "uagv/v2/acme/SN-1"
+    assert fake.resumed == ["V1"]
 
 
 async def test_first_publish_uses_map_vehicles_when_kernel_has_none(session) -> None:
@@ -505,6 +507,62 @@ async def test_first_publish_uses_map_vehicles_when_kernel_has_none(session) -> 
     await session.refresh(job)
     assert job.state == "ACTIVE"
     assert [x["name"] for x in fake.model["vehicles"]] == ["V1"]
+
+
+@pytest.mark.parametrize("scenario", ["publish", "rollback", "restart"])
+async def test_publish_never_releases_a_device_pause_it_cannot_own(
+    session, monkeypatch, scenario,
+):
+    kernel = FakeKernel()
+    kernel.model = payload()
+    kernel.model["vehicles"][0]["properties"] = [
+        {"name": "vda5050:manufacturer", "value": "acme"},
+        {"name": "vda5050:serialNumber", "value": "1001"},
+    ]
+    device_paused = scenario != "restart"
+    discovery = Mock()
+    discovery.stationary_state.side_effect = lambda *_: ("A", device_paused)
+    discovery.confirmed_standstill.return_value = "A"
+    discovery.resume_ready.return_value = "A"
+    monkeypatch.setattr("app.application.fleet.model_state.get_discovery", lambda: discovery)
+    m = await setup_map(session)
+    version = await add_version(session, m, 1, {**payload(), "name": "New"})
+    svc, job = await make_job(session, kernel, version)
+    if scenario == "restart":
+        import asyncio
+
+        pause = kernel.pause_vehicle
+        put = kernel.put_plant_model
+
+        async def start_pause(name):
+            nonlocal device_paused
+            await pause(name)
+            device_paused = True
+
+        async def interrupted_put(model):
+            await put(model)
+            kernel.vehicles[0]["paused"] = False
+            raise asyncio.CancelledError
+
+        kernel.pause_vehicle = start_pause
+        kernel.put_plant_model = interrupted_put
+        with pytest.raises(asyncio.CancelledError):
+            await svc.execute(job.id)
+        await session.refresh(job)
+        saved = job.pre_publish_model["vehicle_states"]["V1"]
+        assert saved["device_paused"] is False and saved["pause_owned"]
+        await svc.recover(job)
+        assert kernel.vehicles[0]["integrationLevel"] == "TO_BE_RESPECTED"
+    elif scenario == "rollback":
+        kernel.fail_puts = 1
+        with pytest.raises(PublishError, match="simulated put failure"):
+            await svc.execute(job.id)
+    else:
+        await svc.execute(job.id)
+    assert job.state == ("ROLLED_BACK" if scenario == "rollback" else "ACTIVE")
+    assert kernel.paused == (["V1"] if scenario == "restart" else [])
+    assert device_paused and not kernel.resumed
+    assert kernel.vehicles[0]["paused"] is False
 
 
 async def test_first_publish_verify_failure_restores_pre_publish_model(session):

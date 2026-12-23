@@ -61,6 +61,7 @@ export interface VehicleState {
   name: string
   state: string
   paused?: boolean
+  properties?: Record<string, unknown> | { name?: string; key?: string; value?: unknown }[]
   procState: string
   currentPosition: string | null
   precisePosition: Triple | null

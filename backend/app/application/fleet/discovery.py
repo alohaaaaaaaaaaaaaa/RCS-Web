@@ -57,6 +57,7 @@ class _Evidence:
     driving: bool
     paused: bool
     dispatchable: bool
+    resume_safe: bool
 
 
 @dataclass
@@ -376,10 +377,19 @@ class VdaDiscovery:
                 return None
         elif not v.last_node_id:
             return None
+        # A pause may be the only thing holding back an old route or action.
+        # orderId can still refer to the last completed order on an idle AGV.
+        actions = payload.get("actionStates")
+        automatic = payload.get("operatingMode") in ("AUTOMATIC", "SEMIAUTOMATIC")
         return _Evidence(
             v.last_node_id, v.map_id, v.driving, v.paused,
-            not v.paused and payload.get("operatingMode") in ("AUTOMATIC", "SEMIAUTOMATIC")
-            and all(e["errorLevel"] == "WARNING" for e in errors),
+            not v.paused and automatic and all(e["errorLevel"] == "WARNING" for e in errors),
+            automatic and not errors and payload.get("nodeStates") == []
+            and payload.get("edgeStates") == [] and isinstance(actions, list)
+            and all(
+                isinstance(a, dict) and a.get("actionStatus") in ("FINISHED", "FAILED")
+                for a in actions
+            ),
         )
 
     def _notify_admission(self) -> None:
@@ -438,22 +448,56 @@ class VdaDiscovery:
     def confirmed_pause(self, binding: VdaBinding, since: float) -> str | None:
         return self.confirmed_standstill(binding, since, paused=True)
 
+    def device_paused(self, binding: VdaBinding) -> bool | None:
+        """Display the device flag only for the registered vehicle at this point."""
+        with self._lock:
+            v = self._seen.get(binding.key)
+            evidence = self._fresh(v, time.monotonic()) if v else None
+            if (
+                not evidence or not binding.node or evidence.node != binding.node
+                or not binding.matches_map(evidence.node, evidence.map_id)
+            ):
+                return None
+            return evidence.paused
+
+    def resume_ready(
+        self, binding: VdaBinding, *, since: float, paused: bool = True
+    ) -> str | None:
+        """Require an idle device on the same node before and after stopPause."""
+        with self._lock:
+            v = self._seen.get(binding.key)
+            evidence = self._fresh(v, time.monotonic()) if v else None
+            if (
+                not v or v.sampled_at < since or not evidence or not evidence.resume_safe
+                or evidence.driving or evidence.paused is not paused
+                or evidence.node != binding.node
+                or not binding.matches_map(evidence.node, evidence.map_id)
+            ):
+                return None
+            return evidence.node
+
     def confirmed_standstill(
         self, binding: VdaBinding, since: float, *, paused: bool | None = None
     ) -> str | None:
         """A stationary vehicle can be confirmed even if it may not accept work."""
+        sample = self.stationary_state(binding, since)
+        if not sample or (paused is not None and sample[1] is not paused):
+            return None
+        return sample[0]
+
+    def stationary_state(self, binding: VdaBinding, since: float) -> tuple[str, bool] | None:
+        """Read the node and device pause from a single stationary report."""
         with self._lock:
             v = self._seen.get(binding.key)
             if v is None or v.sampled_at < since:
                 return None
             evidence = self._fresh(v, time.monotonic())
             if (
-                not evidence or evidence.driving
-                or (paused is not None and evidence.paused is not paused)
+                not evidence or evidence.driving or not evidence.node
                 or not binding.matches_map(evidence.node, evidence.map_id)
             ):
                 return None
-            return evidence.node
+            return evidence.node, evidence.paused
 
     def vehicles(self) -> list[dict[str, Any]]:
         with self._lock:
