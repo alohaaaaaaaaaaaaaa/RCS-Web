@@ -3,6 +3,7 @@
 import asyncio
 import sys
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -13,11 +14,16 @@ import stress_model
 from app.adapters.kernel_client.admission import GuardUnavailable, PermitPublisher
 from app.adapters.kernel_client.http import HttpKernelGateway, KernelApiError
 from app.adapters.kernel_client.pool import close_client
+from app.adapters.persistence.models import Base, Site
 from app.application.fleet.admission import ensure_current_admission, run_admission
 from app.application.fleet.discovery import VdaDiscovery, set_discovery
 from app.application.orders.preflight import PreflightError, validate_dispatch
+from app.application.orders.service import OrderLedgerService, recovery_token, same_attempt
+from app.application.orders.sync import handle_order_event
+from app.application.orders.withdrawal import queued_failure
 from app.application.plant_model.precheck import compile_model
 from app.core.config import get_settings
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 STARTS = {"V1": "P-0-0", "V2": "P-2-0"}
 
@@ -161,6 +167,15 @@ async def check_closed(kernel: HttpKernelGateway, name: str, point: str) -> None
 async def scenarios(kernel: HttpKernelGateway, publisher: PermitPublisher) -> None:
     await install(kernel)
     await check_closed(kernel, "MissingHeartbeat", "P-0-1")
+    await send(kernel, "CancelQueued", "P-0-2", "V1", guard_closed=True)
+    await expect_order(kernel, "CancelQueued", "DISPATCHABLE", intended="V1")
+    before = await kernel.get_transport_order("CancelQueued")
+    await kernel.withdraw_order("CancelQueued")
+    after = await kernel.get_transport_order("CancelQueued")
+    assert queued_failure(after, {
+        "creation_time": before["creationTime"], "kernel_state": before["state"],
+    }), after
+    print("PASS queued withdrawal identified from the 7.5 FAILED receipt and history")
     async with heartbeat(publisher):
         await kernel.trigger_dispatcher()
         await expect_order(kernel, "MissingHeartbeat", "FINISHED", "V1")
@@ -317,6 +332,70 @@ async def check_one_way(kernel: HttpKernelGateway, publisher: PermitPublisher) -
         print("PASS preflight rejects a one-way dead end and accepts the reverse stop sequence")
 
 
+async def check_recovery(kernel: HttpKernelGateway, publisher: PermitPublisher) -> None:
+    """Deliver only the deletion frame to the ledger, then recover a different, lost job."""
+    await install(kernel)
+    engine = create_async_engine("sqlite+aiosqlite://")
+    site_id = uuid.uuid4()
+
+    async def deletion(name: str) -> dict[str, Any]:
+        async for kind, frame in kernel.sse(events=("/events/transportOrders",)):
+            if (
+                kind and "transportOrders" in kind and frame.get("currentObjectState") is None
+                and (frame.get("previousObjectState") or {}).get("name") == name
+            ):
+                return frame
+        raise AssertionError(f"Stream ended before {name} deletion")
+
+    def job(point: str) -> dict[str, Any]:
+        return {
+            "incompleteName": False, "intendedVehicle": "V1",
+            "destinations": [{"locationName": point, "operation": "MOVE"}],
+        }
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with (
+            heartbeat(publisher),
+            AsyncSession(engine, expire_on_commit=False) as db,
+            asyncio.timeout(45),
+        ):
+            db.add(Site(id=site_id, code=get_settings().site_id, name="Isolated test"))
+            await db.commit()
+            service = OrderLedgerService(db, kernel)
+            row, _ = await service.record_order(site_id, "Swept", job("P-0-1"))
+            stale = recovery_token(row)
+            await send(kernel, "Swept", "P-0-1", "V1")
+            await expect_order(kernel, "Swept", "FINISHED", "V1", intended="V1")
+            frame = await deletion("Swept")
+            assert await handle_order_event(db, frame)
+            assert row.state == "FINISHED" and row.processing_vehicle == "V1"
+            denied = await service.apply_reconcile(site_id, replays={"Swept": stale})
+            assert denied["failed_count"] == 1 and not denied["replayed_count"]
+            print("PASS deletion alone records completion and prevents replay")
+
+            row, _ = await service.record_order(site_id, "Recovered", job("P-0-2"))
+            result = await service.apply_reconcile(
+                site_id, replays={"Recovered": recovery_token(row)},
+            )
+            assert result["replayed_count"] == 1, result
+            await expect_order(kernel, "Recovered", "FINISHED", "V1", intended="V1")
+            snapshot = await kernel.get_transport_order("Recovered")
+            assert row.replay_id and same_attempt(row, snapshot)
+            old = {**frame["previousObjectState"], "name": "Recovered"}
+            assert not await handle_order_event(db, {**frame, "previousObjectState": old})
+            assert row.state != "FINISHED"
+            result = await service.apply_reconcile(site_id)
+            assert not result["replayed_count"] and row.state == "FINISHED"
+            assert row.processing_vehicle == "V1"
+            frame = await deletion("Recovered")
+            assert same_attempt(row, frame["previousObjectState"])
+            print("PASS replay marker survives HTTP and SSE and missed completion is reconciled")
+    finally:
+        await engine.dispose()
+
+
 async def main() -> None:
     base = f"http://127.0.0.1:{int(sys.argv[1])}/v1"
     key = sys.stdin.readline().strip()
@@ -334,10 +413,15 @@ async def main() -> None:
                 except (httpx.TransportError, KernelApiError):
                     await asyncio.sleep(0.3)
         assert version["baselineVersion"] == "7.5.0", version
-        await scenarios(kernel, PermitPublisher(client, base, key))
-        await model_switch(kernel)
-        await revoke_while_queued(kernel)
-        await check_one_way(kernel, PermitPublisher(client, base, key))
+        if sys.argv[2] == "dispatch":
+            await scenarios(kernel, PermitPublisher(client, base, key))
+            await model_switch(kernel)
+            await revoke_while_queued(kernel)
+            await check_one_way(kernel, PermitPublisher(client, base, key))
+        elif sys.argv[2] == "recovery":
+            await check_recovery(kernel, PermitPublisher(client, base, key))
+        else:
+            raise ValueError("Unknown kernel test suite")
 
 
 if __name__ == "__main__":

@@ -126,17 +126,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         admission_task = asyncio.create_task(run_admission(discovery, sync_stop))
 
         if settings.enable_order_sync:
-            from app.application.orders.sync import run_order_sync
-
-            sync_task = asyncio.create_task(
-                run_order_sync(SessionLocal, HttpKernelGateway, sync_stop)
-            )
-            logger.info("order event sync started (kernel SSE)")
-
             from app.application.orders.sync import (
+                run_order_sync,
                 run_order_watchdog,
                 run_periodic_reconcile,
             )
+
+            reconcile_wakeup = asyncio.Event()
+            sync_task = asyncio.create_task(
+                run_order_sync(
+                    SessionLocal, HttpKernelGateway, sync_stop, reconcile_wakeup=reconcile_wakeup
+                )
+            )
+            logger.info("order event sync started (kernel SSE)")
 
             reconcile_task = asyncio.create_task(
                 run_periodic_reconcile(
@@ -145,6 +147,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     sync_stop,
                     settings.reconcile_interval_s,
                     settings.reconcile_auto_apply,
+                    reconcile_wakeup=reconcile_wakeup,
                 )
             )
             logger.info("periodic reconcile started (every %ss)", settings.reconcile_interval_s)

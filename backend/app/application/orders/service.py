@@ -28,6 +28,12 @@ from app.application.fleet.discovery import get_discovery
 from app.application.fleet.model_state import VdaRegistry, VehicleStateError
 from app.application.orders.notify import dispatch as dispatch_webhook
 from app.application.orders.preflight import PreflightError, validate_dispatch
+from app.application.orders.withdrawal import (
+    QUEUED,
+    has_execution_history,
+    queued_failure,
+    unassigned,
+)
 from app.core.model_lock import order_submission_lock
 
 logger = logging.getLogger("rcsweb.orders")
@@ -67,6 +73,7 @@ KERNEL_TO_LEDGER = {
     "ACTIVE": "CREATED",
     "DISPATCHABLE": "DISPATCHABLE",
     "BEING_PROCESSED": "DISPATCHED",
+    "TRAVELLING": "DISPATCHED",
     "FINISHED": "FINISHED",
     "WITHDRAWN": "WITHDRAWN",
     "FAILED": "FAILED",
@@ -75,6 +82,7 @@ KERNEL_TO_LEDGER = {
 
 _FINAL = ("FINISHED", "WITHDRAWN", "FAILED")
 _EXECUTED = ("BEING_PROCESSED", "TRAVELLING", "FINISHED")
+_REPLAY_PROPERTY = "rcs:replayId"
 OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING", "WITHDRAWING")
 
 
@@ -98,19 +106,56 @@ class LedgerStatus(NamedTuple):
     state: str
     processing_vehicle: str | None
     execution_seen_at: datetime | None
+    conflicting_vehicles: list[str] | None
+    recovery_revision: uuid.UUID | None
+    replay_id: uuid.UUID | None
 
 
 def execution_observed(row: OrderLedger | LedgerStatus) -> bool:
     return (
-        row.state == "DISPATCHED" or bool(row.processing_vehicle)
+        row.state == "DISPATCHED" or bool(row.processing_vehicle) or bool(row.conflicting_vehicles)
         or row.execution_seen_at is not None
     )
 
 
 def can_confirm_missing(row: OrderLedger) -> bool:
-    return row.state in ("RECONCILING", "WITHDRAWING") or (
-        row.state in OPEN_STATES and execution_observed(row)
-    )
+    return row.state in OPEN_STATES
+
+
+def replay_allowed(row: OrderLedger | LedgerStatus) -> bool:
+    return row.state in ("CREATED", "DISPATCHABLE") and not execution_observed(row)
+
+
+def recovery_token(row: OrderLedger | LedgerStatus) -> str:
+    """Old rows use their immutable id until their first write after upgrade."""
+    return str(row.recovery_revision or row.id)
+
+
+def same_attempt(row: OrderLedger | LedgerStatus, order: dict[str, Any]) -> bool:
+    """HTTP v1 returns a list of properties, SSE returns a map."""
+    props = order.get("properties")
+    if isinstance(props, list):
+        markers = [
+            p.get("value") for p in props
+            if isinstance(p, dict) and p.get("key") == _REPLAY_PROPERTY
+        ]
+        if len(markers) > 1:
+            return False
+        marker = markers[0] if markers else None
+    else:
+        marker = props.get(_REPLAY_PROPERTY) if isinstance(props, dict) else None
+    return marker == (str(row.replay_id) if row.replay_id else None)
+
+
+def _replay_payload(row: OrderLedger) -> dict[str, Any]:
+    payload = dict(row.payload)
+    properties = payload.get("properties") or []
+    if isinstance(properties, dict):
+        properties = [{"key": key, "value": value} for key, value in properties.items()]
+    payload["properties"] = [
+        prop for prop in properties if prop.get("key") != _REPLAY_PROPERTY
+    ] + [{"key": _REPLAY_PROPERTY, "value": str(row.replay_id)}]
+    return payload
 
 
 def processing_vehicle(order: dict[str, Any]) -> str | None:
@@ -132,11 +177,15 @@ def _remember_execution(
     if not vehicle or row.processing_vehicle == vehicle:
         return learned
     if row.processing_vehicle:
+        involved = row.conflicting_vehicles or [row.processing_vehicle]
+        if vehicle in involved:
+            return learned
+        row.conflicting_vehicles = [*involved, vehicle]
         logger.warning(
             "conflicting processing vehicle for %s: recorded %s, received %s",
             row.kernel_name, row.processing_vehicle, vehicle,
         )
-        return learned
+        return True
     row.processing_vehicle = vehicle
     return True
 
@@ -176,79 +225,96 @@ class OrderLedgerService:
     async def remember_assignments(
         self, site_id: uuid.UUID, orders: Iterable[dict[str, Any]],
     ) -> None:
-        """Fill gaps from snapshots without changing order state or emitting extra events."""
-        assigned: dict[str, str] = {}
-        started: dict[str, str] = {}
+        """Retain execution evidence without taking row locks on every polling cycle."""
+        candidates: dict[str, list[dict[str, Any]]] = {}
         for order in orders:
             name = order.get("name")
-            if not name:
-                continue
-            if vehicle := processing_vehicle(order):
-                assigned[name] = vehicle
-            elif order.get("state") in _EXECUTED:
-                started[name] = order["state"]
-        if not (assigned or started):
+            if isinstance(name, str) and name and (
+                processing_vehicle(order) or order.get("state") in _EXECUTED
+                or has_execution_history(order)
+            ):
+                candidates.setdefault(name, []).append(order)
+        if not candidates:
             return
-        # Serialize with SSE and replay. Only the first observation writes a row.
-        rows = (await self._session.scalars(
-            select(OrderLedger)
-            .options(load_only(
+        observations = await self._session.execute(
+            select(
                 OrderLedger.kernel_name, OrderLedger.processing_vehicle,
-                OrderLedger.execution_seen_at,
+                OrderLedger.execution_seen_at, OrderLedger.conflicting_vehicles,
+            ).where(
+                OrderLedger.site_id == site_id,
+                kernel_name_filter(self._session, candidates.keys()),
+            )
+        )
+        changed = []
+        for name, first, seen, conflicts in observations:
+            known = conflicts or ([first] if first else [])
+            if not seen or any(
+                (v := processing_vehicle(o)) and v not in known for o in candidates[name]
+            ):
+                changed.append(name)
+        if not changed:
+            return
+        # A concurrent SSE frame may have changed the first vehicle since the projection.
+        stmt = select(OrderLedger)
+        # A partial populate_existing would expire columns on an order already
+        # being used by withdrawal or detail handlers. Keep monitor reads narrow.
+        if not any(isinstance(obj, OrderLedger) for obj in self._session.identity_map.values()):
+            stmt = stmt.options(load_only(
+                OrderLedger.kernel_name, OrderLedger.processing_vehicle,
+                OrderLedger.execution_seen_at, OrderLedger.conflicting_vehicles,
+                OrderLedger.replay_id, OrderLedger.recovery_revision,
             ))
-            .where(
-                OrderLedger.site_id == site_id, OrderLedger.processing_vehicle.is_(None),
-                or_(
-                    kernel_name_filter(self._session, assigned.keys()),
-                    OrderLedger.execution_seen_at.is_(None)
-                    & kernel_name_filter(self._session, started.keys()),
-                ),
-            ).order_by(OrderLedger.id).with_for_update()
-        )).all()
-        if rows:
-            for row in rows:
-                _remember_execution(
-                    row, assigned.get(row.kernel_name), started.get(row.kernel_name)
-                )
-            await self._session.commit()
+        rows = await self._session.scalars(
+            stmt.where(
+                OrderLedger.site_id == site_id,
+                kernel_name_filter(self._session, changed),
+            ).order_by(OrderLedger.id).with_for_update().execution_options(populate_existing=True)
+        )
+        for row in rows:
+            for order in candidates[row.kernel_name]:
+                if same_attempt(row, order):
+                    _remember_execution(row, processing_vehicle(order), "BEING_PROCESSED")
+        await self._session.commit()
 
     async def verify_order_detached(self, row: OrderLedger) -> None:
         """A missing order alone does not prove that a vehicle has stopped."""
         vehicles = await self._gateway.list_vehicles()
-        for attached in vehicles:
-            if attached.get("transportOrder") != row.kernel_name:
-                continue
-            # A vehicle may still report a missing order after a kernel restart.
-            # Preserve that evidence even when this recovery attempt is refused.
-            actual = attached.get("name")
-            name = actual if isinstance(actual, str) and actual.strip() else None
-            if _remember_execution(row, name, "BEING_PROCESSED"):
-                await self._session.commit()
+        attached = [v for v in vehicles if v.get("transportOrder") == row.kernel_name]
+        if attached:
+            # Scan all attachments before refusing so even transient conflicts survive.
+            for connected in attached:
+                actual = connected.get("name")
+                name = actual if isinstance(actual, str) and actual.strip() else None
+                _remember_execution(row, name, "BEING_PROCESSED")
+            await self._session.commit()
             raise VehicleStateError("车辆仍挂有该订单，请先核实现场")
         fleet = {v["name"]: v for v in vehicles if v.get("name")}
         if not fleet or len(fleet) != len(vehicles):
             raise VehicleStateError("无法确认现场车辆清单")
         model = await self._gateway.get_plant_model()
         registry = VdaRegistry(model)
-        definitions = {v["name"]: v for v in model.get("vehicles") or [] if v.get("name")}
-        # If no assignment was captured, a disconnected event stream may have
-        # missed a dispatch. Check every possible vehicle, not an empty set.
-        known = row.processing_vehicle or row.payload.get("intendedVehicle")
-        if not known and "vehicles" in model and definitions.keys() != fleet.keys():
-            raise VehicleStateError("现场车辆清单与地图不一致")
-        for name in ([known] if known else fleet):
-            truck = fleet.get(name)
+        # Intended vehicles are not evidence of execution. If assignments are unknown
+        # or contradictory, verify the complete fleet, including all recorded names.
+        known = row.processing_vehicle if not row.conflicting_vehicles else None
+        if not known:
+            definitions = {v["name"] for v in model.get("vehicles") or [] if v.get("name")}
+            if "vehicles" in model and definitions != fleet.keys():
+                raise VehicleStateError("现场车辆清单与地图不一致")
+            if not set(row.conflicting_vehicles or []).issubset(fleet):
+                raise VehicleStateError("现场缺少曾经挂单的车辆，请先核实现场")
+        for vehicle_name in ([known] if known else fleet):
+            truck = fleet.get(vehicle_name)
             if (
                 not truck or truck.get("state") != "IDLE" or truck.get("transportOrder")
                 or truck.get("driving") or truck.get("procState") not in ("IDLE", None)
             ):
-                raise VehicleStateError(f"尚未确认车辆 {name} 已空闲，请先核实现场")
+                raise VehicleStateError(f"尚未确认车辆 {vehicle_name} 已空闲，请先核实现场")
             binding = registry.binding(truck)
             if binding:
                 discovery = get_discovery()
                 node = discovery.confirmed_standstill(binding, 0.0) if discovery else None
                 if not node or node != truck.get("currentPosition"):
-                    raise VehicleStateError(f"车辆 {name} 车端停稳或位置未确认")
+                    raise VehicleStateError(f"车辆 {vehicle_name} 车端停稳或位置未确认")
 
     async def find_by_idempotency(
         self, site_id: uuid.UUID, idempotency_key: str
@@ -383,23 +449,22 @@ class OrderLedgerService:
         await self._session.commit()
         return ledger, False, error
 
-    async def _read_confirmation(self, name: str) -> tuple[str | None, str | None]:
+    async def _read_confirmation(self, name: str) -> dict[str, Any] | None:
         try:
             order = await self._gateway.get_transport_order(name)
         except Exception as exc:
             logger.warning("cannot confirm order %s: %s", name, exc)
-            return None, None
-        if not order or order.get("name") != name:
-            return None, None
-        return order.get("state"), processing_vehicle(order)
+            return None
+        return order if order and order.get("name") == name else None
 
     async def create_and_confirm(self, name: str, payload: dict[str, Any]) -> str | None:
-        state, _ = await self._create_receipt(name, payload)
-        return state
+        receipt = await self._create_receipt(name, payload)
+        state = receipt.get("state") if receipt else None
+        return state if isinstance(state, str) else None
 
     async def _create_receipt(
         self, name: str, payload: dict[str, Any],
-    ) -> tuple[str | None, str | None]:
+    ) -> dict[str, Any] | None:
         """同一订单名只发一次 POST。超时、断连和 5xx 无法证明建单失败。"""
         try:
             response = await self._gateway.create_transport_order(name, payload)
@@ -407,17 +472,26 @@ class OrderLedgerService:
             status = getattr(exc, "status", None)
             logger.warning("create order %s failed: %s", name, exc)
             if status is not None and 400 <= status < 500 and status not in (408, 409):
-                return "FAILED", None
+                return {"state": "FAILED", "properties": payload.get("properties")}
             return await self._read_confirmation(name)
         if response and response.get("name") not in (None, name):
             return await self._read_confirmation(name)
-        return (response or {}).get("state") or "ACTIVE", processing_vehicle(response or {})
+        # A direct 201 receipt may contain just the name. Only a fresh read-back
+        # after an ambiguous POST needs independent proof of the attempt marker.
+        return {"state": "ACTIVE", "properties": payload.get("properties"), **(response or {})}
 
     async def _submit_reserved(self, ledger: OrderLedger) -> str | None:
-        state, vehicle = await self._create_receipt(ledger.kernel_name, ledger.payload)
+        payload = _replay_payload(ledger) if ledger.replay_id else ledger.payload
+        receipt = await self._create_receipt(ledger.kernel_name, payload)
         # SSE 可能先于 POST 返回，不能用迟到的结果覆盖已推进的账本状态。
         await self._session.refresh(ledger, with_for_update=True)
-        _remember_execution(ledger, vehicle, state)
+        state = None
+        if receipt and same_attempt(ledger, receipt):
+            state = receipt.get("state")
+            _remember_execution(
+                ledger, processing_vehicle(receipt),
+                "BEING_PROCESSED" if has_execution_history(receipt) else state,
+            )
         if ledger.state == "RECONCILING" and state and state in KERNEL_TO_LEDGER:
             if KERNEL_TO_LEDGER[state] == "CREATED":
                 # 保持既有事件流约定，普通建单只有 created，无多余状态通知。
@@ -440,10 +514,13 @@ class OrderLedgerService:
     async def check_reuse(self, ledger: OrderLedger) -> str | None:
         """重试仅核实已有订单，不能把失败、丢失或待确认的任务返回成成功。"""
         if ledger.state not in _FINAL:
-            state, vehicle = await self._read_confirmation(ledger.kernel_name)
-            if not state or state not in KERNEL_TO_LEDGER:
+            order = await self._read_confirmation(ledger.kernel_name)
+            await self._session.refresh(ledger, with_for_update=True)
+            if (
+                not order or order.get("state") not in KERNEL_TO_LEDGER
+                or not await self.sync_snapshot(ledger, order)
+            ):
                 return f"订单 {ledger.kernel_name} 建单结果待核实，请勿重复下单"
-            await self.sync_state(ledger.id, state, vehicle=vehicle)
         return self._submission_error(ledger)
 
     async def trigger_dispatcher(self) -> bool:
@@ -455,15 +532,64 @@ class OrderLedgerService:
             return False
         return True
 
-    async def begin_withdrawal(self, ledger: OrderLedger, state: str) -> bool:
+    async def begin_withdrawal(
+        self, ledger: OrderLedger, state: str, *, order: dict[str, Any] | None = None,
+    ) -> bool:
         await self._session.refresh(ledger, with_for_update=True)
+        if order is not None and not same_attempt(ledger, order):
+            return False
         if ledger.state in (*_FINAL, "WITHDRAWING"):
             return False
         await self._transition(ledger, "WITHDRAWING", state)
         return True
 
+    async def record_queued_withdrawal(
+        self, ledger: OrderLedger, before: dict[str, Any],
+    ) -> None:
+        """Record a successful withdrawal call separately from its terminal result."""
+        if (
+            before.get("state") not in QUEUED or not unassigned(before)
+            or not before.get("creationTime") or not same_attempt(ledger, before)
+        ):
+            return
+        await self._session.refresh(ledger, with_for_update=True)
+        if ledger.state != "WITHDRAWING" or execution_observed(ledger):
+            return
+        await self._append_event(ledger, "queued_withdrawal_accepted", {
+            "kernel_state": before["state"], "creation_time": before.get("creationTime"),
+        })
+        await self._session.commit()
+
+    async def resolve_queued_withdrawal(
+        self, ledger: OrderLedger, order: dict[str, Any],
+    ) -> bool:
+        """openTCS 7.5 aborts unassigned orders directly to FAILED."""
+        if (
+            order.get("name") != ledger.kernel_name or order.get("state") != "FAILED"
+            or ledger.state != "WITHDRAWING" or execution_observed(ledger)
+        ):
+            return False
+        receipt = await self._session.scalar(
+            select(OrderEvent.payload).where(
+                OrderEvent.order_id == ledger.id,
+                OrderEvent.event_type == "queued_withdrawal_accepted",
+            ).order_by(OrderEvent.seq.desc()).limit(1)
+        )
+        if not receipt or not queued_failure(order, receipt):
+            return False
+        await self._session.refresh(ledger, with_for_update=True)
+        if (
+            ledger.state != "WITHDRAWING" or execution_observed(ledger)
+            or not same_attempt(ledger, order)
+        ):
+            return False
+        await self._transition(ledger, "WITHDRAWN", "FAILED")
+        return True
+
     async def withdrawal_result(self, ledger: OrderLedger, state: str) -> OrderLedger:
-        if state == "FAILED" and await self._withdrawal_in_history(ledger):
+        if state == "FAILED" and ledger.state == "WITHDRAWING" and (
+            await self._withdrawal_in_history(ledger)
+        ):
             state = "WITHDRAWN"
         return await self.sync_state(ledger.id, state)
 
@@ -522,6 +648,40 @@ class OrderLedgerService:
             await self._session.commit()
         return ledger
 
+    async def sync_snapshot(
+        self, ledger: OrderLedger, order: dict[str, Any], previous: dict[str, Any] | None = None,
+    ) -> bool:
+        """Apply an SSE or reconciliation snapshot under the caller's ledger row lock."""
+        if order.get("name") != ledger.kernel_name or not same_attempt(ledger, order):
+            return False
+        state = order.get("state")
+        if isinstance(state, dict):
+            state = state.get("state")
+        prior = None
+        learned = False
+        if (
+            previous and previous.get("name") == ledger.kernel_name
+            and same_attempt(ledger, previous)
+        ):
+            prior = previous.get("state")
+            if isinstance(prior, dict):
+                prior = prior.get("state")
+            learned = _remember_execution(
+                ledger, processing_vehicle(previous),
+                "BEING_PROCESSED" if has_execution_history(previous) else prior,
+            )
+        learned |= _remember_execution(
+            ledger, processing_vehicle(order),
+            "BEING_PROCESSED" if has_execution_history(order) else state,
+        )
+        if isinstance(state, str) and state:
+            await self._sync_locked(ledger, state, False, prior if isinstance(prior, str) else None)
+        if learned and self._session.in_transaction():
+            await self._session.commit()
+        if state == "FAILED" and ledger.state == "WITHDRAWING":
+            await self.resolve_queued_withdrawal(ledger, order)
+        return (isinstance(state, str) and bool(state)) or learned
+
     async def _sync_locked(
         self, ledger: OrderLedger, kernel_state: str, operator: bool,
         previous_kernel_state: str | None,
@@ -563,7 +723,9 @@ class OrderLedgerService:
             if previous_kernel_state == "WITHDRAWN":
                 await self._transition(ledger, "WITHDRAWN", "WITHDRAWN")
                 return
-            if previous_kernel_state not in ("RAW", "ACTIVE", "DISPATCHABLE", "BEING_PROCESSED"):
+            # A queued FAILED frame may precede the POST receipt. Wait for a
+            # matching receipt and final snapshot, never publish a transient failure.
+            if previous_kernel_state != "BEING_PROCESSED":
                 return
         # Late SSE snapshots must not undo an assignment already observed.
         progress = {"CREATED": 0, "DISPATCHABLE": 1, "DISPATCHED": 2}
@@ -575,24 +737,44 @@ class OrderLedgerService:
     async def _transition(
         self, ledger: OrderLedger, new_state: str, kernel_state: str
     ) -> None:
+        event = await self._stage_transition(ledger, new_state, kernel_state)
+        await self._session.commit()
+        self._notify_transition(ledger, event)
+
+    async def discard_missing(self, ledgers: list[OrderLedger]) -> None:
+        """Commit all verified closures and their audit rows before publishing any events."""
+        events = []
+        for ledger in ledgers:
+            if not replay_allowed(ledger):
+                raise ValueError("invalid manual order closure")
+            events.append(await self._stage_transition(ledger, "WITHDRAWN", "MANUAL"))
+        await self._session.commit()
+        for ledger, event in zip(ledgers, events, strict=True):
+            self._notify_transition(ledger, event)
+
+    async def _stage_transition(
+        self, ledger: OrderLedger, new_state: str, kernel_state: str,
+    ) -> OrderEvent:
         old_state = ledger.state
         ledger.state = new_state
         if new_state in _FINAL and ledger.finished_at is None:
             ledger.finished_at = datetime.now(UTC)
-        event = await self._append_event(
+        return await self._append_event(
             ledger,
             "state_changed",
             {"kernel_state": kernel_state, "from": old_state, "to": new_state},
         )
-        await self._session.commit()
+
+    @staticmethod
+    def _notify_transition(ledger: OrderLedger, event: OrderEvent) -> None:
         dispatch_webhook(
             event.id,
             {
                 "event_id": event.id,
                 "order": ledger.kernel_name,
-                "state": new_state,
-                "previous_state": old_state,
-                "kernel_state": kernel_state,
+                "state": event.payload["to"],
+                "previous_state": event.payload["from"],
+                "kernel_state": event.payload["kernel_state"],
                 "at": _iso(event.occurred_at),
             },
         )
@@ -605,6 +787,8 @@ class OrderLedgerService:
             select(
                 OrderLedger.id, OrderLedger.kernel_name, OrderLedger.state,
                 OrderLedger.processing_vehicle, OrderLedger.execution_seen_at,
+                OrderLedger.conflicting_vehicles, OrderLedger.recovery_revision,
+                OrderLedger.replay_id,
             ).where(
                 OrderLedger.site_id == site_id,
                 or_(
@@ -614,13 +798,16 @@ class OrderLedgerService:
             )
         )
         return {
-            name: LedgerStatus(order_id, state, vehicle, seen)
-            for order_id, name, state, vehicle, seen in rows
+            name: LedgerStatus(order_id, state, vehicle, seen, conflicts, revision, replay_id)
+            for order_id, name, state, vehicle, seen, conflicts, revision, replay_id in rows
         }
 
-    async def reconcile(self, site_id: uuid.UUID) -> dict[str, Any]:
+    async def reconcile(
+        self, site_id: uuid.UUID, *, snapshot: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """对账（S4）：返回差异清单与建议动作。不自动重放（需人工/上层确认）。"""
-        snapshot = await self._gateway.list_transport_orders()
+        if snapshot is None:
+            snapshot = await self._gateway.list_transport_orders()
         await self.remember_assignments(site_id, snapshot)
         kernel_orders = {
             str(o["name"]): o
@@ -636,7 +823,12 @@ class OrderLedgerService:
 
         diffs: list[dict[str, Any]] = []
         for name, ledger in ledger_orders.items():
-            kernel_state = kernel_orders.get(name, {}).get("state")
+            current = kernel_orders.get(name)
+            kernel_state = current.get("state") if current else None
+            if current and not same_attempt(ledger, current):
+                diffs.append({"order": name, "issue": "order_instance_conflict",
+                              "action": "verify", "kernel_state": kernel_state})
+                continue
             if ledger.state in _FINAL:
                 if terminal_conflict(ledger.state, kernel_state):
                     diffs.append({"order": name, "issue": "terminal_conflict",
@@ -646,11 +838,14 @@ class OrderLedgerService:
                         {
                             "order": name,
                             "issue": "ledger_finished_kernel_running",
-                            "action": "withdraw_kernel_order",
+                            "action": "verify",
                         }
                     )
                 continue
-            if ledger.state == "WITHDRAWING" and _withdrawal_unconfirmed(kernel_state):
+            if current and ledger.conflicting_vehicles:
+                diffs.append({"order": name, "issue": "vehicle_conflict",
+                              "action": "verify", "kernel_state": kernel_state})
+            elif ledger.state == "WITHDRAWING" and _withdrawal_unconfirmed(kernel_state):
                 diffs.append({"order": name, "issue": "withdrawal_unconfirmed",
                               "action": "verify", "kernel_state": kernel_state})
             elif ledger.state == "RECONCILING" and kernel_state is None:
@@ -659,9 +854,14 @@ class OrderLedgerService:
             elif kernel_state is None and execution_observed(ledger):
                 diffs.append({"order": name, "issue": "execution_unconfirmed",
                               "action": "verify", "kernel_state": None})
-            elif kernel_state is None:
+            elif current is None:
                 diffs.append({"order": name, "issue": "ledger_open_kernel_missing",
-                              "action": "replay", "kernel_state": None})
+                              "action": "verify", "kernel_state": None,
+                              "replay_allowed": replay_allowed(ledger),
+                              "recovery_token": recovery_token(ledger)})
+            elif kernel_state not in KERNEL_TO_LEDGER:
+                diffs.append({"order": name, "issue": "unknown_kernel_state",
+                              "action": "verify", "kernel_state": kernel_state})
             elif KERNEL_TO_LEDGER.get(kernel_state) in _FINAL:
                 diffs.append({"order": name, "issue": "ledger_open_kernel_final",
                               "action": "adopt_kernel_state", "kernel_state": kernel_state})
@@ -681,130 +881,135 @@ class OrderLedgerService:
         }
 
     async def apply_reconcile(
-        self, site_id: uuid.UUID, only_orders: set[str] | None = None,
-        *, automatic: bool = False,
+        self, site_id: uuid.UUID, *, replays: dict[str, str] | None = None,
+        adopt_untracked: bool = False,
     ) -> dict[str, Any]:
-        """执行对账动作（S4 结论落地）：重放 / 撤回 / 采纳。
-
-        ``only_orders`` 用于 UI 的“重新下发丢失订单”：只处理指定订单的差异，
-        不要把其它对账差异（撤回、采纳内核独有单）一并执行。
-        """
+        """A replay request can only replay. Automatic reconciliation never moves a vehicle."""
         async with order_submission_lock(self._session):
-            return await self._apply_locked(site_id, only_orders, automatic)
+            if replays is not None:
+                return await self._replay_selected(site_id, replays)
+            return await self._sync_known_orders(site_id, adopt_untracked)
 
-    async def _apply_locked(
-        self, site_id: uuid.UUID, only_orders: set[str] | None, automatic: bool
+    async def _sync_known_orders(
+        self, site_id: uuid.UUID, adopt_untracked: bool,
     ) -> dict[str, Any]:
-        result = await self.reconcile(site_id)
+        snapshot = await self._gateway.list_transport_orders()
+        report = await self.reconcile(site_id, snapshot=snapshot)
+        by_name = {order["name"]: order for order in snapshot if order.get("name")}
         applied: list[dict[str, Any]] = []
-        replayed = failed = 0
-        for diff in result["diffs"]:
-            name = diff["order"]
-            if only_orders is not None and name not in only_orders:
-                continue
-            action = diff["action"]
-            # A missing order may have already moved cargo before a kernel restart.
-            if automatic and action in ("replay", "withdraw_kernel_order"):
+        failed = 0
+        for diff in report["diffs"]:
+            name, action = diff["order"], diff["action"]
+            queued_failure = (
+                diff["issue"] == "withdrawal_unconfirmed" and diff.get("kernel_state") == "FAILED"
+            )
+            if action == "adopt_with_alert":
+                if not adopt_untracked or diff.get("kernel_state") not in KERNEL_TO_LEDGER:
+                    continue
+            elif action not in ("sync_state", "adopt_kernel_state") and not queued_failure:
                 continue
             try:
-                if action == "verify":
-                    # POST 结果不明，没有新的内核证据前不得再次 POST。
-                    continue
-                if action == "replay":
-                    ledger = (
-                        await self._session.execute(
-                            select(OrderLedger).where(
-                                OrderLedger.kernel_name == name,
-                                OrderLedger.site_id == site_id,
-                            ).with_for_update().execution_options(populate_existing=True)
-                        )
-                    ).scalars().first()
-                    if (
-                        ledger is None or ledger.state not in ("CREATED", "DISPATCHABLE")
-                        or execution_observed(ledger)
-                    ):
-                        continue
-                    # 对账快照可能已过时，例如另一名操作员已经重放了同一订单。
-                    try:
-                        await self._gateway.get_transport_order(name)
-                    except Exception as exc:
-                        if getattr(exc, "status", None) != 404:
-                            raise
-                    else:
-                        continue
-                    await self.verify_order_detached(ledger)
-                    # 空串表示自动派车。只有未记录用户选择的旧单才沿用原下发车辆。
-                    intended = ledger.requested_vehicle
-                    if intended is None:
-                        intended = ledger.payload.get("intendedVehicle")
-                    await validate_dispatch(
-                        self._gateway, ledger.payload.get("destinations", []),
-                        intended or None,
-                    )
-                    payload = dict(ledger.payload)
-                    if intended:
-                        payload["intendedVehicle"] = intended
-                    else:
-                        payload.pop("intendedVehicle", None)
-                    ledger.payload = payload
-                    ledger.state = "RECONCILING"
-                    await self._session.commit()
-                    error = await self._submit_reserved(ledger)
-                    if error:
-                        raise RuntimeError(error)
-                    replayed += 1
-                    applied.append({**diff, "result": "replayed"})
-                elif action == "withdraw_kernel_order":
-                    current, _ = await self._read_confirmation(name)
-                    if not current or KERNEL_TO_LEDGER.get(current) in _FINAL:
-                        continue
-                    await self._gateway.withdraw_order(name)
-                    confirmed, _ = await self._read_confirmation(name)
-                    applied.append({
-                        **diff,
-                        "result": "withdrawn" if confirmed == "WITHDRAWN" else "pending",
-                    })
-                elif action == "adopt_kernel_state":
-                    ledger = (
-                        await self._session.execute(
-                            select(OrderLedger).where(
-                                OrderLedger.kernel_name == name,
-                                OrderLedger.site_id == site_id,
-                            )
-                        )
-                    ).scalars().first()
-                    if ledger is not None:
-                        await self.sync_state(ledger.id, diff.get("kernel_state") or "FAILED")
-                    applied.append({**diff, "result": "adopted"})
-                elif action == "sync_state":
-                    ledger = (
-                        await self._session.execute(
-                            select(OrderLedger).where(
-                                OrderLedger.kernel_name == name,
-                                OrderLedger.site_id == site_id,
-                            )
-                        )
-                    ).scalars().first()
-                    if ledger is not None:
-                        await self.sync_state(ledger.id, diff.get("kernel_state") or ledger.state)
-                    applied.append({**diff, "result": "synced"})
-                elif action == "adopt_with_alert":
+                if action == "adopt_with_alert":
                     await self._append_adopted(
-                        site_id, name, diff.get("kernel_state") or "CREATED",
-                        diff.get("processing_vehicle"),
+                        site_id, name, diff["kernel_state"], diff.get("processing_vehicle"),
                     )
-                    applied.append({**diff, "result": "adopted_with_alert"})
-            except Exception as e:
+                    result = "adopted_with_alert"
+                else:
+                    ledger = await self._locked_order(site_id, name)
+                    if not ledger or ledger.state not in OPEN_STATES or ledger.conflicting_vehicles:
+                        await self._session.commit()
+                        continue
+                    before = ledger.state
+                    await self.sync_snapshot(ledger, by_name[name])
+                    if ledger.state == before:
+                        # Release even when a newer SSE frame had already moved the order.
+                        await self._session.commit()
+                        continue
+                    result = "adopted" if action == "adopt_kernel_state" else "synced"
+                applied.append({**diff, "result": result})
+            except Exception as exc:
                 await self._session.rollback()
+                logger.warning("could not reconcile %s: %s", name, exc)
                 failed += 1
-                applied.append({**diff, "result": f"error: {e}"})
+                applied.append({**diff, "result": "error"})
         return {
-            "applied": applied,
-            "count": len(applied) - failed,
-            "failed_count": failed,
+            "applied": applied, "count": len(applied) - failed, "failed_count": failed,
+            "replayed_count": 0, "dispatch_pending": False,
+            "diff_count": len(report["diffs"]),
+        }
+
+    async def _locked_order(self, site_id: uuid.UUID, name: str) -> OrderLedger | None:
+        return await self._session.scalar(
+            select(OrderLedger).where(
+                OrderLedger.site_id == site_id, OrderLedger.kernel_name == name,
+            ).with_for_update().execution_options(populate_existing=True)
+        )
+
+    async def _replay_selected(
+        self, site_id: uuid.UUID, replays: dict[str, str],
+    ) -> dict[str, Any]:
+        report = await self.reconcile(site_id)
+        missing = {
+            d["order"] for d in report["diffs"] if d["issue"] == "ledger_open_kernel_missing"
+        }
+        applied: list[dict[str, Any]] = []
+        replayed = 0
+        for name, token in replays.items():
+            try:
+                ledger = await self._locked_order(site_id, name)
+                if (
+                    name not in missing or not ledger or not replay_allowed(ledger)
+                    or recovery_token(ledger) != token
+                ):
+                    raise ValueError("订单信息已变更，请重新核实")
+                await self._replay_missing(ledger)
+                replayed += 1
+                result = "replayed"
+            except Exception as exc:
+                await self._session.rollback()
+                logger.warning("replay refused or not confirmed for %s: %s", name, exc)
+                result = (
+                    f"error: {exc}" if isinstance(exc, (ValueError, VehicleStateError)) else "error"
+                )
+            applied.append({"order": name, "action": "replay", "result": result})
+        return {
+            "applied": applied, "count": replayed, "failed_count": len(applied) - replayed,
             "replayed_count": replayed,
             "dispatch_pending": replayed > 0 and not await self.trigger_dispatcher(),
         }
+
+    async def _replay_missing(self, ledger: OrderLedger) -> None:
+        # Only a 404 confirms absence. A timeout or invalid response proves nothing.
+        try:
+            await self._gateway.get_transport_order(ledger.kernel_name)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                raise
+        else:
+            raise ValueError("内核仍有该订单，请重新核实")
+        await self.verify_order_detached(ledger)
+        intended = ledger.requested_vehicle
+        if intended is None:  # Legacy orders only retained the original selection.
+            intended = ledger.payload.get("intendedVehicle")
+        await validate_dispatch(
+            self._gateway, ledger.payload.get("destinations", []), intended or None,
+        )
+        payload = dict(ledger.payload)
+        if intended:
+            payload["intendedVehicle"] = intended
+        else:
+            payload.pop("intendedVehicle", None)
+        ledger.payload = payload
+        ledger.state = "RECONCILING"
+        ledger.replay_id = uuid.uuid4()
+        await self._append_event(
+            ledger, "replay_requested",
+            {"kernel_state": "MANUAL", "attempt": str(ledger.replay_id)},
+        )
+        await self._session.commit()
+        error = await self._submit_reserved(ledger)
+        if error:
+            raise RuntimeError(error)
 
     async def _append_adopted(
         self, site_id: uuid.UUID, name: str, kernel_state: str, vehicle: str | None,

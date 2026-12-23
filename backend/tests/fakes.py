@@ -66,6 +66,8 @@ class FakeKernel:
 
     async def create_transport_order(self, name, payload):
         self.orders[name] = {"name": name, "state": "ACTIVE", "payload": payload}
+        if "properties" in payload:
+            self.orders[name]["properties"] = payload["properties"]
         return {"name": name}
 
     async def trigger_dispatcher(self):

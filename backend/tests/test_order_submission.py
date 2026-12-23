@@ -35,6 +35,23 @@ async def orders(api, db):  # noqa: F811
     return client, kernel, sessions
 
 
+async def _recovery(client, action="replay", names=("T-1",)):
+    tokens = {}
+    for name in names:
+        detail = await client.get(f"/orders/{name}/detail")
+        assert detail.status_code == 200, detail.text
+        tokens[name] = detail.json()["recovery_token"]
+    return {
+        "orders": list(names), "action": action, "reason": "已核对货物及车辆状态",
+        "recovery_tokens": tokens,
+    }
+
+
+async def _confirm(client, state, reason):
+    detail = (await client.get("/orders/T-1/detail")).json()
+    return {"state": state, "reason": reason, "recovery_token": detail["recovery_token"]}
+
+
 async def test_short_order_numbers_survive_clock_rollback_and_retries(orders, monkeypatch):
     client, kernel, sessions = orders
     ms = 1797823369239
@@ -169,18 +186,20 @@ async def test_lost_executing_order_needs_manual_evidence_not_replay(orders, ass
     detail = (await client.get("/orders/T-1/detail")).json()
     assert detail["execution_unconfirmed"] and detail["state"] == "LOST"
     assert detail["vehicle"] == assigned
-    targets = {"orders": ["T-1"]}
     confirm = "/orders/T-1/confirm-result"
-    evidence = {"state": "FINISHED", "reason": "已核实货物完成交接"}
     for attached in ("T-1", None):
         vehicle["transportOrder"] = attached
+        evidence = await _confirm(client, "FINISHED", "已核实货物完成交接")
         assert (await client.post(confirm, json=evidence)).status_code == 409
-        assert not (await client.post("/orders/reconcile/discard", json=targets)).json()["closed"]
-        assert not (await client.post("/orders/reconcile/apply", json=targets)).json()[
+        discard = await _recovery(client, "discard")
+        assert (await client.post("/orders/reconcile/discard", json=discard)).status_code == 409
+        replay = await _recovery(client)
+        assert not (await client.post("/orders/reconcile/apply", json=replay)).json()[
             "replayed_count"
         ]
         assert not kernel.orders
     vehicle.update(state="IDLE", driving=False)
+    evidence = await _confirm(client, "FINISHED", "已核实货物完成交接")
     assert (await client.post(confirm, json=evidence)).json()["state"] == "FINISHED"
     async with sessions() as session:
         audit = await session.scalar(select(AuditLog).where(
@@ -195,7 +214,8 @@ async def test_unknown_vehicle_does_not_bypass_recovery_checks(orders):
     await client.post("/orders", json=BODY)
     kernel.orders.clear()
     vehicle = kernel.vehicles[0]
-    target = {"orders": ["T-1"]}
+    target = await _recovery(client)
+    discard = await _recovery(client, "discard")
     for fleet in (
         [], [{**vehicle, "driving": True}], [{**vehicle, "state": "UNKNOWN"}],
         [{**vehicle, "state": "EXECUTING"}, {**vehicle, "name": "V2"}],
@@ -203,7 +223,7 @@ async def test_unknown_vehicle_does_not_bypass_recovery_checks(orders):
         kernel.vehicles = fleet
         reply = (await client.post("/orders/reconcile/apply", json=target)).json()
         assert reply["failed_count"] == 1 and not kernel.orders
-        assert (await client.post("/orders/reconcile/discard", json=target)).status_code == 409
+        assert (await client.post("/orders/reconcile/discard", json=discard)).status_code == 409
     kernel.vehicles = [vehicle]
     assert (await client.post("/orders/reconcile/apply", json=target)).json()["replayed_count"] == 1
     assert "intendedVehicle" not in kernel.orders["T-1"]["payload"]
@@ -217,7 +237,7 @@ async def test_pending_withdrawal_uses_actual_vehicle_and_vda_standstill(orders,
     assert (await client.post("/orders/T-1/withdraw")).json()["pending"]
     kernel.orders.clear()
     path = "/orders/T-1/confirm-result"
-    body = {"state": "WITHDRAWN", "reason": "已核实任务中止"}
+    body = await _confirm(client, "WITHDRAWN", "已核实任务中止")
     kernel.vehicles[0].update(state="EXECUTING", driving=True)
     assert (await client.post(path, json=body)).status_code == 409
     kernel.vehicles[0].update(state="IDLE", driving=False)
@@ -248,7 +268,7 @@ async def test_unknown_submission_not_replayed_or_discarded(orders):
     assert (await client.get("/orders/list")).json()["items"][0]["state"] == "RECONCILING"
     assert (await client.post("/orders/reconcile")).json()["diffs"][0]["action"] == "verify"
     assert (await client.post("/orders/reconcile/apply")).json()["count"] == 0
-    assert (await client.post("/orders/reconcile/discard")).json()["closed"] == []
+    assert (await client.post("/orders/reconcile/discard")).status_code == 422
     kernel.orders["T-1"] = {"name": "T-1", "state": "FINISHED"}
     confirmed = await client.post("/orders", json=BODY)
     assert confirmed.json()["state"] == "FINISHED"
@@ -310,13 +330,16 @@ async def test_replay_reports_only_success_and_keeps_uncertain_order(orders):
     kernel.trigger_dispatcher = AsyncMock(side_effect=TimeoutError())
     r = await client.post("/orders/reconcile/apply", json={"orders": []})
     assert r.json()["count"] == 0
-    r = await client.post("/orders/reconcile/apply", json={"orders": ["T-A", "T-B"]})
+    replay_body = await _recovery(client, names=("T-A", "T-B"))
+    r = await client.post("/orders/reconcile/apply", json=replay_body)
     body = r.json()
     assert body["count"] == body["replayed_count"] == body["failed_count"] == 1
     assert body["dispatch_pending"]
-    r = await client.post("/orders/reconcile/discard", json={"orders": ["T-A"]})
-    assert r.json()["closed"] == []
-    r = await client.post("/orders/reconcile/discard", json={"orders": ["T-C"]})
+    discard = await _recovery(client, "discard", ("T-A",))
+    r = await client.post("/orders/reconcile/discard", json=discard)
+    assert r.status_code == 409
+    discard = await _recovery(client, "discard", ("T-C",))
+    r = await client.post("/orders/reconcile/discard", json=discard)
     assert r.json()["closed"] == ["T-C"]
     assert (await client.post("/orders/reconcile/apply")).json()["replayed_count"] == 0
     assert kernel.create_transport_order.await_count == 2
@@ -326,11 +349,12 @@ async def test_model_write_prevents_new_orders_and_replay(orders):
     client, kernel, sessions = orders
     assert (await client.post("/orders", json=BODY)).status_code == 200
     kernel.orders.clear()
+    target = await _recovery(client)
     async with sessions() as session, plant_model_write_lock(session):
         for endpoint, data in (
             ("/orders", {"destinations": DESTS}),
             ("/orders/batch", {"orders": [{"destinations": DESTS}]}),
-            ("/orders/reconcile/apply", {"orders": ["T-1"]}),
+            ("/orders/reconcile/apply", target),
         ):
             r = await client.post(endpoint, json=data)
             assert r.status_code == 409, r.text
@@ -360,8 +384,9 @@ async def test_replay_skips_if_kernel_cannot_confirm_missing(orders):
     client, kernel, _ = orders
     await client.post("/orders", json=BODY)
     kernel.orders.clear()
+    target = await _recovery(client)
     kernel.get_transport_order = AsyncMock(side_effect=TimeoutError())
-    r = await client.post("/orders/reconcile/apply", json={"orders": ["T-1"]})
+    r = await client.post("/orders/reconcile/apply", json=target)
     assert r.json()["failed_count"] == 1
     assert r.json()["replayed_count"] == r.json()["count"] == 0
     assert not kernel.orders
@@ -654,7 +679,9 @@ async def test_manual_result_requires_missing_order_idle_vehicle_and_audited_rea
     kernel.withdraw_order = AsyncMock()
     await client.post("/orders/T-1/withdraw")
     path = "/orders/T-1/confirm-result"
-    body = {"state": "FINISHED", "reason": "收到工位交接单"}
+    current = kernel.orders.pop("T-1")
+    body = await _confirm(client, "FINISHED", "收到工位交接单")
+    kernel.orders["T-1"] = current
     assert (await client.post(path, json=body)).status_code == 409
     assert (await client.post(path, json={**body, "reason": "  "})).status_code == 422
     lookup = kernel.get_transport_order
@@ -687,7 +714,7 @@ async def test_vehicle_pause_is_checked_for_template_batch_and_replay(orders):
     for data in ({"orders": [BODY]}, {"template_id": template.json()["id"]}):
         reply = await client.post("/orders/batch", json=data)
         assert reply.json()["ok_count"] == 0
-    result = await client.post("/orders/reconcile/apply", json={"orders": ["T-1"]})
+    result = await client.post("/orders/reconcile/apply", json=await _recovery(client))
     assert result.json()["failed_count"] == 1 and not kernel.orders
     kernel.vehicles[0]["properties"].clear()
     assert (await client.post("/orders/reconcile/apply")).json()["replayed_count"] == 0
@@ -761,14 +788,15 @@ async def test_discard_cannot_close_an_order_still_on_a_vehicle(orders):
     await client.post("/orders", json=BODY)
     kernel.orders.clear()
     kernel.vehicles[0]["transportOrder"] = BODY["name"]
-    response = await client.post("/orders/reconcile/discard", json={"orders": [BODY["name"]]})
+    target = await _recovery(client, "discard")
+    response = await client.post("/orders/reconcile/discard", json=target)
     assert response.status_code == 409
     item = (await client.get("/orders/list")).json()["items"][0]
     assert item["state"] == "LOST" and item["vehicle"] == "V1"
     assert item["execution_unconfirmed"]
     # The vehicle clearing this order later cannot turn it back into a queued order.
     kernel.vehicles[0]["transportOrder"] = None
-    replay = await client.post("/orders/reconcile/apply", json={"orders": ["T-1"]})
+    replay = await client.post("/orders/reconcile/apply", json=await _recovery(client))
     assert not replay.json()["replayed_count"] and not kernel.orders
 
 
@@ -788,3 +816,105 @@ async def test_kernel_outage_before_reservation_can_retry_the_same_request(order
     assert unknown.status_code == 502
     assert unknown.json()["code"] == "ORDER_RESULT_UNKNOWN"
     assert not unknown.json()["retryable"] and unknown.json()["state"] == "RECONCILING"
+
+
+def _queued_terminal(before: dict) -> dict:
+    return {
+        **before, "state": "FAILED", "processingVehicle": None,
+        "history": {"entries": [
+            {"eventCode": "tcs:history:orderCreated"},
+            {"eventCode": "tcs:history:orderReachedFinalState"},
+        ]},
+    }
+
+
+@pytest.mark.parametrize("event_first", [True, False])
+@pytest.mark.parametrize("intended", ["V1", None])
+async def test_withdraw_unassigned_order_confirms_once_without_failure(
+    orders, event_first, intended, monkeypatch
+):
+    client, kernel, sessions = orders
+    await client.post("/orders", json={**BODY, "intendedVehicle": intended})
+    before = {"name": "T-1", "creationTime": datetime.now(UTC).isoformat(),
+              "state": "DISPATCHABLE", "intendedVehicle": intended}
+    kernel.orders["T-1"] = before
+    failed = _queued_terminal(before)
+    notify = Mock()
+    monkeypatch.setattr("app.application.orders.service.dispatch_webhook", notify)
+
+    async def event():
+        async with sessions() as session:
+            await handle_order_event(session, {
+                "previousObjectState": before, "currentObjectState": failed,
+            })
+
+    async def withdraw(name, immediate):
+        kernel.orders[name] = failed
+        if event_first:
+            await event()
+
+    kernel.withdraw_order = AsyncMock(side_effect=withdraw)
+    result = await client.post("/orders/T-1/withdraw")
+    assert result.status_code == 200 and result.json()["state"] == "WITHDRAWN", result.text
+    assert not result.json()["pending"]
+    await event()
+    details = (await client.get("/orders/T-1/detail")).json()
+    assert details["state"] == "WITHDRAWN" and details["kernel_state"] == "FAILED"
+    assert not (await client.post("/orders/reconcile")).json()["diffs"]
+    changes = (await client.get("/orders/changes?after=0")).json()["changes"]
+    assert [item["state"] for item in changes] == ["WITHDRAWING", "WITHDRAWN"]
+    assert [c.args[1]["state"] for c in notify.call_args_list] == ["WITHDRAWING", "WITHDRAWN"]
+    kernel.withdraw_order.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["timeout", "replaced", "assigned", "missing_history", "running"])
+async def test_queued_cancellation_never_assumes_success_from_failed_alone(orders, case):
+    client, kernel, sessions = orders
+    await client.post("/orders", json=BODY)
+    before = {"name": "T-1", "state": "DISPATCHABLE", "creationTime": datetime.now(UTC).isoformat()}
+    kernel.orders["T-1"] = before
+    failed = _queued_terminal(before)
+    if case == "assigned":
+        failed["history"]["entries"].insert(1, {"eventCode": "tcs:history:orderAssignedToVehicle"})
+    if case == "replaced":
+        failed["creationTime"] = "2030-01-01T00:00:00Z"
+    if case == "missing_history":
+        failed.pop("history")
+    if case == "running":
+        failed["processingVehicle"] = "V1"
+
+    async def withdraw(name, immediate):
+        kernel.orders[name] = failed
+        if case == "timeout":
+            raise TimeoutError()
+
+    kernel.withdraw_order = AsyncMock(side_effect=withdraw)
+    result = await client.post("/orders/T-1/withdraw")
+    assert result.json()["state"] == "WITHDRAWING" and result.json()["pending"]
+    async with sessions() as session:
+        previous = {**before, "state": "BEING_PROCESSED"} if case == "running" else before
+        await handle_order_event(session, {
+            "previousObjectState": previous, "currentObjectState": failed,
+        })
+    await client.post("/orders/reconcile/apply")
+    expected = "FAILED" if case == "running" else "WITHDRAWING"
+    assert (await client.get("/orders/T-1/detail")).json()["state"] == expected
+    kernel.withdraw_order.assert_awaited_once()
+
+
+async def test_queued_withdrawal_readback_recovers_without_second_command(orders):
+    client, kernel, _ = orders
+    await client.post("/orders", json=BODY)
+    before = {"name": "T-1", "state": "DISPATCHABLE", "creationTime": datetime.now(UTC).isoformat()}
+    kernel.orders["T-1"] = before
+    lookup = kernel.get_transport_order
+
+    async def withdraw(name, immediate):
+        kernel.orders[name] = _queued_terminal(before)
+        kernel.get_transport_order = AsyncMock(side_effect=TimeoutError())
+
+    kernel.withdraw_order = AsyncMock(side_effect=withdraw)
+    assert (await client.post("/orders/T-1/withdraw")).json()["pending"]
+    kernel.get_transport_order = lookup
+    assert (await client.post("/orders/T-1/withdraw")).json()["state"] == "WITHDRAWN"
+    kernel.withdraw_order.assert_awaited_once()

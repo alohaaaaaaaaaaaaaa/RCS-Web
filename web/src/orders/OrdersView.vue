@@ -3,15 +3,15 @@
 // 快速单站派车在实时监控页，这里不重复。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NSpin, useDialog, useMessage } from 'naive-ui'
-import { ArrowRight, ChevronRight, Clock, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, Truck, X } from '@lucide/vue'
+import { ArrowRight, ChevronRight, Clock, Play, Plus, RefreshCw, Search, Trash2, Truck, X } from '@lucide/vue'
 import { api } from '../monitor/api'
 import type { VehicleState } from '../monitor/api'
-import { bff, type OrderDetail, type OrderRow } from '../shared/bff'
+import { bff, type OrderDetail, type OrderRow, type ReconcileDiff } from '../shared/bff'
 import { friendlyError } from '../shared/errors'
 import { orderFailure, orderNotice } from '../shared/orderSubmission'
 import { dispatchableLocations, type LocationTypeLike } from '../shared/plantModel'
 import { operationLabel } from '../shared/vehicleStatus'
-import { autoOrderLabel, isQueuedOrder, orderVehicleLabel, withdrawalNotice } from '../shared/orderInsights'
+import { autoOrderLabel, TERMINAL_ORDER_STATES, orderVehicleLabel, withdrawalNotice } from '../shared/orderInsights'
 import TaskEditor, { type TaskStop } from './TaskEditor.vue'
 import { useI18n } from '../i18n'
 
@@ -95,7 +95,12 @@ function stateMeta(s: string): { label: string; tone: string } {
   const meta = STATE_META[s]
   return meta ? { label: tr(meta.labelKey), tone: meta.tone } : { label: s, tone: '' }
 }
-const isActive = (r: OrderRow) => ['CREATED', 'DISPATCHABLE', 'DISPATCHED', 'RECONCILING', 'WITHDRAWING'].includes(r.state)
+const isActive = (r: OrderRow) => !TERMINAL_ORDER_STATES.includes(r.state)
+
+function vehicleText(r: OrderRow): string {
+  if (r.vehicle_conflict) return r.conflicting_vehicles?.join(' / ') || tr('orders.conflictingVehicles')
+  return orderVehicleLabel(r.state, r.vehicle, r.intended_vehicle)
+}
 
 function routeText(r: OrderRow): string {
   if (!r.destinations.length) return '—'
@@ -140,33 +145,53 @@ function duration(a: string | null | undefined, b: string | null | undefined): s
 const detail = ref<OrderDetail | null>(null)
 const detailLoading = ref(false)
 let detailRequest: AbortController | undefined
-const confirmedState = ref<'' | 'WITHDRAWN' | 'FINISHED'>('')
+const confirmedState = ref<'' | 'WITHDRAWN' | 'FINISHED' | 'REPLAY'>('')
 const reason = ref('')
 const confirming = ref(false)
-const canConfirm = computed(() => detail.value?.in_kernel === false &&
-  (['RECONCILING', 'WITHDRAWING'].includes(detail.value.state) ||
-    (detail.value.state === 'LOST' && detail.value.execution_unconfirmed)) && !detailLoading.value)
+const verification = ref(new Map<string, ReconcileDiff>())
+const unconfirmed = computed(() => [...verification.value.keys()])
+const checkFailed = ref(false)
+const editing = computed(() => !!(confirming.value || reason.value || confirmedState.value))
+const canConfirm = computed(() => detail.value?.in_kernel === false && detail.value.can_recover === true &&
+  !!detail.value.recovery_token && ['RECONCILING', 'WITHDRAWING', 'LOST'].includes(detail.value.state) && !detailLoading.value)
+const canReplay = computed(() => canConfirm.value && detail.value?.state === 'LOST' && detail.value.replay_allowed === true &&
+  !detail.value.vehicle_conflict && !detail.value.execution_unconfirmed)
+const staleReplay = computed(() => {
+  if (confirmedState.value !== 'REPLAY' || !detail.value) return false
+  const diff = verification.value.get(detail.value.name)
+  return !canReplay.value || diff?.issue !== 'ledger_open_kernel_missing' || diff.replay_allowed === false ||
+    (!!diff.recovery_token && diff.recovery_token !== detail.value.recovery_token)
+})
+const canSubmit = computed(() => canConfirm.value && !confirming.value && !!confirmedState.value && !!reason.value.trim() &&
+  !checkFailed.value && !staleReplay.value)
 
-function closeDetail() {
-  detailRequest?.abort()
-  detail.value = null
+function clearVerification() {
   confirmedState.value = ''
   reason.value = ''
 }
-async function openDetail(row: OrderRow | string, background = false) {
-  if (background && detailRequest) return
+function closeDetail() {
+  detailRequest?.abort()
+  detail.value = null
+  clearVerification()
+}
+async function openDetail(row: OrderRow | string, mode: 'open' | 'poll' | 'recover' = 'open') {
   const name = typeof row === 'string' ? row : row.name
+  if (mode === 'poll' && detailRequest) return
   if (detail.value?.name !== name) closeDetail()
+  else if (mode !== 'recover' && editing.value) return
   detailRequest?.abort()
   detailRequest = new AbortController()
   const { signal } = detailRequest
-  detailLoading.value = !background
+  detailLoading.value = mode !== 'poll'
   try {
     const data = await bff.orderDetail(name, signal)
-    if (!signal.aborted) detail.value = data
+    // 在轮询发出后才开始填写，也不能覆盖用户正在核对的那份订单。
+    if (signal.aborted || (mode === 'poll' && editing.value)) return
+    if (detail.value?.recovery_token !== data.recovery_token || !data.can_recover) clearVerification()
+    detail.value = data
   } catch (e) {
-    if (!signal.aborted && !background) {
-      detail.value = null
+    if (!signal.aborted && mode !== 'poll') {
+      closeDetail()
       message.error(tr('orders.detailFail', { err: friendlyError(e) }))
     }
   } finally {
@@ -178,26 +203,49 @@ async function openDetail(row: OrderRow | string, background = false) {
 }
 
 function confirmResult() {
-  const name = detail.value?.name
+  const order = detail.value
+  const token = order?.recovery_token
   const state = confirmedState.value
   const note = reason.value.trim()
-  if (!name || !state || !note || !canConfirm.value || confirming.value) return
+  if (!order || !token || !state || !canSubmit.value) return
+  const name = order.name
+  const replay = state === 'REPLAY'
+  const conflict = order.vehicle_conflict ? tr('orders.checkAllVehicles', { vehicles: vehicleText(order) }) + ' ' : ''
   dialog.warning({
-    title: tr('orders.confirmTitle'),
-    content: tr('orders.confirmCheck', { name, result: stateMeta(state).label, reason: note }),
-    positiveText: tr('orders.confirmSubmit'),
+    title: tr(replay ? 'orders.replay' : 'orders.confirmTitle'),
+    content: conflict + (replay
+      ? tr('orders.replayContent', { name, reason: note })
+      : tr('orders.confirmCheck', { name, result: stateMeta(state).label, reason: note })),
+    positiveText: tr(replay ? 'orders.replayConfirmed' : 'orders.confirmSubmit'),
     negativeText: tr('common.cancel'),
     onPositiveClick: async () => {
-      if (!canConfirm.value || detail.value?.name !== name || confirming.value) return
+      if (!canSubmit.value || detail.value !== order || order.recovery_token !== token ||
+          confirmedState.value !== state || reason.value.trim() !== note) {
+        message.warning(tr('orders.verifyAgain'))
+        return
+      }
       confirming.value = true
       try {
-        const response = await bff.confirmOrderResult(name, state, note)
-        message.success(tr('orders.confirmDone', { name, result: stateMeta(response.state).label }))
-        if (detail.value?.name === name) closeDetail()
-        await refreshAll()
+        if (state === 'REPLAY') {
+          const result = await bff.replayOrder(name, note, token)
+          if (result.failed_count !== 0 || result.replayed_count !== 1) {
+            const outcome = result.applied?.find((entry) => entry.order === name)?.result
+            message.warning(outcome?.startsWith('error: ') ? tr('orders.replayFail', { err: outcome.slice(7) }) : tr('orders.verifyAgain'))
+          } else {
+            clearVerification()
+            if (result.dispatch_pending) message.warning(tr('orders.replayPending'))
+            else message.success(tr('orders.replayDone', { name }))
+          }
+        } else {
+          const response = await bff.confirmOrderResult(name, state, note, token)
+          message.success(tr('orders.confirmDone', { name, result: stateMeta(response.state).label }))
+          if (detail.value === order) closeDetail()
+        }
       } catch (error) {
-        message.error(tr('orders.confirmFail', { err: friendlyError(error) }))
+        message.error(tr(replay ? 'orders.replayFail' : 'orders.confirmFail', { err: friendlyError(error) }))
       } finally {
+        // 有可能响应丢失或服务端已拒绝旧凭据。先重读详情，绝不自动重发。
+        await Promise.all([refreshLists(), detail.value === order ? openDetail(name, 'recover') : undefined])
         confirming.value = false
       }
     },
@@ -205,15 +253,18 @@ function confirmResult() {
 }
 
 const EVENT_LABEL: Record<string, string> = {
-  created: tr('orders.createdEvent'),
-  state_changed: '',
-  adopted_from_kernel: tr('orders.adoptedEvent'),
-  kernel_failed_after_withdraw: tr('orders.kernelWithdrawEvent'),
+  created: 'orders.createdEvent',
+  replay_requested: 'orders.replayRequested',
+  adopted_from_kernel: 'orders.adoptedEvent',
+  kernel_failed_after_withdraw: 'orders.kernelWithdrawEvent',
+  queued_withdrawal_accepted: 'orders.queuedWithdrawEvent',
+  terminal_conflict: 'orders.terminalConflict',
+  stalled: 'alarms.orderStalled',
 }
 function eventText(e: OrderDetail['events'][number]): string {
   if (e.type === 'state_changed' && e.kernel_state === 'MANUAL') return tr('orders.confirmTitle')
-  if (e.type === 'state_changed') return stateMeta(KERNEL_TO_ROW[e.kernel_state ?? ''] ?? e.kernel_state ?? '').label
-  return EVENT_LABEL[e.type] ?? e.type
+  if (e.type === 'state_changed') return stateMeta(e.state ?? KERNEL_TO_ROW[e.kernel_state ?? ''] ?? e.kernel_state ?? '').label
+  return EVENT_LABEL[e.type] ? tr(EVENT_LABEL[e.type]) : e.type
 }
 const KERNEL_TO_ROW: Record<string, string> = {
   RAW: 'CREATED',
@@ -237,8 +288,7 @@ function withdraw(r: OrderRow) {
         const result = await bff.withdrawOrder(r.name)
         message.warning(withdrawalNotice(r.name, result))
         if (detail.value?.name === r.name) detail.value.state = result.pending ? 'WITHDRAWING' : result.state ?? 'WITHDRAWING'
-        await refreshAll()
-        if (detail.value?.name === r.name) await openDetail(detail.value)
+        await Promise.all([refreshLists(), detail.value?.name === r.name ? openDetail(r.name) : undefined])
       } catch (e) {
         message.error(tr('orders.withdrawFailed', { err: friendlyError(e) }))
       }
@@ -354,78 +404,47 @@ function highlight(name: string) {
   window.setTimeout(() => (flash.value = null), 2400)
 }
 
-const lost = ref<string[]>([])
-const unconfirmed = ref<string[]>([])
-const checkFailed = ref(false)
-let checkRequest = new AbortController()
+let checkRequest: AbortController | undefined
 async function checkLost() {
-  checkRequest.abort()
+  checkRequest?.abort()
   checkRequest = new AbortController()
   const { signal } = checkRequest
   try {
     const r = await bff.reconcile(signal)
     if (signal.aborted) return
     checkFailed.value = false
-    const verify = new Set(r.diffs
-      .filter((d) => d.action === 'verify' || ['submission_unconfirmed', 'withdrawal_unconfirmed', 'execution_unconfirmed', 'terminal_conflict'].includes(d.issue))
-      .map((d) => d.order))
-    unconfirmed.value = [...verify]
-    lost.value = r.diffs.filter((d) => d.issue === 'ledger_open_kernel_missing' && !verify.has(d.order)).map((d) => d.order)
+    const issues = ['ledger_open_kernel_missing', 'submission_unconfirmed', 'withdrawal_unconfirmed',
+      'execution_unconfirmed', 'terminal_conflict', 'vehicle_conflict']
+    verification.value = new Map(r.diffs.filter((d) => d.action === 'verify' || issues.includes(d.issue)).map((d) => [d.order, d]))
   } catch {
     if (!signal.aborted) checkFailed.value = true
+  } finally {
+    if (checkRequest?.signal === signal) checkRequest = undefined
   }
-}
-function replayLost() {
-  const names = [...lost.value]
-  if (!names.length || checkFailed.value) return
-  dialog.warning({
-    title: tr('orders.replayTitle', { n: names.length }),
-    content: tr('orders.replayContent', { names: names.join(', ') }),
-    positiveText: tr('orders.replayConfirmed'),
-    negativeText: tr('common.cancel'),
-    onPositiveClick: async () => {
-      try {
-        const r = await bff.reconcileApply(names)
-        if (r.failed_count || r.replayed_count !== names.length) {
-          message.warning(tr('orders.replayPartial', { n: r.replayed_count, failed: names.length - r.replayed_count }))
-        } else {
-          message.success(tr('orders.replayDone', { n: r.replayed_count }))
-        }
-        if (r.dispatch_pending) message.warning(tr('orders.replayPending'))
-        await Promise.all([checkLost(), loadOrders()])
-      } catch (e) {
-        message.error(tr('orders.replayFail', { err: friendlyError(e) }))
-      }
-    },
-  })
-}
-function discardLost() {
-  const names = [...lost.value]
-  if (!names.length || checkFailed.value) return
-  dialog.warning({
-    title: tr('orders.closeTitle', { n: names.length }),
-    content: tr('orders.closeContent') + ' ' + names.join(', '),
-    positiveText: tr('orders.closeAll'),
-    negativeText: tr('common.cancel'),
-    onPositiveClick: async () => {
-      try {
-        const r = await bff.reconcileDiscard(names)
-        message.success(tr('orders.closeDone', { n: r.count }))
-        await Promise.all([checkLost(), loadOrders()])
-      } catch (e) {
-        message.error(tr('orders.actionFail', { err: friendlyError(e) }))
-      }
-    },
-  })
 }
 
 let timer: number | null = null
+function refreshLists() {
+  return Promise.all([loadOrders(), checkLost()])
+}
+function refreshDetail() {
+  if (detail.value && isActive(detail.value)) return openDetail(detail.value, 'poll')
+}
 async function refreshAll() {
-  await Promise.all([loadOrders(), checkLost()])
+  await Promise.all([refreshLists(), refreshDetail()])
 }
 onMounted(async () => {
   void refreshAll()
   void loadTasks()
+  // 列表里有进行中的订单时，每 5 秒刷新一次
+  timer = window.setInterval(() => {
+    now.value = Date.now()
+    if (!loading.value && !loadingMore.value && !query.value && (rows.value.some(isActive) || unconfirmed.value.length)) {
+      void loadOrders()
+      if (!checkRequest) void checkLost()
+    }
+    void refreshDetail()
+  }, 5000)
   try {
     const [m, vs] = await Promise.all([bff.kernelModel(), api.vehicles()])
     locationTypes.value = m.locationTypes ?? []
@@ -434,23 +453,11 @@ onMounted(async () => {
   } catch {
     /* 地图读取失败时新建任务只是无库位可选 */
   }
-  if (listRequest.signal.aborted) return
-  // 列表里有进行中的订单时，每 5 秒刷新一次
-  timer = window.setInterval(() => {
-    now.value = Date.now()
-    if (!loading.value && !loadingMore.value && !query.value && (rows.value.some(isActive) || lost.value.length || unconfirmed.value.length)) {
-      void refreshAll()
-    }
-    if (detail.value && (isQueuedOrder(detail.value.state) || detail.value.state === 'WITHDRAWING') &&
-        !detailLoading.value && !confirming.value && !reason.value && !confirmedState.value) {
-      void openDetail(detail.value, true)
-    }
-  }, 5000)
 })
 onBeforeUnmount(() => {
   listRequest.abort()
-  checkRequest.abort()
-  detailRequest?.abort()
+  checkRequest?.abort()
+  closeDetail()
   if (timer) window.clearInterval(timer)
   if (searchTimer) window.clearTimeout(searchTimer)
 })
@@ -478,16 +485,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-        <div v-if="lost.length" class="recover">
-          <RotateCcw :size="18" :stroke-width="1.75" class="recover-icon" />
-          <div class="recover-text">
-            <b>{{ tr('orders.lostTitle', { n: lost.length }) }}</b>
-            <span>{{ tr('orders.lostHint') }}</span>
-          </div>
-          <button class="ghost" :disabled="checkFailed" @click="discardLost">{{ tr('orders.closeAll') }}</button>
-          <button class="primary" :disabled="checkFailed" @click="replayLost">{{ tr('orders.replay') }}</button>
-        </div>
-
         <section v-if="tasks.length" class="tasks">
           <div class="section-head">
             <h2>{{ tr('orders.commonTasks') }}</h2>
@@ -546,7 +543,7 @@ onBeforeUnmount(() => {
                     <span class="mono">{{ r.name }}</span>
                   </span>
                 </span>
-                <span class="c-veh" :title="r.vehicle || r.intended_vehicle || undefined">{{ orderVehicleLabel(r.state, r.vehicle, r.intended_vehicle) }}</span>
+                <span class="c-veh" :title="vehicleText(r)">{{ vehicleText(r) }}</span>
                 <span class="c-state"><span class="dot" :class="stateMeta(r.state).tone" />{{ stateMeta(r.state).label }}</span>
                 <span class="c-time" :title="fullTime(r.created_at)">{{ timeText(r.created_at) }}</span>
                 <ChevronRight class="c-go" :size="16" :stroke-width="1.75" />
@@ -584,7 +581,7 @@ onBeforeUnmount(() => {
             </ol>
 
             <dl class="kv-list">
-              <div><dt>{{ tr('orders.col.vehicle') }}</dt><dd class="dd-veh"><Truck :size="14" :stroke-width="1.75" />{{ orderVehicleLabel(detail.state, detail.vehicle, detail.intended_vehicle) }}</dd></div>
+              <div><dt>{{ tr('orders.col.vehicle') }}</dt><dd class="dd-veh"><Truck :size="14" :stroke-width="1.75" />{{ vehicleText(detail) }}</dd></div>
               <div><dt>{{ tr('orders.orderedBy') }}</dt><dd>{{ detail.kind === 'auto' ? tr('orders.autoCreated') : detail.created_by ?? '—' }}</dd></div>
               <div><dt>{{ tr('orders.col.created') }}</dt><dd>{{ fullTime(detail.created_at) }}</dd></div>
               <div v-if="detail.finished_at">
@@ -610,31 +607,39 @@ onBeforeUnmount(() => {
             </div>
 
             <form v-if="canConfirm" class="confirm-result" @submit.prevent="confirmResult">
-              <b>{{ tr('orders.confirmTitle') }}</b>
-              <p>{{ tr('orders.confirmHelp') }}</p>
+              <b>{{ tr(canReplay ? 'orders.verifyTitle' : 'orders.confirmTitle') }}</b>
+              <p>
+                {{ tr(canReplay ? 'orders.verifyHelp' : 'orders.confirmHelp') }}
+                <template v-if="detail.vehicle_conflict">{{ tr('orders.checkAllVehicles', { vehicles: vehicleText(detail) }) }}</template>
+              </p>
               <label>{{ tr('orders.confirmResult') }}
-                <select v-model="confirmedState" required>
+                <select v-model="confirmedState" :disabled="confirming" required>
                   <option value="" disabled>{{ tr('orders.chooseResult') }}</option>
                   <option value="FINISHED">{{ stateMeta('FINISHED').label }}</option>
                   <option value="WITHDRAWN">{{ stateMeta('WITHDRAWN').label }}</option>
+                  <option v-if="canReplay" value="REPLAY">{{ tr('orders.notExecuted') }}</option>
                 </select>
               </label>
               <label>{{ tr('orders.confirmReason') }}
-                <textarea v-model="reason" required maxlength="500" rows="3"></textarea>
+                <textarea v-model="reason" :disabled="confirming" required maxlength="500" rows="3"></textarea>
               </label>
-              <button class="danger" type="submit" :disabled="confirming || !confirmedState || !reason.trim()">
-                {{ tr('orders.confirmTitle') }}
+              <p v-if="staleReplay" role="status">{{ tr('orders.verifyStale') }}</p>
+              <button class="danger" type="submit" :disabled="!canSubmit">
+                {{ tr(confirmedState === 'REPLAY' ? 'orders.replay' : 'orders.confirmTitle') }}
               </button>
             </form>
+            <div v-else-if="detail.vehicle_conflict && isActive(detail)" class="recover">
+              {{ tr('orders.checkAllVehicles', { vehicles: vehicleText(detail) }) }}
+            </div>
             <div v-else-if="detail.state === 'WITHDRAWING'" class="recover">{{ tr('orders.withdrawHint') }}</div>
             <div v-else-if="unconfirmed.includes(detail.name)" class="recover">{{ tr('orders.verifyHint') }}</div>
             <div v-else-if="detail.state === 'LOST' || detail.state === 'RECONCILING'" class="recover">
               {{ tr('orders.lostHint') }}
             </div>
-            <div v-else-if="isActive(detail)" class="d-actions">
+            <div v-else-if="['CREATED', 'DISPATCHABLE', 'DISPATCHED'].includes(detail.state)" class="d-actions">
               <button class="danger" @click="withdraw(detail)">{{ tr('orders.withdrawOrder') }}</button>
             </div>
-            <div v-else-if="detail.kind === 'manual' && detail.destinations.length" class="d-actions">
+            <div v-else-if="!isActive(detail) && detail.kind === 'manual' && detail.destinations.length" class="d-actions">
               <button @click="editorInitial = { stops: detail.destinations.map((d) => ({ locationName: d.location ?? '', operation: d.operation })), vehicle: detail.intended_vehicle ?? undefined }; editorOpen = true">
                 <ArrowRight :size="15" :stroke-width="1.75" />{{ tr('orders.again') }}
               </button>
@@ -722,10 +727,6 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   background: var(--warn-soft);
 }
-.recover-icon {
-  flex: none;
-  color: var(--warn);
-}
 .recover-text {
   flex: 1;
   min-width: 0;
@@ -737,14 +738,6 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
-}
-.recover-text span {
-  overflow-wrap: anywhere;
-  font-size: 12.5px;
-  color: var(--text-2);
-}
-.recover .ghost {
-  color: var(--text-2);
 }
 
 /* 常用任务 */

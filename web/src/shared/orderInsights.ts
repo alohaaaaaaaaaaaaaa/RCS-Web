@@ -43,10 +43,14 @@ export interface OrderInsight {
 export function applyLedgerState(
   order: OrderState,
   ledgerStates?: Record<string, string>,
+  previous?: OrderState,
 ): OrderState {
   if (ledgerStates?.[order.name] === 'WITHDRAWING') return { ...order, state: 'WITHDRAWING' }
   if (ledgerStates?.[order.name] === 'WITHDRAWN' && order.state !== 'FINISHED') {
     return { ...order, state: 'WITHDRAWN' }
+  }
+  if (order.state === 'BEING_PROCESSED') {
+    return { ...order, lastProgressAt: progressTime(order, previous) }
   }
   return order
 }
@@ -166,13 +170,21 @@ export function orderAgeSeconds(order: OrderState, now = Date.now()): number {
   return Math.max(0, Math.floor((now - created) / 1000))
 }
 
-// 保留卡片上的总时长。判断执行滞留时，从内核最近一次派车或完成一站开始计时。
-function executionDelayed(order: OrderState, now: number, ageSeconds: number): boolean {
-  if (order.state !== 'BEING_PROCESSED' || ageSeconds < STALL_WARN_SECONDS) return false
-  const cutoff = now - STALL_WARN_SECONDS * 1000
-  return !order.history?.entries?.some((event) =>
-    (event.eventCode === 'tcs:history:orderAssignedToVehicle' || event.eventCode === 'tcs:history:orderFinishedDriveOrder') &&
-    Date.parse(event.timestamp) > cutoff)
+// 内核可能省略历史。沿用同一执行阶段的首次观察时间，不能把之前的排队时间算作执行滞留。
+function progressTime(order: OrderState, previous?: OrderState): number {
+  const now = Date.now()
+  let latest = 0
+  for (const event of order.history?.entries ?? []) {
+    if (event.eventCode !== 'tcs:history:orderAssignedToVehicle' && event.eventCode !== 'tcs:history:orderFinishedDriveOrder') continue
+    const time = Date.parse(event.timestamp)
+    if (time > latest && time <= now) latest = time
+  }
+  if (previous?.state === 'BEING_PROCESSED' && previous.name === order.name &&
+      (!order.creationTime || !previous.creationTime || Date.parse(order.creationTime) === Date.parse(previous.creationTime))) {
+    if (previous.processingVehicle !== order.processingVehicle || currentDriveIndex(previous) !== currentDriveIndex(order)) return now
+    latest = Math.max(latest, previous.lastProgressAt ?? 0)
+  }
+  return latest || now
 }
 
 export function formatDuration(totalSeconds: number): string {
@@ -239,7 +251,8 @@ export function orderInsight(
       reason: order.intendedVehicle ? t('orders.waitingFor', { vehicle: order.intendedVehicle }) : t('oi.waitingVehicle'),
     }
   }
-  const stalled = executionDelayed(order, now, ageSeconds)
+  const stalled = order.state === 'BEING_PROCESSED' && order.lastProgressAt !== undefined &&
+    now - order.lastProgressAt >= STALL_WARN_SECONDS * 1000
   const diagnostic = (reason: string): OrderInsight => ({
     category: stalled ? 'abnormal' : 'active', ageSeconds, stalled, reason, destination,
   })

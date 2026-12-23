@@ -139,6 +139,8 @@ export interface OrderRow {
   intended_vehicle: string | null
   /** 订单在内核中缺失，但已有执行记录，需核实现场后人工确认。 */
   execution_unconfirmed?: boolean
+  vehicle_conflict?: boolean
+  conflicting_vehicles?: string[]
   destinations: OrderStop[]
   kind: 'manual' | 'auto'
   /** 内核自动停车/充电单被新任务抢占后置为已撤销 */
@@ -149,7 +151,17 @@ export interface OrderRow {
 }
 export interface OrderDetail extends OrderRow {
   in_kernel: boolean
-  events: { type: string; at: string; kernel_state: string | null }[]
+  can_recover?: boolean
+  recovery_token?: string
+  replay_allowed?: boolean
+  events: { type: string; at: string; state?: string | null; kernel_state: string | null }[]
+}
+export interface ReconcileDiff {
+  order: string
+  issue: string
+  action: string
+  replay_allowed?: boolean
+  recovery_token?: string
 }
 
 export const bff = {
@@ -175,20 +187,20 @@ export const bff = {
     submitOrder([{ locationName: point, operation: 'MOVE' }], intendedVehicle, true),
 
   reconcile: (signal?: AbortSignal) =>
-    request<{ diffs: { order: string; issue: string; action: string }[] }>(
+    request<{ diffs: ReconcileDiff[] }>(
       '/orders/reconcile',
       { method: 'POST', signal, timeoutMs: 15000 },
     ),
 
-  reconcileDiscard: (orders: string[]) =>
-    request<{ closed: string[]; count: number }>('/orders/reconcile/discard', {
-      method: 'POST', body: JSON.stringify({ orders }),
-    }),
-
-  reconcileApply: (orders: string[]) =>
-    request<{ count: number; replayed_count: number; failed_count: number; dispatch_pending: boolean }>(
+  replayOrder: (name: string, reason: string, token: string) =>
+    request<{
+      replayed_count: number
+      failed_count: number
+      dispatch_pending: boolean
+      applied?: { order: string; result: string }[]
+    }>(
       '/orders/reconcile/apply',
-      { method: 'POST', body: JSON.stringify({ orders }) },
+      { method: 'POST', body: JSON.stringify({ orders: [name], action: 'replay', reason, recovery_tokens: { [name]: token } }) },
     ),
 
   approvals: (status = 'pending', signal?: AbortSignal) => request<ApprovalRow[]>(`/approvals?status=${status}`, { signal }),
@@ -330,9 +342,9 @@ export const bff = {
 
   kernelOrders: () => request<OrderState[]>('/kernel/v1/transportOrders'),
 
-  confirmOrderResult: (name: string, state: 'WITHDRAWN' | 'FINISHED', reason: string) =>
+  confirmOrderResult: (name: string, state: 'WITHDRAWN' | 'FINISHED', reason: string, token: string) =>
     request<{ state: string; order: string }>(`/orders/${encodeURIComponent(name)}/confirm-result`, {
-      method: 'POST', body: JSON.stringify({ state, reason }),
+      method: 'POST', body: JSON.stringify({ state, reason, recovery_token: token }),
     }),
 
   withdrawOrder: (name: string) =>

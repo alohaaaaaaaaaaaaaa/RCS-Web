@@ -76,6 +76,8 @@ export interface OrderState {
   intendedVehicle?: string | null
   creationTime?: string
   history?: { entries?: { timestamp: string; eventCode: string }[] }
+  /** 当前页面观察到的最近一次派车或换站时间，单位为毫秒。 */
+  lastProgressAt?: number
   /** 内核自动生成的订单：Park（自动停车）/ Charge（自动充电）；人派的单为 '-' */
   type?: string
   /** 当前正在执行第几段（多站任务每站一段）；未开始时为 -1 */

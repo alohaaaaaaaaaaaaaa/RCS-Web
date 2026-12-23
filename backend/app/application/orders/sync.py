@@ -23,7 +23,7 @@ from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import Alarm, OrderEvent, OrderLedger
 from app.application.alarms.service import AlarmService
 from app.application.audit.service import AuditService
-from app.application.orders.service import OrderLedgerService, processing_vehicle
+from app.application.orders.service import OrderLedgerService, same_attempt
 from app.application.sites.agent import enqueue_outbox
 from app.core.site_context import SiteResolutionError, resolve_site
 
@@ -114,6 +114,8 @@ async def scan_stalled_orders(
                 ).with_for_update().execution_options(populate_existing=True)
             )
         ).scalars().first()
+        if ledger is not None and not same_attempt(ledger, order):
+            continue
         # 排队时间不计入执行滞留。漏掉 SSE 时优先使用内核实际派车/到站时间，
         # 无可用历史才按首次确认执行的时间兜底，后续轮询不能反复重置计时器。
         progress = _last_kernel_progress(order, now)
@@ -174,7 +176,7 @@ async def scan_stalled_orders(
         if (
             auto_withdraw and ledger is not None
             and ledger.state in ("CREATED", "DISPATCHABLE", "DISPATCHED")
-            and await ledger_svc.begin_withdrawal(ledger, order["state"])
+            and await ledger_svc.begin_withdrawal(ledger, order["state"], order=order)
         ):
             try:
                 await gateway.withdraw_order(name)
@@ -220,66 +222,60 @@ async def handle_order_event(session: AsyncSession, data: dict[str, Any]) -> boo
     kernel SSE 的 transportOrders 事件形状：
         {"currentObjectState": {"name": ..., "state": ...}, "previousObjectState": {...}}
     """
-    obj = data.get("currentObjectState") or data
+    previous = data.get("previousObjectState")
+    obj = data.get("currentObjectState", data)
+    if obj is None:
+        # Deletion frames retain the last snapshot. Absence alone is never
+        # completion or failure. Do not let a deleted queued frame turn an
+        # uncertain submission into one eligible for replay.
+        obj, previous = previous, None
+        if isinstance(obj, dict):
+            state = obj.get("state")
+            state = state.get("state") if isinstance(state, dict) else state
+            if state in ("RAW", "ACTIVE", "DISPATCHABLE"):
+                obj = {**obj, "state": None}
     if not isinstance(obj, dict):
         return False
     name = obj.get("name")
-    state = obj.get("state")
-    if not name or not state:
+    if not isinstance(name, str) or not name:
         return False
     try:
         site = await resolve_site(session)
     except SiteResolutionError:
         return False
-    if isinstance(state, dict):
-        state = state.get("state")
-    if not isinstance(state, str) or not isinstance(name, str):
-        return False
-    ledger = (
-        await session.execute(
-            select(OrderLedger).where(
-                OrderLedger.site_id == site.id, OrderLedger.kernel_name == name
-            )
-        )
-    ).scalars().first()
+    ledger = await session.scalar(
+        select(OrderLedger).where(
+            OrderLedger.site_id == site.id, OrderLedger.kernel_name == name
+        ).with_for_update().execution_options(populate_existing=True)
+    )
     if ledger is None:
         return False
-    previous = data.get("previousObjectState")
-    prior = None
-    vehicle = processing_vehicle(obj)
-    if isinstance(previous, dict) and previous.get("name") == name:
-        # Some terminal frames already cleared the assignment.
-        vehicle = vehicle or processing_vehicle(previous)
-        prior = previous.get("state")
-        if isinstance(prior, dict):
-            prior = prior.get("state")
-    svc = OrderLedgerService(session)
-    await svc.sync_state(
-        ledger.id, state, previous_kernel_state=prior if isinstance(prior, str) else None,
-        vehicle=vehicle,
+    return await OrderLedgerService(session).sync_snapshot(
+        ledger, obj, previous if isinstance(previous, dict) else None,
     )
-    return True
 
 
 async def run_periodic_reconcile(
     session_factory: Callable[[], AsyncSession], gateway_factory: Callable[[], KernelGateway],
-    stop: asyncio.Event, interval_s: int, auto_apply: bool
+    stop: asyncio.Event, interval_s: int, auto_apply: bool,
+    *, reconcile_wakeup: asyncio.Event | None = None,
 ) -> None:
-    """周期对账：发现账本与内核差异；auto_apply=True 时自动修复。"""
+    """Always catch up known orders. Only opt-in sites may also adopt kernel-only orders."""
     await asyncio.sleep(min(interval_s, 10))  # 启动后稍等，避开启动期
     while not stop.is_set():
+        if reconcile_wakeup is not None:
+            reconcile_wakeup.clear()
         gateway = gateway_factory()
         try:
             async with session_factory() as session:
                 site = await resolve_site(session)
                 svc = OrderLedgerService(session, gateway)
-                result = await svc.reconcile(site.id)
-                diffs = result.get("diffs", [])
-                if diffs:
-                    logger.warning("reconcile: %d diff(s)", len(diffs))
-                    if auto_apply:
-                        applied = await svc.apply_reconcile(site.id, automatic=True)
-                        logger.info("reconcile applied: %s", applied.get("count"))
+                result = await svc.apply_reconcile(site.id, adopt_untracked=auto_apply)
+                if result["count"]:
+                    logger.info("reconcile applied: %s", result["count"])
+                unresolved = result["diff_count"] - result["count"]
+                if unresolved:
+                    logger.warning("reconcile: %d unresolved difference(s)", unresolved)
         except SiteResolutionError:
             # 尚未初始化站点，也要等待正常轮询间隔。
             logger.debug("order reconciliation skipped until a site is configured")
@@ -289,12 +285,22 @@ async def run_periodic_reconcile(
             logger.warning("periodic reconcile failed: %s", e)
         finally:
             await gateway.aclose()
-        await asyncio.sleep(interval_s)
+        if reconcile_wakeup is None:
+            await asyncio.sleep(interval_s)
+        elif not stop.is_set():
+            # Coalesce disconnect/reconnect bursts. A wakeup during a snapshot
+            # stays pending, so an interrupted stream cannot lose its last gap.
+            try:
+                await asyncio.wait_for(reconcile_wakeup.wait(), timeout=interval_s)
+            except TimeoutError:
+                pass
+            else:
+                await asyncio.sleep(min(2, interval_s))
 
 
 async def run_order_sync(
     session_factory: Callable[[], AsyncSession], gateway_factory: Callable[[], KernelGateway],
-    stop: asyncio.Event
+    stop: asyncio.Event, *, reconcile_wakeup: asyncio.Event | None = None,
 ) -> None:
     """长期运行的同步循环（由 lifespan 启动/停止）：订阅 kernel SSE 收敛账本。"""
     backoff = 1.0
@@ -302,6 +308,7 @@ async def run_order_sync(
         gateway = gateway_factory()
         try:
             async for event_name, data in gateway.sse():
+                backoff = 1.0
                 if ORDER_EVENT_MARK not in (event_name or ""):
                     continue
                 if not isinstance(data, dict):
@@ -311,7 +318,8 @@ async def run_order_sync(
                         await handle_order_event(session, data)
                 except Exception as e:
                     logger.warning("order event sync failed: %s", e)
-            backoff = 1.0
+                    if reconcile_wakeup is not None:
+                        reconcile_wakeup.set()
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -320,5 +328,9 @@ async def run_order_sync(
             await gateway.aclose()
         if stop.is_set():
             break
+        if reconcile_wakeup is not None:
+            reconcile_wakeup.set()
         await asyncio.sleep(backoff)
+        if reconcile_wakeup is not None:
+            reconcile_wakeup.set()
         backoff = min(backoff * 2, 30.0)

@@ -51,3 +51,8 @@ run_suite() {
 
 cd "$work"
 run_suite dispatch "$image"
+# Only the recovery test should see short-lived completed orders.
+run_suite recovery --entrypoint sh "$image" -ec '
+  printf "\norderpool.sweepInterval=800\norderpool.sweepAge=8000\n" >> config/opentcs-kernel.properties
+  exec /entrypoint.sh
+'

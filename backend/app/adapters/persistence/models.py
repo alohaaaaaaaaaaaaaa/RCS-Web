@@ -47,6 +47,11 @@ def ensure_sqlite_order_columns(conn: Connection) -> None:
             conn.exec_driver_sql(f"ALTER TABLE order_ledger ADD COLUMN {column} VARCHAR")
     if "execution_seen_at" not in existing:
         conn.exec_driver_sql("ALTER TABLE order_ledger ADD COLUMN execution_seen_at DATETIME")
+    if "conflicting_vehicles" not in existing:
+        conn.exec_driver_sql("ALTER TABLE order_ledger ADD COLUMN conflicting_vehicles JSON")
+    for column in ("recovery_revision", "replay_id"):
+        if column not in existing:
+            conn.exec_driver_sql(f"ALTER TABLE order_ledger ADD COLUMN {column} CHAR(32)")
 
 
 def uuid_pk() -> Mapped[uuid.UUID]:
@@ -259,6 +264,14 @@ class OrderLedger(Base):
     processing_vehicle: Mapped[str | None] = mapped_column(String, nullable=True)
     # Even a status-only execution snapshot rules out replay after a restart.
     execution_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Keep the first vehicle for history, but never lose a conflicting observation.
+    conflicting_vehicles: Mapped[list[str] | None] = mapped_column(_JSON)
+    # Recovery dialogs cover one exact ledger revision, including new vehicle evidence.
+    recovery_revision: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, default=uuid.uuid4, onupdate=uuid.uuid4,
+    )
+    # Only manual replays need an instance marker to reject delayed events of the old run.
+    replay_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     # 幂等键（ADR-015）：site 内唯一，可空；重复请求返回同一订单
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     kind: Mapped[str] = mapped_column(Text, default="transport")  # transport|sequence

@@ -115,6 +115,13 @@ async def test_discard_orders_lost_by_kernel_restart(api, db) -> None:  # noqa: 
     kernel.orders.clear()  # 内核重启
 
     r = await client.post("/api/orders/reconcile/discard", headers=headers)
+    assert r.status_code == 422
+    detail = (await client.get("/api/orders/T-LOST/detail", headers=headers)).json()
+    assert detail["replay_allowed"] and detail["can_recover"]
+    r = await client.post("/api/orders/reconcile/discard", headers=headers, json={
+        "orders": ["T-LOST"], "action": "discard", "reason": "现场确认未取货",
+        "recovery_tokens": {"T-LOST": detail["recovery_token"]},
+    })
     assert r.status_code == 200, r.text
     assert r.json()["closed"] == ["T-LOST"]
     r = await client.get("/api/orders/list?status=withdrawn", headers=headers)
@@ -309,7 +316,7 @@ async def test_monitor_and_reconcile_read_only_relevant_states(api, db) -> None:
     reconcile = (await client.post("/orders/reconcile", headers=headers)).json()
     assert reconcile["ledger_count"] == 6
     assert {d["order"]: d["action"] for d in reconcile["diffs"]} == {
-        "Lost": "replay", "Waiting": "verify", "Done": "withdraw_kernel_order",
+        "Lost": "verify", "Waiting": "verify", "Done": "verify",
     }
     assert queries and all("order_ledger.payload" not in query for query in queries)
     # 完整历史仍可按需检索。

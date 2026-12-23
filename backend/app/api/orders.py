@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import ColumnElement, and_, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +32,9 @@ from app.application.orders.service import (
     execution_observed,
     kernel_name_filter,
     processing_vehicle,
+    recovery_token,
+    replay_allowed,
+    same_attempt,
     terminal_conflict,
 )
 from app.core.db import get_session
@@ -66,8 +69,21 @@ class CreateOrderBody(BaseModel):
 
 
 class ReconcileApplyBody(BaseModel):
-    # 未指定订单时，apply 只执行状态同步，不向内核发送操作。
-    orders: list[str] | None = None
+    model_config = ConfigDict(extra="forbid")
+    orders: list[str] | None = Field(default=None, max_length=200)
+    action: Literal["replay", "discard"] | None = None
+    reason: str = Field(default="", max_length=500)
+    recovery_tokens: dict[str, str] = Field(default_factory=dict)
+
+    def checked_tokens(self, action: str) -> dict[str, str]:
+        if (
+            not self.orders or self.action != action or not self.reason.strip()
+            or set(self.orders) != self.recovery_tokens.keys()
+            or len(self.orders) != len(self.recovery_tokens)
+            or not all(self.recovery_tokens.values())
+        ):
+            raise HTTPException(status_code=422, detail="须逐单提供核实结果、操作及订单版本")
+        return {name: self.recovery_tokens[name] for name in self.orders}
 
 
 @asynccontextmanager
@@ -138,12 +154,21 @@ async def list_orders(
     await ledger_svc.remember_assignments(site_id, kernel_raw)
     kernel_orders = {str(o["name"]): o.get("state") for o in kernel_raw if o.get("name")}
     ledger = await ledger_svc.current_states(site_id, kernel_orders.keys())
+    mismatches = {
+        o["name"] for o in kernel_raw if o.get("name") in ledger
+        and not same_attempt(ledger[o["name"]], o)
+    }
+    for name in mismatches:
+        kernel_orders.pop(name, None)
+    states = {
+        name: "RECONCILING" if name in mismatches else o.state for name, o in ledger.items()
+    }
     return {
         "kernel_orders": kernel_orders,
-        "ledger_states": {name: o.state for name, o in ledger.items()},
+        "ledger_states": states,
         "ledger_open": [
-            {"id": str(o.id), "name": name, "state": o.state}
-            for name, o in ledger.items() if o.state in OPEN_STATES
+            {"id": str(o.id), "name": name, "state": states[name]}
+            for name, o in ledger.items() if states[name] in OPEN_STATES
         ],
     }
 
@@ -239,17 +264,22 @@ def _order_row(
 ) -> dict[str, Any]:
     dests = (o.payload or {}).get("destinations") or []
     k = kernel.get(o.kernel_name) or {}
+    conflict = bool(k) and not same_attempt(o, k)
+    if conflict:
+        k = {}
     # 内核缺单需现场核实实物和车态，不能证明车辆已停。
     lost = o.state in OPEN_STATES and o.state not in ("RECONCILING", "WITHDRAWING") and not k
     return {
         "id": str(o.id),
         "name": o.kernel_name,
-        "state": "LOST" if lost else o.state,
+        "state": "RECONCILING" if conflict else "LOST" if lost else o.state,
         "kernel_state": k.get("state"),
         "vehicle": o.processing_vehicle or processing_vehicle(k) or (
             None if lost else (o.payload or {}).get("intendedVehicle")
         ),
         **({"execution_unconfirmed": True} if lost and execution_observed(o) else {}),
+        **({"vehicle_conflict": True, "conflicting_vehicles": o.conflicting_vehicles}
+           if o.conflicting_vehicles else {}),
         "intended_vehicle": (o.payload or {}).get("intendedVehicle"),
         "destinations": [
             {"location": destination_name(d), "operation": d.get("operation", "NOP")}
@@ -406,6 +436,10 @@ async def _read_order(
         ) from exc
     if not isinstance(current, dict) or current.get("name") != name or not current.get("state"):
         raise OrderError(502, "内核订单回执无效", state_fields(name, "RECONCILING"))
+    if ledger is not None and not same_attempt(ledger, current):
+        raise OrderError(
+            409, "内核同名订单与本次下发不一致，请先核实", state_fields(name, "RECONCILING")
+        )
     return current
 
 
@@ -447,16 +481,23 @@ async def order_detail(
             "type": e.event_type,
             "at": e.occurred_at,
             "kernel_state": (e.payload or {}).get("kernel_state"),
+            "state": (e.payload or {}).get("to"),
         }
         for e in events
     ]
     row["in_kernel"] = bool(kernel)
+    if not kernel and can_confirm_missing(o):
+        permissions = await user_permissions(session, _user)
+        row["can_recover"] = {"vehicle:control", "order:create", "order:cancel"} <= permissions
+        row["replay_allowed"] = replay_allowed(o)
+        row["recovery_token"] = recovery_token(o)
     return row
 
 
 class ConfirmResultBody(BaseModel):
     state: Literal["WITHDRAWN", "FINISHED"]
     reason: str = Field(min_length=1, max_length=500, pattern=r"\S")
+    recovery_token: str = Field(min_length=1, max_length=64)
 
 
 async def _local_order(
@@ -501,8 +542,8 @@ async def confirm_result(
         ).with_for_update().execution_options(populate_existing=True))
         if row is None:
             raise HTTPException(status_code=404, detail="订单不存在")
-        if not can_confirm_missing(row):
-            raise HTTPException(status_code=409, detail="订单已不处于待核实状态")
+        if not can_confirm_missing(row) or recovery_token(row) != body.recovery_token:
+            raise HTTPException(status_code=409, detail="订单信息已变更，请重新核实")
         try:
             await gateway.get_transport_order(name)
         except Exception as exc:
@@ -566,6 +607,7 @@ async def withdraw_order(
             return {"ok": True, "order": name, "state": state, "released": vehicle}
         if ledger is not None and ledger.state == "WITHDRAWING":
             # 重试只查询已有撤单的结果，不向内核重复发指令。
+            await svc.resolve_queued_withdrawal(ledger, current)
             return await _withdrawal_result(svc, name, ledger, state)
         if terminal:
             if ledger is not None:
@@ -580,7 +622,7 @@ async def withdraw_order(
             site_id, "order.withdraw_requested", "order", name, actor=user.id,
             before={"kernel_state": state},
         )
-        if ledger is not None and not await svc.begin_withdrawal(ledger, state):
+        if ledger is not None and not await svc.begin_withdrawal(ledger, state, order=current):
             if ledger.state == "WITHDRAWING":
                 return {"ok": True, "pending": True, **state_fields(name, "WITHDRAWING")}
             raise OrderError(
@@ -592,14 +634,23 @@ async def withdraw_order(
         except Exception:
             # The outgoing request may have reached the kernel. Read back even on timeout.
             logger.warning("unconfirmed withdrawal request for %s", name)
+        else:
+            if ledger is not None:
+                await svc.record_queued_withdrawal(ledger, current)
         try:
             latest = await gateway.get_transport_order(name)
             observed = latest.get("state") if latest.get("name") == name else None
         except Exception:
             observed = None
         else:
+            if ledger is not None and not same_attempt(ledger, latest):
+                raise OrderError(
+                    409, "撤单回执与本次下发不一致，请先核实", state_fields(name, "RECONCILING")
+                )
             if observed:
                 await svc.remember_assignments(site_id, [latest])
+                if ledger is not None:
+                    await svc.resolve_queued_withdrawal(ledger, latest)
         return await _withdrawal_result(svc, name, ledger, observed)
 
 
@@ -640,53 +691,50 @@ async def reconcile_discard(
     session: SessionDep,
     user: CurrentUser,
     _perm: Annotated[User, Depends(require_permission("order:cancel"))],
+    _create: Annotated[User, Depends(require_permission("order:create"))],
     gateway: GatewayDep,
-    body: ReconcileApplyBody | None = None,
+    body: ReconcileApplyBody,
 ) -> dict[str, Any]:
-    """内核重启后丢失的订单不再重新下发：在账本里标记为已撤销。"""
+    """关闭明确核实为未执行的订单。禁止默认关闭全部丢失订单。"""
+    selected = body.checked_tokens("discard")
     async with order_confirmation_lock(session):
-        return await _discard_missing(session, user, gateway, body)
+        return await _discard_missing(session, user, gateway, selected, body.reason.strip())
 
 
 async def _discard_missing(
-    session: AsyncSession, user: User, gateway: GatewayDep, body: ReconcileApplyBody | None,
+    session: AsyncSession, user: User, gateway: GatewayDep, selected: dict[str, str], reason: str,
 ) -> dict[str, Any]:
     site_id = await local_site_id(session)
     ledger_svc = OrderLedgerService(session, gateway)
     result = await ledger_svc.reconcile(site_id)
-    closed: list[str] = []
-    selected = set(body.orders) if body and body.orders is not None else None
-    for diff in result["diffs"]:
-        if diff["issue"] != "ledger_open_kernel_missing":
-            continue
-        if selected is not None and diff["order"] not in selected:
-            continue
-        ledger = (
-            await session.execute(
-                select(OrderLedger).where(
-                    OrderLedger.site_id == site_id,
-                    OrderLedger.kernel_name == diff["order"],
-                    OrderLedger.state.in_(("CREATED", "DISPATCHABLE")),
-                    OrderLedger.processing_vehicle.is_(None),
-                    OrderLedger.execution_seen_at.is_(None),
-                ).with_for_update().execution_options(populate_existing=True)
-            )
-        ).scalars().first()
-        if ledger is None:
-            continue
-        try:
-            await gateway.get_transport_order(ledger.kernel_name)
-        except Exception as exc:
-            if getattr(exc, "status", None) != 404:
-                raise HTTPException(status_code=502, detail="无法核实订单是否丢失") from exc
-            await _verify_unassigned(ledger_svc, ledger)
-            await AuditService(session).record(
-                site_id, "order.missing_closed", "order", ledger.kernel_name,
-                actor=user.id, before={"state": ledger.state},
-            )
-            await ledger_svc.sync_state(ledger.id, "WITHDRAWN")
-            closed.append(diff["order"])
-
+    missing = {
+        d["order"] for d in result["diffs"] if d["issue"] == "ledger_open_kernel_missing"
+    }
+    # Lock in the same order as snapshot writers and validate the entire selection
+    # before changing any one result. Stale dialogs cannot partially close a batch.
+    ledgers = list((await session.scalars(
+        select(OrderLedger).where(
+            OrderLedger.site_id == site_id, OrderLedger.kernel_name.in_(selected.keys()),
+        ).order_by(OrderLedger.id).with_for_update().execution_options(populate_existing=True)
+    )).all())
+    if len(ledgers) != len(selected):
+        raise HTTPException(status_code=409, detail="订单信息已变更，请重新核实")
+    for ledger in ledgers:
+        name = ledger.kernel_name
+        if (
+            name not in missing or not replay_allowed(ledger)
+            or recovery_token(ledger) != selected[name]
+        ):
+            raise HTTPException(status_code=409, detail="订单信息已变更，请重新核实")
+        if await _read_order(gateway, name, ledger) is not None:
+            raise HTTPException(status_code=409, detail="内核仍有该订单，请先对账")
+        await _verify_unassigned(ledger_svc, ledger)
+    for ledger in ledgers:
+        await AuditService(session).record(
+            site_id, "order.missing_closed", "order", ledger.kernel_name, actor=user.id,
+            before={"state": ledger.state}, reason=reason,
+        )
+    closed = list(selected)
     await AuditService(session).record(
         site_id,
         "order.reconcile_discarded",
@@ -695,7 +743,7 @@ async def _discard_missing(
         actor=user.id,
         after={"closed": closed, "count": len(closed)},
     )
-    await session.commit()
+    await ledger_svc.discard_missing(ledgers)
     logger.info("discarded %d orders lost by kernel restart (by %s)", len(closed), user.username)
     return {"closed": closed, "count": len(closed)}
 
@@ -709,25 +757,30 @@ async def reconcile_apply(
     gateway: GatewayDep,
     body: ReconcileApplyBody | None = None,
 ) -> dict[str, Any]:
-    # 重放/撤回属于危险操作：要求 order:cancel 权限
+    # 恢复操作需要建单和撤单权限，普通集成账号无权发起。
     perms = await user_permissions(session, user)
     if not {"order:cancel", "order:create"}.issubset(perms):
         raise HTTPException(status_code=403, detail="需要撤单和建单权限")
     site_id = await local_site_id(session)
 
+    selected = None
+    if body is not None:
+        if body.orders == [] and not body.action and not body.recovery_tokens:
+            selected = {}
+        else:
+            selected = body.checked_tokens("replay")
+
     # 对账可能跨多个事务，先持久化请求，再记录实际处理结果。
     audit_row = await AuditService(session).record(
-        site_id, "order.reconcile_applied", "order", "-", actor=user.id, ok=False, commit=True
+        site_id, "order.reconcile_applied", "order", "-", actor=user.id,
+        before={"action": "replay" if selected is not None else "sync", "orders": selected},
+        reason=body.reason.strip() if body else "", ok=False, commit=True,
     )
-    ledger_svc = OrderLedgerService(session, gateway)
-    only_orders = set(body.orders) if body and body.orders is not None else None
-    result = await ledger_svc.apply_reconcile(
-        site_id, only_orders=only_orders, automatic=only_orders is None
-    )
+    result = await OrderLedgerService(session, gateway).apply_reconcile(site_id, replays=selected)
     audit_row.after = {
-        "count": result.get("count"),
+        "count": result["count"],
         "failed_count": result["failed_count"],
-        "orders": sorted(only_orders) if only_orders is not None else None,
+        "orders": sorted(selected) if selected is not None else None,
     }
     audit_row.ok = result["failed_count"] == 0
     await session.commit()

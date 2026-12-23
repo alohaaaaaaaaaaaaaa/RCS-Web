@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from app.adapters.persistence.models import AuditLog, OrderEvent, OrderLedger, Site, User
 from app.api.orders import list_order_history
-from app.application.orders.service import OrderLedgerService
+from app.application.orders.service import OrderLedgerService, recovery_token
 from app.application.orders.sync import handle_order_event
 from app.core.model_lock import order_submission_lock
 from tests.fakes import FakeKernel
@@ -51,6 +51,7 @@ async def test_postgres_sse_and_snapshot_persist_one_assignment(pg_session_facto
     async with pg_session_factory() as session:
         ledger = await session.get(OrderLedger, order_id)
         assert ledger.processing_vehicle == "Truck-1" and ledger.state == "FINISHED"
+        assert ledger.conflicting_vehicles == ["Truck-1", "Truck-2"]
         assert ledger.requested_vehicle == "" and "intendedVehicle" not in ledger.payload
         events = await session.scalars(select(OrderEvent).where(
             OrderEvent.order_id == order_id, OrderEvent.event_type == "state_changed"
@@ -72,7 +73,8 @@ async def test_assignment_after_reconcile_snapshot_blocks_manual_replay(pg_sessi
 
         async def observe_after_snapshot(site_id):
             result = await reconcile(site_id)
-            assert result["diffs"][0]["action"] == "replay"
+            assert result["diffs"][0]["action"] == "verify"
+            assert result["diffs"][0]["replay_allowed"]
             async with pg_session_factory() as stream:
                 # This was the last kernel event before disconnection.
                 await handle_order_event(stream, {
@@ -83,8 +85,9 @@ async def test_assignment_after_reconcile_snapshot_blocks_manual_replay(pg_sessi
 
         svc.reconcile = AsyncMock(side_effect=observe_after_snapshot)
         async with asyncio.timeout(10):
-            result = await svc.apply_reconcile(site.id, only_orders={"Late"})
+            result = await svc.apply_reconcile(site.id, replays={"Late": recovery_token(stale)})
         assert result["replayed_count"] == 0 and not kernel.orders and not kernel.triggered
+        await session.refresh(stale)
         assert stale.processing_vehicle == "V1" and stale.state == "DISPATCHED"
 
 

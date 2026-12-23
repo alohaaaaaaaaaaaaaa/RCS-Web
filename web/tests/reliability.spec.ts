@@ -371,11 +371,13 @@ for (const explicit of [false, true]) {
     await expect(card.locator('.o-veh')).toHaveText(explicit ? '指定 AGV-01' : '等待派车')
     await expect(card.locator('.o-age')).toBeVisible()
     await expect(card.locator('.o-age.warn')).toHaveCount(0)
+    await expect(card.locator('.ocard-wait')).toHaveText(explicit ? '指定车辆正在执行其他任务' : '参与调度的车辆都在执行任务')
     // 暂停 REST 校正，确保车辆名称来自 SSE 对象引用。
     await page.clock.pauseAt(new Date(Date.now() + 1000))
     order.processingVehicle = vehicle.name
     order.state = 'BEING_PROCESSED'
-    order.history.entries.push({ eventCode: 'tcs:history:orderAssignedToVehicle', timestamp: new Date().toISOString() })
+    // 一组仅有实时帧，没有内核历史，不能把派车前的两分钟算作执行滞留。
+    if (explicit) order.history.entries.push({ eventCode: 'tcs:history:orderAssignedToVehicle', timestamp: new Date().toISOString() })
     await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
       JSON.stringify({ currentObjectState: { ...vehicle, procState: 'PROCESSING_ORDER', transportOrder: order.name } }))
     await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('order-test', { detail })),
@@ -384,6 +386,7 @@ for (const explicit of [false, true]) {
       } }))
     await expect(card.locator('.tag')).toHaveText('执行中')
     await expect(card.locator('.o-veh')).toHaveText(vehicle.name)
+    await expect(card.locator('.ocard-wait')).toHaveCount(0)
     await expect(card.locator('.o-age.warn')).toHaveCount(0)
     // 执行阶段一直停在原地，超过阈值时仍应显示滞留。
     await page.clock.fastForward(65_000)
@@ -392,6 +395,29 @@ for (const explicit of [false, true]) {
     await expect(card.locator('.o-age.warn')).toBeVisible()
   })
 }
+
+test('排队只补充实时车况，空闲无故障时不推测调度原因', async ({ page }) => {
+  await page.clock.install()
+  const order = {
+    name: 'Order-queue', state: 'DISPATCHABLE', processingVehicle: null, intendedVehicle: vehicle.name,
+    creationTime: new Date(Date.now() - 20_000).toISOString(),
+  }
+  await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({ json: [{ ...vehicle, paused: true }] }))
+  await page.route('**/api/kernel/v1/transportOrders', (route) => route.fulfill({ json: [order] }))
+  await page.goto('/monitor')
+  await expect(page.locator('.conn')).toHaveText('实时')
+  await page.getByRole('tab', { name: /订单/ }).click()
+  const card = page.locator('.ocard')
+  await expect(card.locator('.tag')).toHaveText('排队中')
+  await expect(card.locator('.ocard-wait')).toHaveCount(0)
+  await page.clock.fastForward(45_000)
+  await expect(card.locator('.ocard-wait')).toHaveText('指定车辆已暂停')
+  await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
+    JSON.stringify({ currentObjectState: vehicle }))
+  await expect(card.locator('.ocard-wait')).toHaveCount(0)
+  await expect(card.locator('.o-age.warn')).toHaveCount(0)
+  await expect(card.locator('.tag')).toHaveText('排队中')
+})
 
 test('调度检查明确拒绝下单时保留目标，成功后以实际执行车辆为准', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('rcs_locale', 'en'))
@@ -520,7 +546,7 @@ for (const state of ['CONFLICT', 'FAILED', 'ROLLED_BACK', 'ACTIVE']) {
   })
 }
 
-test('订单及运维提示内核缺失，不把待确认单加入重发清单', async ({ page }) => {
+test('订单及运维提示内核缺失，所有异常逐单核实且无批量恢复入口', async ({ page }) => {
   const diffs = [
     { order: 'Lost-1', issue: 'ledger_open_kernel_missing' },
     { order: 'Unknown-1', issue: 'submission_unconfirmed' },
@@ -528,21 +554,14 @@ test('订单及运维提示内核缺失，不把待确认单加入重发清单',
     { order: 'Unknown-3', issue: 'terminal_conflict', action: 'verify' },
   ]
   await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: { diffs } }))
-  await page.route('**/api/orders/reconcile/apply', (route) => {
-    expect(route.request().postDataJSON().orders).toEqual(['Lost-1'])
-    return route.fulfill({ json: { replayed_count: 0, failed_count: 1 } })
-  })
   await page.route('**/api/orders', (route) => route.fulfill({ json: {
     ledger_open: [{ name: 'Lost-1', state: 'DISPATCHED' }, { name: 'Unknown-1', state: 'RECONCILING' }],
     kernel_orders: {}, ledger_states: {},
   } }))
   await page.goto('/orders')
-  await expect(page.getByText(/调度内核中找不到/)).toBeVisible()
-  await expect(page.getByText(/内核重启/)).toHaveCount(0)
-  await page.getByRole('button', { name: '重新下发' }).click()
-  await expect(page.getByText(/可能重复装卸/)).toContainText('Lost-1')
-  await page.getByRole('button', { name: '已核对，确认重发' }).click()
-  await expect(page.getByText(/1 张未确认成功/)).toBeVisible()
+  await expect(page.getByText(/4 张订单待核实/)).toBeVisible()
+  await expect(page.locator('.verify-list button')).toHaveText(diffs.map((d) => d.order))
+  await expect(page.getByRole('button', { name: /重新下发|全部关闭/ })).toHaveCount(0)
   await page.goto('/ops/exceptions')
   await expect(page.getByText('内核中缺失')).toBeVisible()
   await expect(page.getByText('建单待核实')).toBeVisible()
@@ -854,6 +873,7 @@ test('撤单时内核先报 FAILED，监控等待账本独立确认并停止补�
   const order = {
     name: 'Order-1', state: 'BEING_PROCESSED', processingVehicle: vehicle.name, driveOrders: [],
     creationTime: new Date(Date.now() - 90_000).toISOString(),
+    history: { entries: [{ eventCode: 'tcs:history:orderAssignedToVehicle', timestamp: new Date(Date.now() - 85_000).toISOString() }] },
   }
   await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({ json: [] }))
   let ledger = 'DISPATCHED'
@@ -947,8 +967,9 @@ const orderRow = {
   destinations: [{ location: 'Goods out 01', operation: 'NOP' }], created_at: '2026-12-20T20:00:00+08:00',
 }
 
-test('常用任务进入排队后，打开的详情随订单列表更新执行车辆', async ({ page }) => {
+test('常用任务从排队到执行再到完成，详情和列表同步，终态后停止轮询', async ({ page }) => {
   await page.clock.install()
+  let detailReads = 0
   const row = { ...orderRow, vehicle: null as string | null, state: 'DISPATCHABLE', intended_vehicle: null }
   let submitted = false
   await page.route('**/api/order-templates', (route) => route.fulfill({ json: [{
@@ -960,8 +981,10 @@ test('常用任务进入排队后，打开的详情随订单列表更新执行�
   })
   await page.route('**/api/orders/list?**', (route) =>
     route.fulfill({ json: { items: submitted ? [row] : [], counts: {}, more: false } }))
-  await page.route('**/api/orders/Order-1/detail', (route) =>
-    route.fulfill({ json: { ...row, in_kernel: true, events: [] } }))
+  await page.route('**/api/orders/Order-1/detail', (route) => {
+    detailReads++
+    return route.fulfill({ json: { ...row, in_kernel: true, events: [] } })
+  })
   await page.goto('/orders')
   await page.getByRole('button', { name: '下发', exact: true }).click()
   await expect(page.getByText('已提交「补货」 · 等待派车')).toBeVisible()
@@ -973,10 +996,20 @@ test('常用任务进入排队后，打开的详情随订单列表更新执行�
   await expect(page.locator('.c-veh')).toHaveText('AGV-02')
   await expect(page.locator('.dd-veh')).toHaveText('AGV-02')
   await expect(page.locator('.d-state')).toHaveText('执行中')
+  row.state = 'FINISHED'
+  await page.clock.fastForward(5500)
+  await expect(page.locator('.d-state')).toHaveText('已完成')
+  await expect(page.locator('.c-state')).toHaveText('已完成')
+  const settled = detailReads
+  await page.clock.fastForward(10000)
+  expect(detailReads).toBe(settled)
 })
 
-test('执行后内核丢单须核实，保留执行车号，未执行的丢单不能直接核销', async ({ page }) => {
-  const row = { ...orderRow, state: 'LOST', execution_unconfirmed: true, intended_vehicle: null }
+test('执行后内核丢单保留执行车号，禁止重发，无权限或无版本时不能核销', async ({ page }) => {
+  const row = {
+    ...orderRow, state: 'LOST', execution_unconfirmed: true, intended_vehicle: null,
+    can_recover: true, recovery_token: 'v1', replay_allowed: true,
+  }
   await page.route('**/api/orders/list?**', (route) =>
     route.fulfill({ json: { items: [row], counts: {}, more: false } }))
   await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: {
@@ -988,11 +1021,172 @@ test('执行后内核丢单须核实，保留执行车号，未执行的丢单�
   await page.locator('.verify-list button').click()
   await expect(page.locator('.dd-veh')).toHaveText(vehicle.name)
   await expect(page.locator('.confirm-result')).toBeVisible()
-  await expect(page.getByRole('button', { name: '重新下发' })).toHaveCount(0)
+  await expect(page.locator('option[value="REPLAY"]')).toHaveCount(0)
   row.execution_unconfirmed = false
+  row.can_recover = false
   await page.locator('.trow').click()
   await expect(page.locator('.detail .recover')).toBeVisible()
   await expect(page.locator('.confirm-result')).toHaveCount(0)
+  row.can_recover = true
+  row.recovery_token = ''
+  await page.locator('.trow').click()
+  await expect(page.locator('.detail .recover')).toBeVisible()
+  await expect(page.locator('.confirm-result')).toHaveCount(0)
+})
+
+test('单笔重发绑定核实依据和版本，被拒绝后先刷新再核实，绝不自动重试', async ({ page }) => {
+  const row = {
+    ...orderRow, state: 'LOST', vehicle: null, in_kernel: false, events: [],
+    can_recover: true, recovery_token: 'v1', replay_allowed: true,
+  }
+  const requests: unknown[] = []
+  await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: {
+    diffs: row.in_kernel ? [] : [
+      { order: row.name, action: 'verify', issue: 'ledger_open_kernel_missing', recovery_token: row.recovery_token },
+      { order: 'Lost-2', action: 'verify', issue: 'ledger_open_kernel_missing' },
+    ],
+  } }))
+  await page.route('**/api/orders/Order-1/detail', (route) => route.fulfill({ json: row }))
+  await page.route('**/api/orders/reconcile/apply', (route) => {
+    requests.push(route.request().postDataJSON())
+    if (requests.length === 1) {
+      row.recovery_token = 'v2'
+      return route.fulfill({ json: { failed_count: 1, replayed_count: 0 } })
+    }
+    row.in_kernel = true
+    row.state = 'DISPATCHABLE'
+    return route.fulfill({ json: { failed_count: 0, replayed_count: 1, dispatch_pending: true } })
+  })
+  await page.goto('/orders')
+  await page.locator('.verify-list button', { hasText: row.name }).click()
+  const form = page.locator('.confirm-result')
+  const submit = async (reason: string) => {
+    await form.locator('select').selectOption('REPLAY')
+    await expect(form.locator('button')).toBeDisabled()
+    await form.locator('textarea').fill(' ' + reason + ' ')
+    await form.locator('button').click()
+    const dialog = page.locator('.n-dialog')
+    await expect(dialog).toContainText('从第一步开始')
+    await expect(dialog).toContainText(row.name)
+    await expect(dialog).toContainText(reason)
+    await expect(dialog).not.toContainText('Lost-2')
+    await dialog.getByRole('button', { name: '已核对，确认重发' }).click()
+    await expect(dialog).toBeHidden()
+  }
+  await submit('已核实未执行')
+  await expect(page.getByText(/操作未获确认/)).toBeVisible()
+  await expect(form.locator('select')).toHaveValue('')
+  await expect(form.locator('textarea')).toHaveValue('')
+  expect(requests).toEqual([{ orders: [row.name], action: 'replay', reason: '已核实未执行', recovery_tokens: { [row.name]: 'v1' } }])
+  await submit('重新核对现场及单据')
+  await expect(page.locator('.detail .d-state')).toHaveText('排队中')
+  await expect(page.getByText(/调度触发结果待确认/)).toBeVisible()
+  await expect(form).toHaveCount(0)
+  expect(requests).toHaveLength(2)
+  expect(requests[1]).toEqual({ orders: [row.name], action: 'replay', reason: '重新核对现场及单据', recovery_tokens: { [row.name]: 'v2' } })
+})
+
+test('重发确认框打开期间收到执行证据，旧确认不能发起任何操作', async ({ page }) => {
+  await page.clock.install()
+  let executed = false
+  let writes = 0
+  await page.route('**/api/orders/**', (route) => {
+    if (route.request().method() !== 'GET' && !route.request().url().endsWith('/reconcile')) writes++
+    return route.fallback()
+  })
+  await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: {
+    diffs: [{ order: orderRow.name, action: 'verify', issue: executed ? 'execution_unconfirmed' : 'ledger_open_kernel_missing' }],
+  } }))
+  await page.route('**/api/orders/Order-1/detail', (route) => route.fulfill({ json: {
+    ...orderRow, state: 'LOST', in_kernel: false, vehicle: null, recovery_token: 'v1', can_recover: true,
+    replay_allowed: true, events: [{ type: 'replay_requested', kernel_state: 'MANUAL', at: orderRow.created_at }],
+  } }))
+  await page.goto('/orders')
+  await page.locator('.verify-list button').click()
+  await expect(page.locator('.timeline')).toContainText('申请重新下发')
+  const form = page.locator('.confirm-result')
+  await form.locator('select').selectOption('REPLAY')
+  await form.locator('textarea').fill('现场称没有执行')
+  await form.locator('button').click()
+  await expect(page.locator('.n-dialog')).toBeVisible()
+  executed = true
+  await page.clock.fastForward(5500)
+  await expect(form).toContainText('无法确认订单仍可重发')
+  await page.getByRole('button', { name: '已核对，确认重发' }).click()
+  await expect(page.getByText(/操作未获确认/)).toBeVisible()
+  await expect(form.locator('button')).toBeDisabled()
+  expect(writes).toBe(0)
+})
+
+test('执行车辆冲突显示全部车号且只可核销，409 后重新读取订单', async ({ page }) => {
+  const row = {
+    ...orderRow, state: 'LOST', in_kernel: false, events: [], vehicle_conflict: true,
+    conflicting_vehicles: [vehicle.name, 'AGV-02'], recovery_token: 'old', can_recover: true, replay_allowed: true,
+  }
+  await page.route('**/api/orders/list?**', (route) => route.fulfill({ json: { items: [row], counts: {}, more: false } }))
+  await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: {
+    diffs: row.in_kernel ? [] : [{ order: row.name, action: 'verify', issue: 'execution_unconfirmed' }],
+  } }))
+  await page.route('**/api/orders/Order-1/detail', (route) => route.fulfill({ json: row }))
+  await page.route('**/api/orders/Order-1/confirm-result', (route) => {
+    expect(route.request().postDataJSON()).toEqual({ state: 'FINISHED', reason: '逐一核对过两辆车', recovery_token: 'old' })
+    row.in_kernel = true
+    row.state = 'DISPATCHED'
+    return route.fulfill({ status: 409, json: { detail: '内核仍有该订单' } })
+  })
+  await page.goto('/orders')
+  await expect(page.locator('.c-veh')).toHaveText('AGV-01 / AGV-02')
+  await page.locator('.trow').click()
+  await expect(page.locator('.dd-veh')).toHaveText('AGV-01 / AGV-02')
+  const form = page.locator('.confirm-result')
+  await expect(form).toContainText('逐一核对 AGV-01 / AGV-02')
+  await expect(form.locator('option[value="REPLAY"]')).toHaveCount(0)
+  await form.locator('select').selectOption('FINISHED')
+  await form.locator('textarea').fill('逐一核对过两辆车')
+  await form.locator('button').click()
+  await expect(page.locator('.n-dialog')).toContainText('逐一核对 AGV-01 / AGV-02')
+  await page.getByRole('button', { name: '已核实，确认核销' }).click()
+  await expect(page.getByText(/内核仍有该订单/)).toBeVisible()
+  await expect(page.locator('.detail .d-state')).toHaveText('执行中')
+  await expect(form).toHaveCount(0)
+})
+
+test('详情包含待核实和缺失状态，迟到的轮询与手动刷新均不覆盖核实草稿', async ({ page }) => {
+  await page.clock.install()
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => { release = resolve })
+  let reads = 0
+  const row = { ...orderRow, state: 'RECONCILING', in_kernel: false, events: [], can_recover: true, recovery_token: 'v1' }
+  await page.route('**/api/orders/list?**', (route) => route.fulfill({ json: { items: [row], counts: {}, more: false } }))
+  await page.route('**/api/orders/Order-1/detail', async (route) => {
+    if (++reads === 3) await wait
+    return route.fulfill({ json: row })
+  })
+  await page.goto('/orders')
+  await page.locator('.trow').click()
+  await expect(page.locator('.d-state')).toHaveText('建单待核实')
+  row.state = 'LOST'
+  await page.clock.fastForward(5500)
+  await expect(page.locator('.d-state')).toHaveText('内核中缺失')
+  await page.locator('.page-head .icon-btn').click()
+  await expect.poll(() => reads).toBe(3)
+  const form = page.locator('.confirm-result')
+  await form.locator('select').selectOption('FINISHED')
+  await form.locator('textarea').fill('核对中')
+  row.state = 'FINISHED'
+  row.recovery_token = ''
+  const pending = page.waitForResponse('**/api/orders/Order-1/detail')
+  release()
+  await (await pending).finished()
+  await page.clock.fastForward(5500)
+  await page.locator('.page-head .icon-btn').click()
+  await page.locator('.trow').click()
+  await expect(form.locator('select')).toHaveValue('FINISHED')
+  await expect(form.locator('textarea')).toHaveValue('核对中')
+  expect(reads).toBe(3)
+  await page.locator('.d-bar button').click()
+  await page.locator('.trow').click()
+  await expect(page.locator('.d-state')).toHaveText('已完成')
 })
 
 test('撤单待确认须核对实物并填写依据才能核销，内核仍有订单时无核销入口', async ({ page }) => {
@@ -1002,7 +1196,7 @@ test('撤单待确认须核对实物并填写依据才能核销，内核仍有�
   await page.route('**/api/orders/list?**', (route) =>
     route.fulfill({ json: { items: [{ ...orderRow, state }], counts: {}, more: false } }))
   await page.route('**/api/orders/Order-1/detail', (route) =>
-    route.fulfill({ json: { ...orderRow, state, in_kernel: inKernel, events: [] } }))
+    route.fulfill({ json: { ...orderRow, state, in_kernel: inKernel, can_recover: true, recovery_token: 'v1', events: [] } }))
   await page.route('**/api/orders/Order-1/withdraw', (route) => {
     state = 'WITHDRAWING'
     return route.fulfill({ json: { ok: true, state, pending: true } })
@@ -1035,7 +1229,7 @@ test('撤单待确认须核对实物并填写依据才能核销，内核仍有�
   await form.locator('button').click()
   await page.getByRole('button', { name: '已核实，确认核销' }).click()
   await expect(page.locator('.trow')).toContainText('已撤单')
-  expect(confirmed).toEqual([{ state: 'WITHDRAWN', reason: '已核对现场和业务单据' }])
+  expect(confirmed).toEqual([{ state: 'WITHDRAWN', reason: '已核对现场和业务单据', recovery_token: 'v1' }])
 })
 
 test('关闭订单详情取消在途请求，慢响应不会重新打开侧栏', async ({ page }) => {

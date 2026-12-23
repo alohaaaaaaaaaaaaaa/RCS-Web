@@ -71,8 +71,8 @@ class Settings(BaseSettings):
     enable_order_sync: bool = True
     # 订单状态变化 webhook；每项 "url|secret"，多个用逗号分隔；为空则不发送
     order_webhooks: str = ""
-    # 定时对账（秒）；auto_apply=true 时自动修复差异
-    reconcile_interval_s: int = 300
+    # 自动同步已有订单的确定状态。auto_apply 允许额外认领仅在内核存在的订单。
+    reconcile_interval_s: int = Field(default=300, ge=1)
     reconcile_auto_apply: bool = False
     # 订单滞留检测（kernel watchdog 不管断连滞留 → BFF 侧兜底）
     order_watchdog_interval_s: int = 60

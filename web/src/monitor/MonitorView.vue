@@ -61,6 +61,7 @@ import {
   findNextBlockedStep,
   formatDuration,
   isQueuedOrder,
+  orderAgeSeconds,
   orderVehicleLabel,
   orderDestination,
   orderInsight,
@@ -283,6 +284,34 @@ function orderProblem(o: OrderState): string {
   const problem = routeProblems.value.get(vehicle)
   return problem ? `${vehicle} ${problem.label}：${problem.text}` : ''
 }
+
+// 排队超过一分钟才补充实时车况。看不出原因时保留“等待派车”，不推断调度内核的选择。
+const queueHints = computed(() => {
+  const hints = new Map<string, string>()
+  if (connState.value !== 'live') return hints
+  const queued = orders.filter((o) => isQueuedOrder(o.state) && !o.processingVehicle && orderAgeSeconds(o, clock.value) >= 60)
+  if (!queued.length) return hints
+  const byName = new Map(vehicles.map((v) => [v.name, v]))
+  const fleet = vehicles.filter((v) => v.integrationLevel === 'TO_BE_UTILIZED')
+  const busy = (v: VehicleState) => !!v.transportOrder && v.procState === 'PROCESSING_ORDER' && v.state === 'EXECUTING' && !v.paused
+  const fleetHint = !fleet.length ? t('oi.queueNoVehicles')
+    : fleet.every(busy) ? t('oi.queueAllBusy')
+    : fleet.every((v) => !canDispatch(v) || !v.currentPosition) ? t('oi.queueUnavailable') : ''
+  const assigned = new Set(vehicles.map((v) => v.transportOrder))
+  for (const o of queued) {
+    if (assigned.has(o.name)) continue
+    if (!o.intendedVehicle) {
+      if (fleetHint) hints.set(o.name, fleetHint)
+      continue
+    }
+    const v = byName.get(o.intendedVehicle)
+    if (!v) continue
+    if (!canDispatch(v)) hints.set(o.name, t('oi.queueStatus', { status: statusLabel(vehicleStatus(v)) }))
+    else if (busy(v)) hints.set(o.name, t('oi.queueBusy'))
+    else if (!v.currentPosition) hints.set(o.name, t('oi.queuePosition'))
+  }
+  return hints
+})
 
 const ROW_COLOR: Record<string, string> = { ok: '#15803d', accent: '#2563eb', warn: '#c26a0a', err: '#c2312f', '': '#b4bac3' }
 
@@ -927,8 +956,8 @@ const orderChanges = new Map<string, OrderState>()
 let orderRefreshTimer: number | null = null
 const withdrawalRequests = new Set<string>()
 
-function orderForView(order: OrderState) {
-  const normalized = applyLedgerState(order, ledgerStates)
+function orderForView(order: OrderState, previous?: OrderState) {
+  const normalized = applyLedgerState(order, ledgerStates, previous)
   // 内核撤单时的 FAILED 帧可能先于撤单接口返回，先等账本确认。
   if (normalized.state === 'FAILED' && withdrawalRequests.has(order.name)) {
     return { ...normalized, state: 'WITHDRAWING' }
@@ -946,7 +975,8 @@ function mergeChanges<T extends { name: string }>(snapshot: T[], changes: Map<st
 function setOrders(os: OrderState[], states: Record<string, string>) {
   Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
   Object.assign(ledgerStates, states)
-  const normalized = os.map(orderForView)
+  const previous = new Map(orders.map((o) => [o.name, o]))
+  const normalized = os.map((o) => orderForView(o, previous.get(o.name)))
   orders.splice(0, orders.length, ...normalized)
   renderer?.setOrders(normalized)
 }
@@ -985,7 +1015,8 @@ watch(
 // openTCS 7.5 的 SSE 与 REST 序列化不一致：
 // REST /vehicles 的 state/procState 是字符串，SSE 里是 {state,timestamp}/{procState,timestamp}。
 // 不归一化就会把对象塞进车辆列表，模板 .toLowerCase() 直接抛异常。
-type SseVehicleState = Omit<VehicleState, 'state' | 'procState'> & {
+type SseVehicleState = Omit<VehicleState, 'state' | 'procState' | 'transportOrder'> & {
+  transportOrder?: VehicleReference
   state: string | { state?: string }
   procState: string | { procState?: string }
   // 内核 SSE 把精确位姿序列化成 pose.position；REST 是 precisePosition。
@@ -1006,7 +1037,8 @@ function normalizeVehicle(raw: SseVehicleState): VehicleState {
   const precisePosition =
     raw.precisePosition ?? (posePosition && posePosition.x !== undefined ? posePosition : null)
   const orientationAngle = raw.orientationAngle ?? raw.pose?.orientationAngle ?? 0
-  return { ...raw, state, procState, precisePosition, orientationAngle } as VehicleState
+  const transportOrder = typeof raw.transportOrder === 'string' ? raw.transportOrder : raw.transportOrder?.name ?? null
+  return { ...raw, state, procState, precisePosition, orientationAngle, transportOrder }
 }
 
 function normalizeOrder(raw: SseOrderState): OrderState {
@@ -1038,8 +1070,8 @@ function applyEvent(cur: SseVehicleState | SseOrderState) {
   } else if ('driveOrders' in cur || 'state' in cur) {
     const order = normalizeOrder(cur)
     orderChanges.set(order.name, order)
-    const normalized = orderForView(order)
     const i = orders.findIndex((o) => o.name === order.name)
+    const normalized = orderForView(order, orders[i])
     if (i >= 0) orders[i] = normalized
     else orders.push(normalized)
     renderer?.upsertOrder(normalized)
@@ -1921,6 +1953,7 @@ onBeforeUnmount(() => {
               <div v-else-if="insightOf(o).reason && (insightOf(o).stalled || insightOf(o).category === 'abnormal')" class="ocard-hint warn">
                 {{ insightOf(o).reason }}
               </div>
+              <div v-else-if="queueHints.has(o.name)" class="ocard-wait">{{ queueHints.get(o.name) }}</div>
               <div v-if="isActiveOrder(o)" class="steps">
                 <span class="seg" :class="{ on: orderStage(o.state) >= 1 }" />
                 <span class="seg" :class="{ on: orderStage(o.state) >= 2 }" />
@@ -2661,6 +2694,11 @@ onBeforeUnmount(() => {
 }
 .o-age.warn {
   color: var(--warn);
+}
+.ocard-wait {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
 }
 .ocard-hint {
   margin-top: 8px;

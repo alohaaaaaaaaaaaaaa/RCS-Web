@@ -63,7 +63,8 @@ async function refresh() {
     // 同一份账本请求包含内核订单快照，不能把未结但已从内核消失的订单算成正常。
     pending.value = ledger.ledger_open.filter((o) => !(o.name in ledger.kernel_orders))
     ready.value = true
-    orders.value = os.map((o) => applyLedgerState(o, ledger.ledger_states))
+    const previous = new Map(orders.value.map((o) => [o.name, o]))
+    orders.value = os.map((o) => applyLedgerState(o, ledger.ledger_states, previous.get(o.name)))
     vehicles.value = vs
     now.value = Date.now()
     msg.value = ''

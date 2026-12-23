@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.kernel_client.http import KernelApiError
 from app.adapters.persistence.models import OrderLedger, Site, ensure_sqlite_order_columns
-from app.application.orders.service import OrderLedgerService
+from app.application.orders.service import OrderLedgerService, recovery_token
 from tests.fakes import FakeKernel as SimKernel
 
 
@@ -60,9 +60,10 @@ def test_sqlite_order_upgrade_preserves_old_rows_and_is_repeatable():
         ensure_sqlite_order_columns(conn)
         ensure_sqlite_order_columns(conn)
         assert conn.execute(text(
-            "SELECT kernel_name, requested_vehicle, processing_vehicle, execution_seen_at "
+            "SELECT kernel_name, requested_vehicle, processing_vehicle, execution_seen_at, "
+            "conflicting_vehicles, recovery_revision, replay_id "
             "FROM order_ledger"
-        )).one() == ("original", "V1", None, None)
+        )).one() == ("original", "V1", None, None, None, None, None)
     engine.dispose()
 
 
@@ -77,14 +78,18 @@ async def test_manual_replay_preserves_explicit_and_legacy_choices(session, requ
         site.id, "queued", {**original, "intendedVehicle": "V1"},
         requested_vehicle=requested,
     )
-    result = await svc.apply_reconcile(site.id, only_orders={"queued"})
+    token = recovery_token(row)
+    result = await svc.apply_reconcile(site.id, replays={"queued": token})
     assert result["replayed_count"] == 1
     payload = kernel.created[0][1]
     assert row.requested_vehicle == requested and row.processing_vehicle is None
     expected = dict(original)
     if requested != "":
         expected["intendedVehicle"] = requested or "V1"
-    assert payload == row.payload == expected
+    assert row.payload == expected and token != recovery_token(row)
+    assert payload == {**expected, "properties": [
+        {"key": "ref", "value": "A7"}, {"key": "rcs:replayId", "value": str(row.replay_id)},
+    ]}
 
 
 async def test_record_and_sync(session):
@@ -138,7 +143,7 @@ async def test_reconcile_matrix(session):
     assert result["kernel_count"] == 2
 
 
-async def test_apply_reconcile_replay_and_withdraw(session):
+async def test_reconcile_never_moves_vehicles_and_only_adopts_orphans_when_enabled(session):
     site = await setup(session)
     fake = FakeKernel()
     svc = OrderLedgerService(session, fake)
@@ -153,13 +158,12 @@ async def test_apply_reconcile_replay_and_withdraw(session):
         {"name": "O-EXTRA", "state": "ACTIVE"},
     ]
     result = await svc.apply_reconcile(site.id)
+    assert result["applied"] == []
+    assert not fake.created and not fake.withdrawn and not fake.triggered
+    result = await svc.apply_reconcile(site.id, adopt_untracked=True)
     results = {d["order"]: d["result"] for d in result["applied"]}
-    assert results["O-OPEN"] == "replayed"
-    assert results["O-DONE"] == "withdrawn"
-    assert results["O-EXTRA"] == "adopted_with_alert"
-    assert fake.created and fake.created[0][0] == "O-OPEN"
-    assert "O-DONE" in fake.withdrawn
-    assert fake.triggered == 1
+    assert results == {"O-EXTRA": "adopted_with_alert"}
+    assert not fake.created and not fake.withdrawn and not fake.triggered
 
     # kernel_only 被采纳为账本记录
     from sqlalchemy import select
@@ -256,7 +260,7 @@ async def test_apply_reconcile_only_selected_orders(session):
     fake = FakeKernel()
     svc = OrderLedgerService(session, fake)
 
-    await svc.record_order(site.id, "O-OPEN", {"destinations": [{"locationName": "L"}]})
+    row, _ = await svc.record_order(site.id, "O-OPEN", {"destinations": [{"locationName": "L"}]})
     done, _ = await svc.record_order(site.id, "O-DONE", {})
     await svc.sync_state(done.id, "FINISHED")
 
@@ -266,7 +270,7 @@ async def test_apply_reconcile_only_selected_orders(session):
         {"name": "O-EXTRA", "state": "ACTIVE"},
     ]
 
-    result = await svc.apply_reconcile(site.id, only_orders={"O-OPEN"})
+    result = await svc.apply_reconcile(site.id, replays={"O-OPEN": recovery_token(row)})
     results = {d["order"]: d["result"] for d in result["applied"]}
 
     assert results == {"O-OPEN": "replayed"}
