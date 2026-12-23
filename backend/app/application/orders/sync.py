@@ -23,7 +23,7 @@ from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.persistence.models import Alarm, OrderEvent, OrderLedger
 from app.application.alarms.service import AlarmService
 from app.application.audit.service import AuditService
-from app.application.orders.service import OrderLedgerService
+from app.application.orders.service import OrderLedgerService, processing_vehicle
 from app.application.sites.agent import enqueue_outbox
 from app.core.site_context import SiteResolutionError, resolve_site
 
@@ -33,6 +33,31 @@ ORDER_EVENT_MARK = "transportOrders"
 
 # 滞留判定：kernel 侧订单在这些状态且超过阈值无进展
 STALL_STATES = ("BEING_PROCESSED", "TRAVELLING")
+_PROGRESS_EVENTS = (
+    "tcs:history:orderAssignedToVehicle",
+    "tcs:history:orderFinishedDriveOrder",
+)
+
+
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _last_kernel_progress(order: dict[str, Any], now: datetime) -> datetime | None:
+    """openTCS 7.5 can finish individual legs without changing the order state."""
+    history = order.get("history")
+    entries = history.get("entries") if isinstance(history, dict) else None
+    last = None
+    for event in entries if isinstance(entries, list) else ():
+        if not isinstance(event, dict) or event.get("eventCode") not in _PROGRESS_EVENTS:
+            continue
+        try:
+            at = _utc(datetime.fromisoformat(str(event.get("timestamp"))))
+        except ValueError:
+            continue
+        if at <= now and (last is None or at > last):
+            last = at
+    return last
 
 
 async def _resolve_stall(session: AsyncSession, site_id: uuid.UUID, name: str) -> None:
@@ -56,10 +81,11 @@ async def scan_stalled_orders(
     except SiteResolutionError:
         return []
 
-    settings_now = datetime.now(UTC)
     found: list[dict[str, Any]] = []
     orders = await gateway.list_transport_orders()
     ledger_svc = OrderLedgerService(session)
+    await ledger_svc.remember_assignments(site.id, orders)
+    now = datetime.now(UTC)
     severity = "critical" if auto_withdraw else "warning"
     active_stalls = select(Alarm).where(
         Alarm.site_id == site.id,
@@ -75,11 +101,9 @@ async def scan_stalled_orders(
         if not creation:
             continue
         try:
-            created_at = datetime.fromisoformat(str(creation).replace("Z", "+00:00"))
+            created_at = _utc(datetime.fromisoformat(str(creation)))
         except ValueError:
             continue
-        if created_at.tzinfo is None:
-            created_at = created_at.replace(tzinfo=UTC)
         name = order.get("name")
         if not isinstance(name, str) or not name:
             continue
@@ -87,12 +111,15 @@ async def scan_stalled_orders(
             await session.execute(
                 select(OrderLedger).where(
                     OrderLedger.site_id == site.id, OrderLedger.kernel_name == name
-                ).with_for_update()
+                ).with_for_update().execution_options(populate_existing=True)
             )
         ).scalars().first()
-        # 无进展的计时起点 = 最后一次状态迁移，不是 creationTime：
-        # 排队 12 分钟才被车接的单，不该刚进入 BEING_PROCESSED 就被判滞留。
-        last_progress = created_at
+        # 排队时间不计入执行滞留。漏掉 SSE 时优先使用内核实际派车/到站时间，
+        # 无可用历史才按首次确认执行的时间兜底，后续轮询不能反复重置计时器。
+        progress = _last_kernel_progress(order, now)
+        if progress is None and ledger is not None and ledger.execution_seen_at is not None:
+            progress = _utc(ledger.execution_seen_at)
+        last_progress = max(created_at, progress or created_at)
         if ledger is not None:
             last_change = (
                 await session.execute(
@@ -103,23 +130,17 @@ async def scan_stalled_orders(
                 )
             ).scalar()
             if last_change is not None:
-                if last_change.tzinfo is None:
-                    last_change = last_change.replace(tzinfo=UTC)
-                last_progress = last_change
-        if settings_now - last_progress < timedelta(seconds=threshold_s):
+                last_progress = max(last_progress, _utc(last_change))
+        if now - last_progress < timedelta(seconds=threshold_s):
             continue
         found.append({"order": name, "state": order.get("state")})
 
         # 未解除的告警标记同一次滞留。确认告警、重启或重复扫描都不重复记账。
         alarm = await session.scalar(active_stalls.where(Alarm.dedup_key == name))
-        if alarm is not None:
-            opened = alarm.created_at
-            if opened.tzinfo is None:
-                opened = opened.replace(tzinfo=UTC)
-            if last_progress > opened:
-                # 两次扫描之间订单曾恢复进展，随后又超时。持有行锁一起提交解除和重报。
-                await _resolve_stall(session, site.id, name)
-                alarm = None
+        if alarm is not None and last_progress > _utc(alarm.created_at):
+            # 两次扫描之间订单曾恢复进展，随后又超时。持有行锁一起提交解除和重报。
+            await _resolve_stall(session, site.id, name)
+            alarm = None
 
         if alarm is None:
             if ledger is not None and ledger.state not in ("WITHDRAWN", "FAILED", "FINISHED"):
@@ -225,13 +246,17 @@ async def handle_order_event(session: AsyncSession, data: dict[str, Any]) -> boo
         return False
     previous = data.get("previousObjectState")
     prior = None
+    vehicle = processing_vehicle(obj)
     if isinstance(previous, dict) and previous.get("name") == name:
+        # Some terminal frames already cleared the assignment.
+        vehicle = vehicle or processing_vehicle(previous)
         prior = previous.get("state")
         if isinstance(prior, dict):
             prior = prior.get("state")
     svc = OrderLedgerService(session)
     await svc.sync_state(
-        ledger.id, state, previous_kernel_state=prior if isinstance(prior, str) else None
+        ledger.id, state, previous_kernel_state=prior if isinstance(prior, str) else None,
+        vehicle=vehicle,
     )
     return True
 

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import re
 import time
 from typing import Any, NotRequired, TypedDict
 
 from app.adapters.kernel_client.base import KernelGateway
-from app.application.fleet.discovery import get_discovery
+from app.application.fleet.discovery import VdaBinding, get_discovery
 
 TERMINAL_ORDER_STATES = ("FINISHED", "FAILED", "WITHDRAWN", "UNROUTABLE")
 PAUSE_TIMEOUT_S = 2.0
@@ -45,7 +46,7 @@ async def capture_states(
 ) -> dict[str, VehicleState]:
     """Never infer "not paused" or an integration level from an incomplete DTO."""
     states: dict[str, VehicleState] = {}
-    definitions = {v["name"]: v for v in (model or {}).get("vehicles") or []}
+    registry = VdaRegistry(model or {})
     for v in await gateway.list_vehicles():
         name = v.get("name")
         if not name or name in states:
@@ -61,9 +62,9 @@ async def capture_states(
                 raise VehicleStateError(f"车辆 {name} 集成等级未知")
             level = None
         states[name] = {"paused": paused, "level": level}
-        key = _vda_key(v) or _vda_key(definitions.get(name, {}))
-        if key:
-            states[name]["vda_key"] = key
+        binding = registry.binding(v)
+        if binding:
+            states[name]["vda_key"] = binding.key
             if node := v.get("currentPosition"):
                 states[name]["node"] = node
     return states
@@ -109,17 +110,65 @@ async def _verify_states(
         await asyncio.sleep(PAUSE_POLL_S)
 
 
+def model_properties(obj: dict[str, Any]) -> dict[str, Any]:
+    """The model API uses key/value lists and the live vehicle API uses dictionaries."""
+    props = obj.get("properties") or {}
+    if isinstance(props, dict):
+        return props
+    return {
+        key: p.get("value") for p in props
+        if isinstance(p, dict) and isinstance(key := p.get("name") or p.get("key"), str)
+    }
+
+
 def _vda_key(vehicle: dict[str, Any]) -> str | None:
-    props = vehicle.get("properties") or {}
-    if not isinstance(props, dict):
-        props = {p.get("name"): p.get("value") for p in props if isinstance(p, dict)}
+    """Mirror the kernel filter. Incomplete VDA registration is never loopback."""
+    props = model_properties(vehicle)
+    identity = (
+        "vda5050:manufacturer", "vda5050:serialNumber", "vda5050:version", "vda5050:interfaceName"
+    )
+    adapter = str(props.get("tcs:preferredAdapterClass", ""))
+    if not any(field in props for field in identity) and ".vda5050." not in adapter:
+        return None
     manufacturer = props.get("vda5050:manufacturer")
     serial = props.get("vda5050:serialNumber")
-    if not manufacturer or not serial:
-        return None
-    interface = props.get("vda5050:interfaceName") or "uagv"
-    major = "v2" if str(props.get("vda5050:version", "2.0")).startswith("2") else "v1"
-    return f"{interface}/{major}/{manufacturer}/{serial}"
+    interface = props.get("vda5050:interfaceName", "uagv")
+    version = str(props.get("vda5050:version", "2.0"))
+    if not re.fullmatch(r"[12](?:\.[0-9]+){0,2}", version) or any(
+        not isinstance(part, str) or not part or part.strip() != part
+        or any(c in part for c in "/+#\0")
+        for part in (interface, manufacturer, serial)
+    ):
+        raise VehicleStateError(f"车辆 {vehicle.get('name')} 的 VDA 标识不完整或无效")
+    return f"{interface}/v{version[0]}/{manufacturer}/{serial}"
+
+
+class VdaRegistry:
+    """Resolve identity and the effective VDA coordinate system from one model read."""
+
+    def __init__(self, model: dict[str, Any]) -> None:
+        self._definitions = {v["name"]: v for v in model.get("vehicles") or [] if v.get("name")}
+        self._point_maps = {
+            point["name"]: map_id for point in model.get("points") or []
+            if point.get("name")
+            and (map_id := model_properties(point).get("vda5050:mapId")) is not None
+        }
+
+    def binding(self, vehicle: dict[str, Any]) -> VdaBinding | None:
+        name = vehicle.get("name")
+        definition = self._definitions.get(name, {})
+        configured = _vda_key(definition)
+        key = _vda_key(vehicle) or configured
+        if not key:
+            return None
+        if configured and configured != key:
+            raise VehicleStateError(f"车辆 {name} 的车端标识与地图登记不一致")
+        registered = model_properties(definition).get("vda5050:mapId")
+        live = model_properties(vehicle).get("vda5050:mapId")
+        if registered is not None and live is not None and registered != live:
+            raise VehicleStateError(f"车辆 {name} 的运行时地图编号与登记不一致")
+        default_map = registered if registered is not None else live or ""
+        return VdaBinding(key, vehicle.get("currentPosition"), default_map, self._point_maps)
 
 
 def _check_stopped(vehicle: dict[str, Any]) -> None:
@@ -137,10 +186,7 @@ async def verify_paused_order_vehicle(
 ) -> None:
     """Only validate an operator-paused vehicle. The caller checks order finality."""
     since = time.monotonic()
-    model = await gateway.get_plant_model()
-    definition: dict[str, Any] = next(
-        (v for v in model.get("vehicles") or [] if v.get("name") == vehicle_name), {}
-    )
+    registry = VdaRegistry(await gateway.get_plant_model())
     deadline = time.monotonic() + PAUSE_TIMEOUT_S
     while True:
         vehicle = await gateway.get_vehicle(vehicle_name)
@@ -156,11 +202,11 @@ async def verify_paused_order_vehicle(
             or vehicle.get("driving")
         ):
             raise VehicleStateError(f"车辆 {vehicle_name} 未确认暂停停稳，禁止释放")
-        key = _vda_key(vehicle) or _vda_key(definition)
-        if not key:
+        binding = registry.binding(vehicle)
+        if not binding:
             return
         discovery = get_discovery()
-        reported = discovery.confirmed_pause(key, since) if discovery else None
+        reported = discovery.confirmed_pause(binding, since) if discovery else None
         if reported:
             if reported != vehicle.get("currentPosition"):
                 raise VehicleStateError(f"车辆 {vehicle_name} 车端位置与内核位置不一致")
@@ -178,6 +224,8 @@ async def pause_and_verify(
 ) -> None:
     """Check kernel and VDA state independently before every whole-model write."""
     definitions = {v["name"]: v for v in source_model.get("vehicles") or []}
+    source = VdaRegistry(source_model)
+    target = VdaRegistry(target_model)
     if source_model and definitions.keys() != states.keys():
         raise VehicleStateError("暂停前车辆清单与内核模型不一致")
     retained = {v["name"] for v in target_model.get("vehicles") or []}
@@ -208,10 +256,10 @@ async def pause_and_verify(
             if vehicle.get("paused") is not True:
                 raise VehicleStateError(f"车辆 {name} 暂停状态已改变")
             node = vehicle.get("currentPosition")
-            key = _vda_key(vehicle) or _vda_key(definitions.get(name, {}))
-            if key:
+            binding = source.binding(vehicle)
+            if binding:
                 discovery = get_discovery()
-                reported = discovery.confirmed_pause(key, since[name]) if discovery else None
+                reported = discovery.confirmed_pause(binding, since[name]) if discovery else None
                 if not reported:
                     waiting.append(name)
                     continue
@@ -231,13 +279,15 @@ async def pause_and_verify(
             # Do not replace the model on stale, moving or conflicting evidence.
             for definition in target_model.get("vehicles") or []:
                 name = definition["name"]
-                key = _vda_key(definition)
-                if name in states or not key:
+                binding = target.binding(definition)
+                if name in states or not binding:
                     continue
                 discovery = get_discovery()
-                node = discovery.confirmed_standstill(key, 0.0) if discovery else None
+                node = discovery.confirmed_standstill(binding, 0.0) if discovery else None
                 if not node:
-                    raise VehicleStateError(f"待接入车辆 {name} 缺少最新停稳及点位回报")
+                    raise VehicleStateError(
+                        f"待接入车辆 {name} 缺少最新停稳及点位回报，或地图编号不符"
+                    )
                 if node not in points:
                     raise VehicleStateError(f"待接入车辆 {name} 点位 {node} 不在地图中")
                 if node in occupied:
@@ -253,6 +303,7 @@ async def _wait_vda_restoration(
     gateway: KernelGateway,
     wanted: dict[str, VehicleState],
     keys: dict[str, str],
+    registry: VdaRegistry,
     *,
     sent: dict[str, float] | None = None,
 ) -> None:
@@ -271,11 +322,12 @@ async def _wait_vda_restoration(
             node = vehicle.get("currentPosition")
             if vehicle.get("transportOrder") or vehicle.get("driving"):
                 raise VehicleStateError(f"车辆 {name} 恢复时仍有挂单或运动")
-            if (actual_key := _vda_key(vehicle)) and actual_key != key:
-                raise VehicleStateError(f"车辆 {name} 恢复时车端标识已改变")
             if not node or vehicle.get("state") != "IDLE":
                 waiting.append(name)
                 continue
+            binding = registry.binding(vehicle)
+            if not binding or binding.key != key:
+                raise VehicleStateError(f"车辆 {name} 恢复时车端标识已改变")
             if node in occupied or node != expected.get("node", node):
                 raise VehicleStateError(f"车辆 {name} 恢复时点位冲突或已改变：{node}")
             occupied.add(node)
@@ -283,14 +335,17 @@ async def _wait_vda_restoration(
                 continue
             paused = expected["paused"]
             reported = (
-                discovery.confirmed_standstill(key, sent[name], paused=paused)
+                discovery.confirmed_standstill(binding, sent[name], paused=paused)
                 if discovery else None
             )
-            props = vehicle.get("properties") or {}
-            flag = props.get("vda5050:paused") if isinstance(props, dict) else None
+            flag = model_properties(vehicle).get("vda5050:paused")
             if (
                 vehicle.get("paused") is not paused or reported != node
                 or (flag is not None and str(flag).lower() != str(paused).lower())
+                or (
+                    not paused and expected["level"] == "TO_BE_UTILIZED"
+                    and (not discovery or not discovery.dispatch_ready(binding, stationary=True))
+                )
             ):
                 waiting.append(name)
         if not waiting:
@@ -364,7 +419,8 @@ async def _restore(
     levels: dict[str, str],
 ) -> None:
     errors: list[str] = []
-    await _wait_vda_restoration(gateway, wanted, keys)
+    registry = VdaRegistry(await gateway.get_plant_model() if keys else {})
+    await _wait_vda_restoration(gateway, wanted, keys, registry)
     sent: dict[str, float] = {}
     for name, paused in pauses.items():
         if name not in current:
@@ -387,7 +443,7 @@ async def _restore(
     # Confirm operator pauses before enabling dispatch. A level change can also
     # reset paused, so the last read must verify both values for every vehicle.
     await _verify_states(gateway, pauses)
-    await _wait_vda_restoration(gateway, wanted, keys, sent=sent)
+    await _wait_vda_restoration(gateway, wanted, keys, registry, sent=sent)
     if not levels:
         return
     for name, level in levels.items():

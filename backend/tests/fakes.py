@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import time
 
 from app.adapters.kernel_client.http import KernelApiError
 
@@ -53,6 +54,9 @@ class FakeKernel:
         self.fail_puts = 0
         self.route_queries: list[tuple] = []
         self.route_step_paths: dict[str, list[str]] = {}
+
+    async def ensure_dispatch_guard(self) -> int:
+        return time.time_ns() // 1000
 
     async def aclose(self) -> None:
         return None

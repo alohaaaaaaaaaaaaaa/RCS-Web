@@ -106,23 +106,11 @@ set_env() {
 }
 env_tmp=$(mktemp .env.XXXXXX)
 trap 'rm -f "$env_tmp"' EXIT
-if [ ! -f .env ]; then
-  # Generate the complete configuration before publishing it. No secret in argv.
-  while IFS= read -r line || [ -n "$line" ]; do
-    key=${line%%=*}
-    case "$key" in
-      SECRET_KEY|POSTGRES_PASSWORD|AGENT_TOKEN|MINIO_ROOT_PASSWORD|MINIO_APP_PASSWORD|BOOTSTRAP_TOKEN|KERNEL_API_KEY)
-        secret=$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')
-        [ "${#secret}" = 64 ] || fail "Cannot generate secrets from /dev/urandom"
-        line="$key=$secret" ;;
-    esac
-    printf '%s\n' "$line"
-  done <"$config" >"$env_tmp"
-  mv "$env_tmp" .env
-  env_tmp=$(mktemp .env.XXXXXX)
-  echo "[install] generated .env with fresh secrets"
+if [ "$DEMO" -eq 1 ]; then
+  sh ./init-env.sh --demo
+else
+  sh ./init-env.sh
 fi
-chmod 600 .env
 set_env DEMO_DOMAIN "$DOMAIN"
 # Publish Caddy on the server IP by default. Keep explicit bindings on reruns.
 if [ -z "$(get_env CADDY_HTTP_PORT)" ]; then

@@ -1,4 +1,4 @@
-"""订单模板 API（M3）：保存/列表/删除模板 + 批量下单。"""
+"""管理常用订单模板并按模板批量下单。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.persistence.models import OrderTemplate, User
 from app.api.order_errors import order_fields, state_fields
-from app.application.orders.selection import SelectionError
+from app.application.orders.preflight import PreflightError
 from app.application.orders.service import (
     DuplicateOrderName,
     IdempotencyConflict,
@@ -176,7 +176,7 @@ async def _batch_create_locked(
             ledger, reused, error = await svc.dispatch(
                 site_id, name, destinations, intended, user.id, f"{batch_key}:{idx}"
             )
-        except (DuplicateOrderName, IdempotencyConflict, SelectionError) as exc:
+        except (DuplicateOrderName, IdempotencyConflict, PreflightError) as exc:
             results.append({
                 "index": idx, "ok": False, "name": name, "error": str(exc),
                 **order_fields(exc.code, name),

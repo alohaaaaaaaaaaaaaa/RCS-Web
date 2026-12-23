@@ -1,7 +1,7 @@
 #!/bin/sh
 # 路线 A：现场离线部署包
 # 在有外网的构建机执行：构建 3 个应用镜像 + docker save 离线包 + 部署文件打包
-# 现场只需：docker load -i rcs-web-images.tar && docker compose up -d
+# 在解压后 deploy/docker 目录执行 ./init-env.sh，再加载镜像并启动服务
 set -eu
 
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -38,6 +38,7 @@ docker save \
 
 echo "== 4) 部署文件打包 =="
 set -- \
+  deploy/docker/init-env.sh \
   deploy/docker/docker-compose.yml \
   deploy/docker/docker-compose.mqtt-secure.yml \
   deploy/docker/docker-compose.minio-tls.yml \
@@ -63,3 +64,4 @@ tar -czf "$OUT_DIR/rcs-web-docker-bundle.tar.gz" -C "$REPO_ROOT" "$@" \
 
 echo "== 完成 =="
 ls -lh "$OUT_DIR"
+echo "After loading images, run ./init-env.sh in deploy/docker, review .env and run docker compose up -d --no-build --pull never"

@@ -7,11 +7,15 @@ interface RequestOptions extends RequestInit {
 
 export class HttpError extends Error {
   readonly detail: unknown
+  readonly code?: string
+  readonly state?: string
   constructor(readonly status: number, readonly body: string, readonly headers: Headers) {
     super(`${status} ${body}`)
     this.name = 'HttpError'
     try {
       const data = JSON.parse(body)
+      if (typeof data?.code === 'string') this.code = data.code
+      if (typeof data?.state === 'string') this.state = data.state
       this.detail = data?.detail ?? data?.message ?? data
     } catch {
       this.detail = body

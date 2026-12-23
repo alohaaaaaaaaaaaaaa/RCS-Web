@@ -1,7 +1,4 @@
-"""HttpKernelGateway：KernelGateway 的 v1 实现（httpx）。
-
-全系统唯一直连 kernel 的模块（蓝图 §7.2）。v8 迁移时新增实现类，业务层无感。
-"""
+"""通过 openTCS HTTP API 访问内核，通过调度扩展确认车辆准入状态。"""
 
 from __future__ import annotations
 
@@ -14,6 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
+from app.adapters.kernel_client.admission import check_admission
 from app.adapters.kernel_client.pool import get_client
 from app.core.config import get_settings
 
@@ -79,6 +77,9 @@ class HttpKernelGateway:
             raise ValueError(f"Unexpected kernel list response for {path}")
         return rows
 
+    async def ensure_dispatch_guard(self) -> int:
+        return await check_admission(self._client, self._base, self._key)
+
     async def kernel_version(self) -> dict[str, Any]:
         return await self._object("GET", "/kernel/version")
 
@@ -141,12 +142,6 @@ class HttpKernelGateway:
             if at.tzinfo is not None and at >= since:
                 return True
         return False
-
-    async def set_intended_vehicle(self, name: str, vehicle: str) -> None:
-        await self._call("PUT", f"/transportOrders/{quote(name, safe='')}/intendedVehicle", vehicle)
-
-    async def immediate_assignment(self, name: str) -> None:
-        await self._call("POST", f"/transportOrders/{quote(name, safe='')}/immediateAssignment")
 
     async def trigger_dispatcher(self) -> None:
         await self._call("POST", "/transportOrders/dispatcher/trigger")

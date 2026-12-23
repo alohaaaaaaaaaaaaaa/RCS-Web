@@ -28,7 +28,10 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install --with-deps chromium
+      - uses: astral-sh/setup-uv@v5
+      - name: Install dispatch test dependencies
+        run: uv sync --project backend --locked
       - name: Prepare verified openTCS 7.5.0 distribution
         run: sh deploy/docker/prepare_kernel_dist.sh
-      - name: Run four browser scenarios and verify MQTT outage recovery
+      - name: Verify kernel dispatch, browser scenarios and MQTT outage recovery
         run: bash scripts/ci-integration.sh

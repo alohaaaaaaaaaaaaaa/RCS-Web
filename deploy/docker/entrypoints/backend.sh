@@ -2,6 +2,14 @@
 # BFF 容器入口：等 db → 等 kernel → alembic 迁移 → uvicorn
 set -e
 
+# Render provides a database connection string and the internal host:port pair.
+case "${DATABASE_URL:-}" in
+  postgres://*|postgresql://*) export DATABASE_URL="postgresql+asyncpg://${DATABASE_URL#*://}" ;;
+esac
+if [ -n "${KERNEL_HOSTPORT:-}" ] && [ -z "${KERNEL_BASE_URL:-}" ]; then
+  export KERNEL_BASE_URL="http://$KERNEL_HOSTPORT/v1"
+fi
+
 # 1) 等 PostgreSQL（asyncpg 已在 venv）
 echo "[backend] waiting for database..."
 python - <<'EOF'

@@ -50,6 +50,47 @@ async def test_event_updates_ledger(session: AsyncSession) -> None:
     assert row.finished_at is not None
 
 
+async def test_assignment_survives_late_frames_and_kernel_cleanup(db, caplog):
+    _, sessions = db
+    async with sessions() as session:
+        _, row = await setup(session)
+        order_id = row.id
+        frame = {"name": row.kernel_name, "state": {"state": "BEING_PROCESSED"}}
+        await handle_order_event(session, frame)
+        # The assignment arrived without another state transition.
+        await handle_order_event(session, {"currentObjectState": {
+            **frame, "processingVehicle": "V1",
+        }})
+    async with sessions() as session:
+        row = await session.get(OrderLedger, order_id)
+        assert row.state == "DISPATCHED" and row.processing_vehicle == "V1"
+        await handle_order_event(session, {
+            "name": row.kernel_name, "state": "FINISHED", "processingVehicle": None,
+        })
+        await handle_order_event(session, {**frame, "processingVehicle": "V2"})
+        assert "conflicting processing vehicle" in caplog.text
+    async with sessions() as session:
+        row = await session.get(OrderLedger, order_id)
+        assert row.state == "FINISHED" and row.processing_vehicle == "V1"
+
+
+async def test_only_the_same_orders_previous_assignment_can_fill_a_gap(session):
+    _, row = await setup(session)
+    current = {"name": row.kernel_name, "state": "FINISHED", "processingVehicle": None}
+    previous = {"state": "BEING_PROCESSED", "processingVehicle": {"name": "V1"}}
+    await handle_order_event(session, {
+        "currentObjectState": current,
+        "previousObjectState": {**previous, "name": "unrelated"},
+    })
+    assert row.processing_vehicle is None
+    await handle_order_event(session, {
+        "currentObjectState": current,
+        "previousObjectState": {**previous, "name": row.kernel_name},
+    })
+    await session.refresh(row)
+    assert row.processing_vehicle == "V1"
+
+
 async def test_flat_payload_still_supported(session: AsyncSession) -> None:
     _, ledger = await setup(session)
     assert await handle_order_event(session, {"name": "TOrder-SYNC", "state": "ACTIVE"}) is True

@@ -1,4 +1,4 @@
-"""订单 API（M3 骨架）：下单（kernel + 账本）、列表、对账。"""
+"""订单 API 负责下单、查询、撤单和对账。"""
 
 from __future__ import annotations
 
@@ -19,20 +19,19 @@ from app.adapters.persistence.models import OrderEvent, OrderLedger, User
 from app.api.order_errors import OrderError, order_fields, state_fields
 from app.api.site_scope import local_site_id
 from app.application.audit.service import AuditService
-from app.application.fleet.discovery import get_discovery
-from app.application.fleet.model_state import (
-    VehicleStateError,
-    _vda_key,
-    verify_paused_order_vehicle,
-)
+from app.application.fleet.model_state import VehicleStateError, verify_paused_order_vehicle
 from app.application.orders.changes import changes
-from app.application.orders.selection import SelectionError, destination_name
+from app.application.orders.preflight import PreflightError, destination_name
 from app.application.orders.service import (
+    KERNEL_TO_LEDGER,
     OPEN_STATES,
     DuplicateOrderName,
     IdempotencyConflict,
     OrderLedgerService,
+    can_confirm_missing,
+    execution_observed,
     kernel_name_filter,
+    processing_vehicle,
     terminal_conflict,
 )
 from app.core.db import get_session
@@ -104,8 +103,10 @@ async def create_order(
                 site_id, body.name,
                 body.destinations, body.intendedVehicle, user.id, body.idempotency_key,
             )
-        except (DuplicateOrderName, IdempotencyConflict, SelectionError) as exc:
-            status = 502 if exc.code == "KERNEL_UNAVAILABLE" else 409
+        except (DuplicateOrderName, IdempotencyConflict, PreflightError) as exc:
+            status = {"KERNEL_UNAVAILABLE": 502, "DISPATCH_GUARD_UNAVAILABLE": 503}.get(
+                exc.code, 409
+            )
             raise OrderError(status, str(exc), order_fields(exc.code, body.name)) from exc
         if error:
             raise OrderError(
@@ -117,6 +118,7 @@ async def create_order(
             "name": ledger.kernel_name,
             "state": ledger.state,
             "intendedVehicle": (ledger.payload or {}).get("intendedVehicle"),
+            "processingVehicle": ledger.processing_vehicle,
             "dispatch_pending": pending,
             **({"reused": True} if reused else {}),
         }
@@ -133,6 +135,7 @@ async def list_orders(
     site_id = await local_site_id(session)
     ledger_svc = OrderLedgerService(session, gateway)
     kernel_raw = await gateway.list_transport_orders()
+    await ledger_svc.remember_assignments(site_id, kernel_raw)
     kernel_orders = {str(o["name"]): o.get("state") for o in kernel_raw if o.get("name")}
     ledger = await ledger_svc.current_states(site_id, kernel_orders.keys())
     return {
@@ -196,18 +199,6 @@ def _ts(value: object) -> float:
     return 0.0
 
 
-_KERNEL_TO_LIST = {
-    "RAW": "CREATED",
-    "ACTIVE": "CREATED",
-    "DISPATCHABLE": "DISPATCHABLE",
-    "BEING_PROCESSED": "DISPATCHED",
-    "FINISHED": "FINISHED",
-    "WITHDRAWN": "WITHDRAWN",
-    "FAILED": "FAILED",
-    "UNROUTABLE": "FAILED",
-}
-
-
 def _kernel_only_row(ko: dict[str, Any]) -> dict[str, Any]:
     """只存在于内核里的订单（自动停车 / 充电），没有账本记录"""
     drives = ko.get("driveOrders") or []
@@ -215,7 +206,7 @@ def _kernel_only_row(ko: dict[str, Any]) -> dict[str, Any]:
     auto = _is_auto(name, ko)
     park_charge = _is_park_charge(name, ko)
     kernel_state = str(ko.get("state") or "")
-    state = _KERNEL_TO_LIST.get(kernel_state, "CREATED")
+    state = KERNEL_TO_LEDGER.get(kernel_state, "CREATED")
     # openTCS 在车辆被新任务抢占时会 WITHDRAWN -> FAILED 自动停车/充电单。
     # 这不是“执行失败”，而是“被新任务替换”，UI 不应把它算进异常。
     auto_cancelled = park_charge and kernel_state in ("WITHDRAWN", "FAILED")
@@ -227,7 +218,7 @@ def _kernel_only_row(ko: dict[str, Any]) -> dict[str, Any]:
         "state": state,
         "kernel_state": ko.get("state"),
         "auto_cancelled": auto_cancelled,
-        "vehicle": ko.get("processingVehicle") or ko.get("intendedVehicle"),
+        "vehicle": processing_vehicle(ko) or ko.get("intendedVehicle"),
         "intended_vehicle": ko.get("intendedVehicle"),
         "destinations": [
             {
@@ -255,11 +246,10 @@ def _order_row(
         "name": o.kernel_name,
         "state": "LOST" if lost else o.state,
         "kernel_state": k.get("state"),
-        "vehicle": (
-            None
-            if lost
-            else (k.get("processingVehicle") or (o.payload or {}).get("intendedVehicle"))
+        "vehicle": o.processing_vehicle or processing_vehicle(k) or (
+            None if lost else (o.payload or {}).get("intendedVehicle")
         ),
+        **({"execution_unconfirmed": True} if lost and execution_observed(o) else {}),
         "intended_vehicle": (o.payload or {}).get("intendedVehicle"),
         "destinations": [
             {"location": destination_name(d), "operation": d.get("operation", "NOP")}
@@ -314,6 +304,7 @@ async def list_order_history(
     limit = max(1, min(200, limit))
     needle = q.strip().lower()
     kernel = {o["name"]: o for o in await gateway.list_transport_orders() if o.get("name")}
+    await OrderLedgerService(session).remember_assignments(site_id, kernel.values())
     in_kernel = kernel_name_filter(session, kernel.keys())
     site_match = OrderLedger.site_id == site_id
     # 已确认订单从内核消失记为 LOST；仍在等待建单确认的订单显示为待核实。
@@ -332,10 +323,11 @@ async def list_order_history(
     if needle:
         matching_vehicles = [
             name for name, order in kernel.items()
-            if needle in (order.get("processingVehicle") or "").lower()
+            if needle in (processing_vehicle(order) or "").lower()
         ]
         stmt = stmt.where(or_(
             OrderLedger.kernel_name.icontains(needle, autoescape=True),
+            OrderLedger.processing_vehicle.icontains(needle, autoescape=True),
             OrderLedger.payload["intendedVehicle"].as_string().icontains(needle, autoescape=True),
             kernel_name_filter(session, matching_vehicles),
             _location_match(session, needle),
@@ -436,6 +428,7 @@ async def order_detail(
         row["in_kernel"] = True
         return row
     kernel = {name: ko} if ko is not None else {}
+    await OrderLedgerService(session).remember_assignments(site_id, kernel.values())
     users = {}
     if o.created_by:
         u = await session.get(User, o.created_by)
@@ -479,25 +472,13 @@ async def _local_order(
     return row
 
 
-async def _verify_unassigned(gateway: GatewayDep, row: OrderLedger) -> None:
-    vehicles = await gateway.list_vehicles()
-    if any(v.get("transportOrder") == row.kernel_name for v in vehicles):
-        raise HTTPException(status_code=409, detail="车辆仍挂有该订单，禁止核销")
-    intended = row.payload.get("intendedVehicle")
-    if not intended:
-        return
-    truck = next((v for v in vehicles if v.get("name") == intended), None)
-    if (
-        not truck or truck.get("state") != "IDLE" or truck.get("transportOrder")
-        or truck.get("driving") or truck.get("procState") not in ("IDLE", None)
-    ):
-        raise HTTPException(status_code=409, detail="尚未确认车辆已空闲，禁止核销")
-    key = _vda_key(truck)
-    if key:
-        discovery = get_discovery()
-        node = discovery.confirmed_standstill(key, 0) if discovery else None
-        if not node or node != truck.get("currentPosition"):
-            raise HTTPException(status_code=409, detail="车端停稳或位置未确认，禁止核销")
+async def _verify_unassigned(svc: OrderLedgerService, row: OrderLedger) -> None:
+    try:
+        await svc.verify_order_detached(row)
+    except VehicleStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="无法核实现场车态，禁止核销") from exc
 
 
 @router.post(
@@ -520,7 +501,7 @@ async def confirm_result(
         ).with_for_update().execution_options(populate_existing=True))
         if row is None:
             raise HTTPException(status_code=404, detail="订单不存在")
-        if row.state not in ("RECONCILING", "WITHDRAWING"):
+        if not can_confirm_missing(row):
             raise HTTPException(status_code=409, detail="订单已不处于待核实状态")
         try:
             await gateway.get_transport_order(name)
@@ -529,12 +510,13 @@ async def confirm_result(
                 raise HTTPException(status_code=502, detail="无法核实内核订单") from exc
         else:
             raise HTTPException(status_code=409, detail="内核仍有该订单，请先对账")
-        await _verify_unassigned(gateway, row)
+        svc = OrderLedgerService(session, gateway)
+        await _verify_unassigned(svc, row)
         await AuditService(session).record(
             site_id, "order.result_confirmed", "order", name, actor=user.id,
             before={"state": row.state}, after={"state": body.state}, reason=body.reason.strip(),
         )
-        await OrderLedgerService(session).confirm_result(row, body.state)
+        await svc.confirm_result(row, body.state)
         return {"state": row.state, "order": name}
 
 
@@ -556,10 +538,12 @@ async def withdraw_order(
         if current is None:
             assert ledger is not None
             raise OrderError(404, "内核没有该订单，请核对账本", state_fields(name, ledger.state))
+        svc = OrderLedgerService(session, gateway)
+        await svc.remember_assignments(site_id, [current])
         state = str(current.get("state", ""))
         terminal = state in ("FINISHED", "WITHDRAWN", "FAILED", "UNROUTABLE")
         if immediate:
-            vehicle = current.get("processingVehicle")
+            vehicle = processing_vehicle(current)
             if not terminal or not vehicle:
                 raise HTTPException(status_code=409, detail="仅能释放仍挂在车辆上的终态订单")
             try:
@@ -580,7 +564,6 @@ async def withdraw_order(
             audit.ok = True
             await session.commit()
             return {"ok": True, "order": name, "state": state, "released": vehicle}
-        svc = OrderLedgerService(session, gateway)
         if ledger is not None and ledger.state == "WITHDRAWING":
             # 重试只查询已有撤单的结果，不向内核重复发指令。
             return await _withdrawal_result(svc, name, ledger, state)
@@ -614,6 +597,9 @@ async def withdraw_order(
             observed = latest.get("state") if latest.get("name") == name else None
         except Exception:
             observed = None
+        else:
+            if observed:
+                await svc.remember_assignments(site_id, [latest])
         return await _withdrawal_result(svc, name, ledger, observed)
 
 
@@ -658,6 +644,13 @@ async def reconcile_discard(
     body: ReconcileApplyBody | None = None,
 ) -> dict[str, Any]:
     """内核重启后丢失的订单不再重新下发：在账本里标记为已撤销。"""
+    async with order_confirmation_lock(session):
+        return await _discard_missing(session, user, gateway, body)
+
+
+async def _discard_missing(
+    session: AsyncSession, user: User, gateway: GatewayDep, body: ReconcileApplyBody | None,
+) -> dict[str, Any]:
     site_id = await local_site_id(session)
     ledger_svc = OrderLedgerService(session, gateway)
     result = await ledger_svc.reconcile(site_id)
@@ -673,8 +666,10 @@ async def reconcile_discard(
                 select(OrderLedger).where(
                     OrderLedger.site_id == site_id,
                     OrderLedger.kernel_name == diff["order"],
-                    OrderLedger.state.in_(("CREATED", "DISPATCHABLE", "DISPATCHED")),
-                ).with_for_update()
+                    OrderLedger.state.in_(("CREATED", "DISPATCHABLE")),
+                    OrderLedger.processing_vehicle.is_(None),
+                    OrderLedger.execution_seen_at.is_(None),
+                ).with_for_update().execution_options(populate_existing=True)
             )
         ).scalars().first()
         if ledger is None:
@@ -684,7 +679,7 @@ async def reconcile_discard(
         except Exception as exc:
             if getattr(exc, "status", None) != 404:
                 raise HTTPException(status_code=502, detail="无法核实订单是否丢失") from exc
-            await _verify_unassigned(gateway, ledger)
+            await _verify_unassigned(ledger_svc, ledger)
             await AuditService(session).record(
                 site_id, "order.missing_closed", "order", ledger.kernel_name,
                 actor=user.id, before={"state": ledger.state},

@@ -16,12 +16,15 @@ import re
 from typing import Any
 
 from app.adapters.kernel_client.base import KernelGateway
+from app.application.fleet.discovery import get_discovery
 from app.application.fleet.model_state import (
     TERMINAL_ORDER_STATES,
+    VdaRegistry,
     VehicleState,
     VehicleStateError,
     capture_states,
     model_for_put,
+    model_properties,
     pause_and_verify,
     restore_states,
 )
@@ -83,22 +86,14 @@ def vda_vehicle(
     ]
     # 偏差容忍、每次下发步数等调校参数也沿用模板车
     if template:
-        for key, value in _props(template).items():
+        for key, value in model_properties(template).items():
             if key.startswith(("vda5050:deviation", "vda5050:maxSteps")):
                 base["properties"].append({"name": key, "value": value})
     return base
 
 
-def _props(v: dict[str, Any]) -> dict[str, str]:
-    return {
-        str(p.get("name")): str(p.get("value") or "")
-        for p in v.get("properties") or []
-        if isinstance(p, dict) and p.get("name")
-    }
-
-
 def vda_identity(v: dict[str, Any]) -> tuple[str, str] | None:
-    props = _props(v)
+    props = model_properties(v)
     m, s = props.get("vda5050:manufacturer"), props.get("vda5050:serialNumber")
     return (m, s) if m and s else None
 
@@ -145,6 +140,15 @@ class FleetService:
         )
         new_model = model_for_put(model)
         new_model["vehicles"] = [*new_model.get("vehicles", []), new_vehicle]
+        # Reject a mismatched map before pausing the existing fleet. Check
+        # again immediately before PUT, after other vehicles have stopped.
+        try:
+            binding = VdaRegistry(new_model).binding(new_vehicle)
+        except VehicleStateError as exc:
+            raise FleetError(str(exc)) from exc
+        discovery = get_discovery()
+        if not binding or not discovery or not discovery.confirmed_standstill(binding, 0):
+            raise FleetError(f"待接入车辆 {name} 缺少最新停稳及点位回报，或地图编号不符")
         await self._apply(model, new_model)
         return new_vehicle
 

@@ -18,6 +18,18 @@ MQTT_KEYSTORE="${OPENTCS_KERNEL_MQTT_KEYSTORE:-}"
 MQTT_KEYSTORE_PASSWORD="${OPENTCS_KERNEL_MQTT_KEYSTORE_PASSWORD:-}"
 
 cd "$HOME_DIR"
+if [ "${RCS_ADMISSION_BIND:-127.0.0.1}" != 127.0.0.1 ] && [ -z "${KERNEL_API_KEY:-}" ]; then
+  echo "KERNEL_API_KEY is required. Run install.sh or set a random key in .env." >&2
+  exit 1
+fi
+if [ "${RCS_ADMISSION_PORT:-55201}" = "$PORT" ]; then
+  echo "RCS_ADMISSION_PORT must differ from the kernel Web API port" >&2
+  exit 1
+fi
+[ -s lib/openTCS-extensions/rcs-dispatch.jar ] || {
+  echo "Missing RCS dispatch extension" >&2
+  exit 1
+}
 
 # Existing deployments may omit the switches. Only demos default to idle movement.
 DEMO=${RCS_DEMO:-false}
@@ -60,7 +72,7 @@ commadapter.vehicle.vda5050.mqtt.connectionEncrypted=${MQTT_ENCRYPTED}
 commadapter.vehicle.vda5050.mqtt.username=${MQTT_USERNAME}
 commadapter.vehicle.vda5050.mqtt.password=${MQTT_PASSWORD}
 EOF
-# 可选：BFF 与 kernel 共享的 Web API 访问密钥（两边都配 KERNEL_API_KEY 才启用）
+# 内核 Web API 和调度准入共用站点密钥。
 if [ -n "${KERNEL_API_KEY:-}" ]; then
   printf 'servicewebapi.accessKey=%s\n' "$KERNEL_API_KEY" >> "$CONF.tmp"
 fi

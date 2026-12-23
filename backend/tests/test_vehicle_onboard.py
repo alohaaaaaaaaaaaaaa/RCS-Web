@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 
-from app.application.fleet.discovery import VdaDiscovery, set_discovery
+from app.application.fleet.discovery import VdaBinding, VdaDiscovery, set_discovery
 from app.application.fleet.service import FleetError, FleetService
 from tests.fakes import FakeKernel
 from tests.test_api_smoke import api, seed_user_and_site  # noqa: F401  (fixture 复用)
 
+SAFE_STATE = {
+    "manufacturer": "acme", "serialNumber": "1", "errors": [],
+    "operatingMode": "AUTOMATIC", "safetyState": {"eStop": "NONE", "fieldViolation": False},
+    "driving": False, "lastNodeId": "A",
+}
 VDA = "org.opentcs.commadapter.vehicle.vda5050.CommAdapterFactoryImpl"
 
 
@@ -48,6 +53,7 @@ class ReportingDiscovery(VdaDiscovery):
 
     def confirmed_standstill(self, key, since, *, paused=None):
         self.record("uagv", "v2", "acme", "1", "state", {
+            **SAFE_STATE,
             "timestamp": datetime.now(UTC).isoformat(),
             "driving": False, "paused": bool(paused), "lastNodeId": "A",
         })
@@ -68,7 +74,8 @@ def _discovery() -> VdaDiscovery:
     d.record("uagv", "v2", "acme", "2", "connection", {"connectionState": "ONLINE"})
     d.record(
         "uagv", "v2", "acme", "2", "state",
-        {"version": "2.0.0", "lastNodeId": "B", "agvPosition": {"x": 1, "y": 2, "mapId": "hall"},
+        {**SAFE_STATE, "serialNumber": "2", "version": "2.0.0", "lastNodeId": "B",
+         "agvPosition": {"x": 1, "y": 2, "theta": 0, "mapId": "hall", "positionInitialized": True},
          "timestamp": datetime.now(UTC).isoformat(), "paused": False, "driving": False},
     )
     return d
@@ -111,6 +118,7 @@ def _adopt_new_vehicle(kernel, discovery, *, position="B", report="B", paused=Fa
     async def list_with_report():
         if len(kernel.vehicles) == 2:
             discovery.record("uagv", "v2", "acme", "2", "state", {
+                **SAFE_STATE, "serialNumber": "2",
                 "timestamp": datetime.now(UTC).isoformat(), "lastNodeId": report,
                 "paused": paused, "driving": False,
             })
@@ -151,6 +159,25 @@ async def test_onboard_adds_vehicle_and_keeps_others(api, db) -> None:  # noqa: 
     assert kernel.model["points"] == _model()["points"]
     assert ("V1", "TO_BE_UTILIZED") in kernel.integration_levels
     assert ("AGV-02", "TO_BE_UTILIZED") in kernel.integration_levels
+
+
+@pytest.mark.parametrize("point_override", [False, True])
+async def test_onboard_applies_point_map_before_vehicle_default(point_override):
+    kernel = FakeKernel()
+    kernel.model = _model()
+    if point_override:
+        kernel.model["points"][1]["properties"] = [{"name": "vda5050:mapId", "value": "hall"}]
+    register = FleetService(kernel).onboard(
+        "AGV-02", manufacturer="acme", serial="2", version="2.0",
+        interface_name="uagv", map_id="elsewhere",
+    )
+    if point_override:
+        await register
+        assert len(kernel.puts) == 1
+    else:
+        with pytest.raises(FleetError, match="地图编号不符"):
+            await register
+        assert not kernel.puts and not kernel.paused
 
 
 async def test_onboard_rejects_duplicates(api, db) -> None:  # noqa: F811
@@ -471,6 +498,7 @@ async def test_stale_or_moving_reports_never_authorize_write(monkeypatch, update
     async def pause(name):
         await original_pause(name)
         discovery.record("uagv", "v2", "acme", "1", "state", {
+            **SAFE_STATE,
             "lastNodeId": "A", "timestamp": datetime.now(UTC).isoformat(),
             "paused": True, "driving": False, **update,
         })
@@ -593,6 +621,45 @@ async def test_vda_recovery_must_be_confirmed_before_dispatch(monkeypatch, failu
     assert not kernel.integration_levels
 
 
+@pytest.mark.parametrize("problem", ["wrong-map", "delayed", "fault", "none"])
+async def test_restore_only_admits_fresh_ready_evidence_on_current_map(monkeypatch, problem):
+    from app.application.fleet.model_state import VehicleStateError, restore_states
+
+    monkeypatch.setattr("app.application.fleet.model_state.RESTORE_TIMEOUT_S", 0)
+    kernel = FakeKernel()
+    kernel.model = _model()
+    kernel.model["points"][0]["properties"] = [{"name": "vda5050:mapId", "value": "hall"}]
+    kernel.vehicles[0].update(paused=True, integrationLevel="TO_BE_RESPECTED")
+    d = VdaDiscovery("localhost", 1883)
+    d.connected = True
+    set_discovery(d)
+    saved = {"V1": {
+        "paused": False, "level": "TO_BE_UTILIZED", "vda_key": "uagv/v2/acme/1", "node": "A",
+    }}
+    resume = kernel.resume_vehicle
+
+    async def resume_with_packet(name):
+        await resume(name)
+        stamp = datetime.now(UTC) - timedelta(seconds=1 if problem == "delayed" else 0)
+        d.record("uagv", "v2", "acme", "1", "state", {
+            **SAFE_STATE, "paused": False, "timestamp": stamp.isoformat(),
+            "agvPosition": {
+                "x": 0, "y": 0, "theta": 0, "positionInitialized": True,
+                "mapId": "other" if problem == "wrong-map" else "hall",
+            },
+            "errors": [{"errorLevel": "FATAL"}] if problem == "fault" else [],
+        })
+
+    kernel.resume_vehicle = resume_with_packet
+    if problem == "none":
+        await restore_states(kernel, saved)
+        assert kernel.integration_levels == [("V1", "TO_BE_UTILIZED")]
+    else:
+        with pytest.raises(VehicleStateError, match="恢复未确认"):
+            await restore_states(kernel, saved)
+        assert kernel.vehicles[0]["paused"] and not kernel.integration_levels
+
+
 @pytest.mark.parametrize("update", [
     {"timestamp": "2000-01-01T00:00:00Z"}, {"timestamp": None},
     {"paused": True}, {"paused": None}, {"errors": [{"errorLevel": "FATAL"}]},
@@ -601,11 +668,13 @@ def test_dispatch_readiness_requires_current_nonfatal_unpaused_state(update):
     d = VdaDiscovery("localhost", 1883)
     d.connected = True
     key = "uagv/v2/acme/1"
-    state = {"paused": False, "timestamp": datetime.now(UTC).isoformat()}
+    state = {**SAFE_STATE, "paused": False, "timestamp": datetime.now(UTC).isoformat()}
     d.record("uagv", "v2", "acme", "1", "state", state)
-    assert d.dispatch_ready(key)
-    d.record("uagv", "v2", "acme", "1", "state", {**state, **update})
-    assert not d.dispatch_ready(key)
+    assert d.dispatch_ready(VdaBinding(key, "A", "", {}))
+    d.record("uagv", "v2", "acme", "1", "state", {
+        **state, "timestamp": datetime.now(UTC).isoformat(), **update,
+    })
+    assert not d.dispatch_ready(VdaBinding(key, "A", "", {}))
 
 
 def test_retained_or_disconnected_state_cannot_enable_dispatch():
@@ -614,16 +683,16 @@ def test_retained_or_disconnected_state_cannot_enable_dispatch():
     d = VdaDiscovery("localhost", 1883)
     d.connected = True
     key = "uagv/v2/acme/1"
-    state = {"paused": False, "timestamp": datetime.now(UTC).isoformat()}
+    state = {**SAFE_STATE, "paused": False, "timestamp": datetime.now(UTC).isoformat()}
     msg = SimpleNamespace(topic=f"{key}/state", retain=True, payload=json.dumps(state).encode())
     d._on_message(None, None, msg)
-    assert not d.dispatch_ready(key)
+    assert not d.dispatch_ready(VdaBinding(key, "A", "", {}))
     msg.retain = False
     d._on_message(None, None, msg)
-    assert d.dispatch_ready(key)
+    assert d.dispatch_ready(VdaBinding(key, "A", "", {}))
     d._on_disconnect(None, None, None, 0)
     d.connected = True
-    assert not d.dispatch_ready(key)
+    assert not d.dispatch_ready(VdaBinding(key, "A", "", {}))
 
 
 @pytest.mark.parametrize(("update", "detail"), [
@@ -640,6 +709,7 @@ async def test_onboard_blocks_invalid_new_vehicle_before_put(api, db, update, de
     kernel.model = _model()
     d = _discovery()
     d.record("uagv", "v2", "acme", "2", "state", {
+        **SAFE_STATE, "serialNumber": "2",
         "timestamp": datetime.now(UTC).isoformat(), "lastNodeId": "B",
         "paused": False, "driving": False, **update,
     })

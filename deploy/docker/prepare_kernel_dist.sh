@@ -1,8 +1,8 @@
 #!/bin/sh
-# 组装 kernel 镜像构建目录（build/kernel-dist）：
+# 准备 kernel 镜像所需的发行版文件（build/kernel-dist）：
 #   1) 本地已构建的 kernel 发行版（OPENTCS_DIST）
 #   2) 或官方 openTCS 7.5.0 发行包（缺少宿主机工具时复用 Docker 构建基础镜像）
-# 组装 = 官方发行版 + 我方配置覆盖（deploy/kernel/config + seed），不改源码。
+# Dockerfile.kernel 统一编译调度扩展、复制站点配置并生成种子地图。
 #
 # 用法：
 #   OPENTCS_DIST=/path/to/opentcs-kernel sh deploy/docker/prepare_kernel_dist.sh
@@ -63,8 +63,10 @@ fi
   echo "ERROR: 未找到有效的内核发行目录" >&2; exit 1;
 }
 # Never embed a local kernel's live model, service credentials or TLS stores in an image.
-mkdir -p "$work/dist/config" "$work/dist/seed" "$work/dist/data"
+mkdir -p "$work/dist/config"
 cp -a "$SRC/lib" "$work/dist/"
+# Only load the extension compiled from this checkout.
+find "$work/dist/lib" -name rcs-dispatch.jar ! -type d -delete
 for file in "$SRC/config/opentcs-kernel-defaults-baseline.properties" "$SRC"/LICENSE* "$SRC"/NOTICE*; do
   if [ -f "$file" ]; then
     case "$file" in
@@ -77,13 +79,6 @@ mkdir -p "$(dirname "$OUT")"
 rm -rf "$OUT"
 mv "$work/dist" "$OUT"
 
-# 配置覆盖（端口模板/日志/VDA5050 参数 + 初始种子模型）
-echo "[kernel-dist] applying config overlay"
-cp "$REPO_ROOT/deploy/kernel/config/opentcs-kernel.properties" "$OUT/config/"
-cp "$REPO_ROOT/deploy/kernel/config/logging.config" "$OUT/config/"
-seed_dir="$REPO_ROOT/deploy/kernel/seed"
-cp "$seed_dir/Empty.xml" "$seed_dir/Demo-01.xml" "$OUT/seed/"
-sed -f "$seed_dir/site-model.sed" "$OUT/seed/Demo-01.xml" > "$OUT/seed/Site.xml"
 # VDA5050 适配器 jar：本地构建产物（如有）一并带走；官方发行包含则跳过
 VDA_JAR=$(find "$REPO_ROOT/deploy" -name 'opentcs-commadapter-vda5050*.jar' 2>/dev/null | head -1)
 if [ -n "$VDA_JAR" ] && ! find "$OUT/lib" -name 'opentcs-commadapter-vda5050*.jar' | grep -q .; then

@@ -27,6 +27,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
 )
+# HTTP request summaries would log two successful heartbeats per second.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 settings = get_settings()
 
 logger = logging.getLogger("rcsweb")
@@ -39,17 +41,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 生产 Postgres 必须走 Alembic；这里显式忽略 DB_AUTOCREATE，避免误用。
     if settings.db_autocreate:
         if settings.database_url.startswith("sqlite"):
-            from app.adapters.persistence.models import Base
+            from app.adapters.persistence.models import Base, ensure_sqlite_order_columns
             from app.core.db import engine
 
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
+                await conn.run_sync(ensure_sqlite_order_columns)
             logger.info("db_autocreate: created SQLite tables")
         else:
             logger.warning("DB_AUTOCREATE ignored for non-SQLite database; run Alembic")
 
     hb_task = None
     sync_task = None
+    admission_task = None
     reconcile_task = None
     publish_task = None
     watchdog_task = None
@@ -114,10 +118,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     if settings.mode == "site":
         from app.adapters.kernel_client.http import HttpKernelGateway
+        from app.application.fleet.admission import run_admission
 
         # 站点侧后台任务共用一个停止信号；发布 worker 不依赖订单 SSE，
         # 因此即使 ENABLE_ORDER_SYNC=false（例如排查 SSE 问题）也必须启动。
         sync_stop = asyncio.Event()
+        admission_task = asyncio.create_task(run_admission(discovery, sync_stop))
 
         if settings.enable_order_sync:
             from app.application.orders.sync import run_order_sync
@@ -200,7 +206,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         publish_worker.wake_event = None
     tasks = [
         task
-        for task in (hb_task, sync_task, reconcile_task, watchdog_task, publish_task, asset_gc_task)
+        for task in (
+            hb_task, sync_task, admission_task, reconcile_task, watchdog_task, publish_task,
+            asset_gc_task,
+        )
         if task is not None
     ]
     for task in tasks:

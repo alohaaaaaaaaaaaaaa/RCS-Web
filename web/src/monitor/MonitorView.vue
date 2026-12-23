@@ -60,6 +60,8 @@ import {
   BLOCK_CONFIRM_MS,
   findNextBlockedStep,
   formatDuration,
+  isQueuedOrder,
+  orderVehicleLabel,
   orderDestination,
   orderInsight,
   orderRoute,
@@ -661,7 +663,11 @@ function onClearDestination() {
 
 function focusOrder(o: OrderState) {
   if (o.processingVehicle) selectVehicle(o.processingVehicle, false, false)
-  else message.info(t('monitor.waitingDispatch', { name: o.name }))
+  else if (isQueuedOrder(o.state)) {
+    message.info(o.intendedVehicle
+      ? t('orders.waitingFor', { vehicle: o.intendedVehicle })
+      : t('monitor.waitingDispatch', { name: o.name }))
+  }
 }
 
 function locateVehicle(name: string) {
@@ -775,11 +781,10 @@ async function confirmYield() {
   yieldBusy.value = true
   try {
     const result = await bff.createPointOrder(y.chosen, y.blocker)
-    const notice = orderNotice(result)
-    if (notice) message.warning(notice)
-    else message.success(t('monitor.yieldMoving', { name: y.blocker, point: y.chosen }))
+    const notice = orderNotice(result, t('monitor.yieldTo', { point: y.chosen }))
+    message[notice.type](notice.text)
     cancelYield()
-    // 让行动作已经交给车执行；被挡车/让路车的选中态不再代表任何未完成操作。
+    // 让行单已提交，清除本次操作的选中态。
     clearVehicleSelection([y.blocker, y.victim])
     await refreshOrders()
   } catch (e) {
@@ -986,8 +991,11 @@ type SseVehicleState = Omit<VehicleState, 'state' | 'procState'> & {
   // 内核 SSE 把精确位姿序列化成 pose.position；REST 是 precisePosition。
   pose?: { position?: { x: number; y: number; z?: number } | null; orientationAngle?: number | null } | null
 }
-type SseOrderState = Omit<OrderState, 'state'> & {
+type VehicleReference = string | { name?: string } | null
+type SseOrderState = Omit<OrderState, 'state' | 'processingVehicle' | 'intendedVehicle'> & {
   state: string | { state?: string }
+  processingVehicle?: VehicleReference
+  intendedVehicle?: VehicleReference
 }
 
 function normalizeVehicle(raw: SseVehicleState): VehicleState {
@@ -1003,7 +1011,8 @@ function normalizeVehicle(raw: SseVehicleState): VehicleState {
 
 function normalizeOrder(raw: SseOrderState): OrderState {
   const state = typeof raw.state === 'string' ? raw.state : raw.state?.state ?? 'UNKNOWN'
-  return { ...raw, state } as OrderState
+  const vehicleName = (v?: VehicleReference) => typeof v === 'string' ? v : v?.name ?? null
+  return { ...raw, state, processingVehicle: vehicleName(raw.processingVehicle), intendedVehicle: vehicleName(raw.intendedVehicle) }
 }
 
 function readEvent(e: MessageEvent) {
@@ -1242,14 +1251,13 @@ async function placeOrder() {
   const location = locations.value.find((l) => l.name === destination)
   const op = operation.value
   if (!location || !operationsFor(location.typeName, plantModel.value?.locationTypes).includes(op)) return
-  // 手动指定车辆 → 原样提交；未指定 → 交给服务端自动选车（空闲优先/避让占路/剩余路程）
+  // 自动选车仅检查是否有候选车辆，分配由内核完成。
   const explicit = selectedVehicle.value
-  const autoVehicle = explicit || dispatchVehicles.value.find((v) => canDispatch(v) && v.currentPosition)?.name
-  if (!autoVehicle) {
+  if (!explicit && !dispatchVehicles.value.some((v) => canDispatch(v) && v.currentPosition)) {
     message.warning(t('monitor.noExecutableVehicle'))
     return
   }
-  const target = vehicles.find((v) => v.name === autoVehicle)
+  const target = dispatchVehicle.value
   if (explicit && !target) return
   if (explicit && target && !canDispatch(target)) {
     message.warning(t('monitor.cannotDispatchStatus', { name: target.name, status: statusLabel(vehicleStatus(target)) }))
@@ -1258,14 +1266,8 @@ async function placeOrder() {
   busy.value = true
   try {
     const created = await bff.createOrder(destination, explicit, op)
-    const notice = orderNotice(created)
-    const chosen = created.intendedVehicle
-    if (notice) message.warning(notice)
-    else message.success(
-      op === 'NOP'
-        ? (chosen ? t('monitor.dispatchedToVehicle', { name: destination, vehicle: chosen }) : t('monitor.dispatchedTo', { name: destination }))
-        : (chosen ? t('monitor.dispatchedWithOpVehicle', { name: destination, op: operationLabel(op), vehicle: chosen }) : t('monitor.dispatchedWithOp', { name: destination, op: operationLabel(op) })),
-    )
+    const notice = orderNotice(created, op === 'NOP' ? destination : `${destination} ${operationLabel(op)}`)
+    message[notice.type](notice.text)
     if (dest.value === destination && selectedVehicle.value === explicit && operation.value === op) {
       selection.value = null
       renderer?.setSelection(null)
@@ -1903,7 +1905,7 @@ onBeforeUnmount(() => {
               <div class="ocard-meta">
                 <span class="o-veh">
                   <Truck :size="13" :stroke-width="1.75" />
-                  <span class="o-text" :title="o.processingVehicle ?? t('orders.waitingVehicle')">{{ o.processingVehicle ?? t('orders.waitingVehicle') }}</span>
+                  <span class="o-text" :title="o.processingVehicle || o.intendedVehicle || undefined">{{ orderVehicleLabel(o.state, o.processingVehicle, o.intendedVehicle) }}</span>
                 </span>
                 <span v-if="orderOp(o)" class="o-op" :title="`${t('dispatch.afterArrival')} · ${orderOp(o)}`">
                   <span class="o-text">{{ orderOp(o) }}</span>

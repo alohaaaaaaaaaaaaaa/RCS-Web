@@ -16,6 +16,78 @@ from app.core.model_lock import order_submission_lock
 from tests.fakes import FakeKernel
 
 
+async def test_postgres_sse_and_snapshot_persist_one_assignment(pg_session_factory):
+    async with pg_session_factory() as session:
+        site = Site(code="site-001", name="Test")
+        session.add(site)
+        await session.flush()
+        site_id = site.id
+        order, _ = await OrderLedgerService(session).record_order(
+            site_id, "Race", {"destinations": [{"locationName": "L1"}]}, requested_vehicle="",
+        )
+        order_id = order.id
+
+    receipt = {"name": "Race", "state": "BEING_PROCESSED", "processingVehicle": "Truck-1"}
+    gate = asyncio.Barrier(2)
+
+    async def observe(stream):
+        async with pg_session_factory() as session:
+            # Both readers initially see an unassigned order.
+            stale = await session.get(OrderLedger, order_id)
+            assert stale.processing_vehicle is None
+            await gate.wait()
+            if stream:
+                await handle_order_event(session, {"currentObjectState": receipt})
+            else:
+                await OrderLedgerService(session).remember_assignments(site_id, [receipt])
+
+    async with asyncio.timeout(10):
+        await asyncio.gather(observe(True), observe(False))
+    async with pg_session_factory() as session:
+        svc = OrderLedgerService(session)
+        await svc.sync_state(order_id, "FINISHED")
+        await svc.remember_assignments(site_id, [{**receipt, "processingVehicle": "Truck-2"}])
+        await session.commit()
+    async with pg_session_factory() as session:
+        ledger = await session.get(OrderLedger, order_id)
+        assert ledger.processing_vehicle == "Truck-1" and ledger.state == "FINISHED"
+        assert ledger.requested_vehicle == "" and "intendedVehicle" not in ledger.payload
+        events = await session.scalars(select(OrderEvent).where(
+            OrderEvent.order_id == order_id, OrderEvent.event_type == "state_changed"
+        ).order_by(OrderEvent.seq))
+        assert [event.payload["to"] for event in events] == ["DISPATCHED", "FINISHED"]
+
+
+async def test_assignment_after_reconcile_snapshot_blocks_manual_replay(pg_session_factory):
+    kernel = FakeKernel()
+    async with pg_session_factory() as session:
+        site = Site(code="site-001", name="Test")
+        session.add(site)
+        await session.flush()
+        svc = OrderLedgerService(session, kernel)
+        stale, _ = await svc.record_order(
+            site.id, "Late", {"destinations": [{"locationName": "L1"}]}, requested_vehicle="",
+        )
+        reconcile = svc.reconcile
+
+        async def observe_after_snapshot(site_id):
+            result = await reconcile(site_id)
+            assert result["diffs"][0]["action"] == "replay"
+            async with pg_session_factory() as stream:
+                # This was the last kernel event before disconnection.
+                await handle_order_event(stream, {
+                    "name": "Late", "state": "BEING_PROCESSED", "processingVehicle": "V1",
+                })
+            assert stale.processing_vehicle is None and stale.state == "CREATED"
+            return result
+
+        svc.reconcile = AsyncMock(side_effect=observe_after_snapshot)
+        async with asyncio.timeout(10):
+            result = await svc.apply_reconcile(site.id, only_orders={"Late"})
+        assert result["replayed_count"] == 0 and not kernel.orders and not kernel.triggered
+        assert stale.processing_vehicle == "V1" and stale.state == "DISPATCHED"
+
+
 async def test_withdrawal_does_not_block_sse_while_checking_history(pg_session_factory):
     kernel = FakeKernel()
     async with pg_session_factory() as session:

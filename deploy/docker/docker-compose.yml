@@ -108,11 +108,8 @@ services:
     image: ${IMAGE_PREFIX:-rcs-web}/kernel:${IMAGE_TAG:-local}
     pull_policy: ${APP_PULL_POLICY:-build}
     build:
-      context: .
-      dockerfile: Dockerfile.kernel
-      args:
-        KERNEL_DIST: build/kernel-dist
-        IMAGE_TAG: ${IMAGE_TAG:-local}
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.kernel
     restart: unless-stopped
     environment:
       RCS_DEMO: "${RCS_DEMO:-false}"
@@ -121,6 +118,9 @@ services:
       OPENTCS_AUTO_PARK: "${OPENTCS_AUTO_PARK:-}"
       OPENTCS_AUTO_RECHARGE: "${OPENTCS_AUTO_RECHARGE:-}"
       OPENTCS_KERNEL_BIND_PORT: ${KERNEL_PORT:-55200}
+      # Dedicated internal-only channel, authenticated with the site kernel key.
+      RCS_ADMISSION_BIND: 0.0.0.0
+      RCS_ADMISSION_PORT: ${RCS_ADMISSION_PORT:-55201}
       OPENTCS_KERNEL_MQTT_HOST: mqtt
       OPENTCS_KERNEL_MQTT_PORT: 1883
       KERNEL_API_KEY: ${KERNEL_API_KEY:-}
@@ -136,7 +136,8 @@ services:
           if [ -n "$${KERNEL_API_KEY}" ]; then
             printf 'header = X-Api-Access-Key: %s\n' "$${KERNEL_API_KEY}" > "$$cfg" || exit 1
           fi
-          wget -q --config="$$cfg" -O - "http://127.0.0.1:$${OPENTCS_KERNEL_BIND_PORT}/v1/kernel/version" >/dev/null
+          wget -q --config="$$cfg" -O - "http://127.0.0.1:$${OPENTCS_KERNEL_BIND_PORT}/v1/kernel/version" >/dev/null || exit 1
+          wget -q --config="$$cfg" -O - "http://127.0.0.1:$${RCS_ADMISSION_PORT}/v1/admission" >/dev/null
       interval: 10s
       timeout: 5s
       retries: 30
@@ -166,6 +167,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://opentcs:${POSTGRES_PASSWORD:-}@db:5432/opentcs
       KERNEL_BASE_URL: http://kernel:${KERNEL_PORT:-55200}/v1
+      RCS_ADMISSION_PORT: ${RCS_ADMISSION_PORT:-55201}
       KERNEL_API_KEY: ${KERNEL_API_KEY:-}
       BRIDGE_TOKEN: ${BRIDGE_TOKEN:-}
       VDA_MQTT_HOST: ${VDA_MQTT_HOST:-mqtt}

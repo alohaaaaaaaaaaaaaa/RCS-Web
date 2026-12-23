@@ -68,6 +68,7 @@ async def test_mqtt_and_authenticated_kernel(health_settings, monkeypatch):
     health_settings.kernel_api_key = "test-key"
     discovery = SimpleNamespace(connected=False)
     monkeypatch.setattr(health, "get_discovery", lambda: discovery)
+    monkeypatch.setattr(health, "_admission", AsyncMock())
     kernel = AsyncMock(return_value=httpx.Response(200, request=httpx.Request("GET", "http://k/")))
     monkeypatch.setattr(health, "get_client", lambda: SimpleNamespace(get=kernel))
 
@@ -95,3 +96,16 @@ async def test_object_store_probe_does_not_use_bucket_cache():
     with pytest.raises(AssetStoreError):
         await store.ping()
     store._client.make_bucket.assert_not_called()
+
+
+async def test_site_reports_guard_outage_without_exposing_it(health_settings, monkeypatch):
+    from app.adapters.kernel_client.admission import GuardUnavailable
+
+    health_settings.mode = "site"
+    health_settings.mqtt_required = False
+    monkeypatch.setattr(health, "_kernel", AsyncMock())
+    monkeypatch.setattr(health, "_admission", AsyncMock(side_effect=GuardUnavailable("offline")))
+    response = Response()
+    assert await health.readyz(response) == {"status": "not_ready"}
+    assert response.status_code == 503
+    assert (await health._readiness(Response(), details=True))["failed"] == ["admission"]

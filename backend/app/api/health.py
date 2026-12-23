@@ -10,6 +10,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy import text
 
+from app.adapters.kernel_client.admission import check_admission
 from app.adapters.kernel_client.pool import get_client
 from app.adapters.persistence.models import User
 from app.application.fleet.discovery import get_discovery
@@ -52,6 +53,10 @@ async def _kernel() -> None:
     resp.raise_for_status()
 
 
+async def _admission() -> None:
+    await check_admission(get_client(), settings.kernel_base_url, settings.kernel_api_key)
+
+
 async def _probe(name: str, check: Callable[[], Awaitable[None]]) -> str:
     try:
         async with asyncio.timeout(2.5):
@@ -71,6 +76,7 @@ async def _readiness(response: Response, *, details: bool) -> dict[str, object]:
         checks["minio"] = _minio
     if settings.mode == "site":
         checks["kernel"] = _kernel
+        checks["admission"] = _admission
     values = await asyncio.gather(*(_probe(k, v) for k, v in checks.items()))
     results = dict(zip(checks, values, strict=True))
     if settings.mode == "site" and (settings.vda_discovery_enabled or settings.mqtt_required):

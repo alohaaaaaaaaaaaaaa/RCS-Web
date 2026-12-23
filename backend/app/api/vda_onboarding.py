@@ -23,11 +23,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.kernel_client.admission import GuardUnavailable
 from app.adapters.persistence.models import AuditLog, User
 from app.application.audit.service import AuditService
 from app.application.fleet.activation import check_activation, set_checked_level
+from app.application.fleet.admission import ensure_current_admission
 from app.application.fleet.discovery import get_discovery
-from app.application.fleet.model_state import VehicleStateError
+from app.application.fleet.model_state import VehicleStateError, model_properties
 from app.application.fleet.service import FleetError, FleetService
 from app.application.orders.service import OrderLedgerService
 from app.application.plant_model.path_directions import path_velocities
@@ -68,17 +70,7 @@ class VdaVehicleInfo(BaseModel):
 
 
 def _props(vehicle: dict[str, Any]) -> dict[str, str]:
-    raw = vehicle.get("properties") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    result: dict[str, str] = {}
-    for prop in raw:
-        if isinstance(prop, dict):
-            name = prop.get("name")
-            value = prop.get("value")
-            if name:
-                result[str(name)] = "" if value is None else str(value)
-    return result
+    return {k: "" if v is None else str(v) for k, v in model_properties(vehicle).items()}
 
 
 def _topic_prefix(interface_name: str, version: str, manufacturer: str, serial: str) -> str:
@@ -94,7 +86,7 @@ def _vda_info(vehicle: dict[str, Any]) -> VdaVehicleInfo | None:
         return None
     version = props.get("vda5050:version", "2.0")
     interface = props.get("vda5050:interfaceName", "uagv")
-    map_id = props.get("vda5050:mapId", "map")
+    map_id = props.get("vda5050:mapId", "")
     angle = vehicle.get("orientationAngle")
     return VdaVehicleInfo(
         name=vehicle.get("name", ""),
@@ -332,13 +324,17 @@ async def onboard(
             status_code=409,
             detail="该车辆未在 Broker 上出现，请确认车辆已上线后再接入",
         )
-    map_id = body.map_id or seen.get("map_id") or "map"
+    # Keep an explicitly reported empty mapId. This is the openTCS default
+    # for vehicles without a map property. QR-only onboarding keeps its preset.
+    map_id = body.map_id or seen.get("map_id")
+    if map_id is None:
+        map_id = "map"
     version = body.version or seen.get("version") or "2.0"
     key = _topic_prefix(body.interface_name, version, body.manufacturer, body.serial_number)
     if key != seen["key"]:
         raise HTTPException(status_code=409, detail="车辆接口或协议版本与车端回报不符")
-    if seen.get("map_id") and map_id != seen["map_id"]:
-        raise HTTPException(status_code=409, detail="接入地图编号与车端回报不符，请核对地图编号")
+    # FleetService checks the current report against the target model under
+    # the site lock. A point may override the vehicle's default mapId.
     audit_row = None
     if site is not None:
         audit_row = await AuditService(session).record(
@@ -479,6 +475,10 @@ async def _dispatch_test_drive(
     target = next((t for t in targets if t not in occupied), None)
     if target is None:
         raise HTTPException(status_code=409, detail=f"{here} 周围没有空着的点可以试走")
+    try:
+        await ensure_current_admission(gateway)
+    except GuardUnavailable as exc:
+        raise HTTPException(status_code=503, detail="车辆准入检查尚未就绪，未下发试走") from exc
     order = f"TestDrive-{name}-{uuid.uuid4().hex}"
     audit_row = await _audit(
         session, "vehicle.test_drive", name, user, {"order": order, "from": here, "to": target}

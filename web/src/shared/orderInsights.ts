@@ -7,11 +7,26 @@ export const STALL_WARN_SECONDS = 60
 /** 下一步目标点被占后，连续观察多久才把“等待”升级为“受阻”。 */
 export const BLOCK_CONFIRM_MS = 15000
 
-export const ACTIVE_ORDER_STATES = ['RAW', 'ACTIVE', 'DISPATCHABLE', 'BEING_PROCESSED']
+const QUEUED_ORDER_STATES = ['RAW', 'ACTIVE', 'DISPATCHABLE']
+export const ACTIVE_ORDER_STATES = [...QUEUED_ORDER_STATES, 'BEING_PROCESSED']
 export const TERMINAL_ORDER_STATES = ['FINISHED', 'WITHDRAWN', 'FAILED', 'UNROUTABLE']
 export const FAILED_ORDER_STATES = ['FAILED', 'UNROUTABLE']
 
 export type OrderCategory = 'active' | 'abnormal' | 'withdrawn' | 'finished'
+
+/** 账本把内核的 RAW 和 ACTIVE 统一记作 CREATED。 */
+export function isQueuedOrder(state: string): boolean {
+  return state === 'CREATED' || QUEUED_ORDER_STATES.includes(state)
+}
+
+export function orderVehicleLabel(state: string, vehicle?: string | null, intended?: string | null): string {
+  const { t } = useI18n()
+  if (isQueuedOrder(state)) {
+    if (intended && (!vehicle || vehicle === intended)) return t('orders.requestedVehicle', { vehicle: intended })
+    return vehicle || t('orders.waitingVehicle')
+  }
+  return vehicle || '—'
+}
 
 export interface OrderInsight {
   category: OrderCategory
@@ -151,6 +166,15 @@ export function orderAgeSeconds(order: OrderState, now = Date.now()): number {
   return Math.max(0, Math.floor((now - created) / 1000))
 }
 
+// 保留卡片上的总时长。判断执行滞留时，从内核最近一次派车或完成一站开始计时。
+function executionDelayed(order: OrderState, now: number, ageSeconds: number): boolean {
+  if (order.state !== 'BEING_PROCESSED' || ageSeconds < STALL_WARN_SECONDS) return false
+  const cutoff = now - STALL_WARN_SECONDS * 1000
+  return !order.history?.entries?.some((event) =>
+    (event.eventCode === 'tcs:history:orderAssignedToVehicle' || event.eventCode === 'tcs:history:orderFinishedDriveOrder') &&
+    Date.parse(event.timestamp) > cutoff)
+}
+
 export function formatDuration(totalSeconds: number): string {
   const { t } = useI18n()
   const s = Math.max(0, Math.floor(totalSeconds))
@@ -181,7 +205,6 @@ export function orderInsight(
   const { t } = useI18n()
   const ageSeconds = orderAgeSeconds(order, now)
   const destination = orderDestination(order)
-  const active = ACTIVE_ORDER_STATES.includes(order.state)
 
   if (order.state === 'WITHDRAWING') {
     return { category: 'abnormal', ageSeconds, stalled: false, reason: t('orders.withdrawHint'), destination }
@@ -209,58 +232,30 @@ export function orderInsight(
     return { category: 'finished', ageSeconds, stalled: false, reason: '', destination }
   }
 
+  // 订单可以在内核等待可用车辆。排队时长不能用来判定执行滞留。
+  if (isQueuedOrder(order.state) && !order.processingVehicle) {
+    return {
+      category: 'active', ageSeconds, stalled: false, destination,
+      reason: order.intendedVehicle ? t('orders.waitingFor', { vehicle: order.intendedVehicle }) : t('oi.waitingVehicle'),
+    }
+  }
+  const stalled = executionDelayed(order, now, ageSeconds)
+  const diagnostic = (reason: string): OrderInsight => ({
+    category: stalled ? 'abnormal' : 'active', ageSeconds, stalled, reason, destination,
+  })
   const blocker = blockingVehicle(order, vehicles)
-  if (blocker) {
-    return {
-      category: active && ageSeconds >= STALL_WARN_SECONDS ? 'abnormal' : 'active',
-      ageSeconds,
-      stalled: active && ageSeconds >= STALL_WARN_SECONDS,
-      reason: t('oi.blockedBy', { point: blocker.point, vehicle: blocker.vehicle }),
-      destination,
-    }
-  }
-
-  if (!order.processingVehicle) {
-    const stalled = active && ageSeconds >= STALL_WARN_SECONDS
-    return {
-      category: stalled ? 'abnormal' : 'active',
-      ageSeconds,
-      stalled,
-      reason: order.state === 'DISPATCHABLE' ? t('oi.waitingVehicle') : t('oi.waitingDispatch'),
-      destination,
-    }
-  }
+  if (blocker) return diagnostic(t('oi.blockedBy', blocker))
+  if (!order.processingVehicle) return diagnostic(t('oi.awaitingVehicleInfo'))
 
   const vehicle = vehicles.find((v) => v.name === order.processingVehicle)
-  if (!vehicle) {
-    return {
-      category: active && ageSeconds >= STALL_WARN_SECONDS ? 'abnormal' : 'active',
-      ageSeconds,
-      stalled: active && ageSeconds >= STALL_WARN_SECONDS,
-      reason: t('oi.vehicleStatusLoading', { vehicle: order.processingVehicle }),
-      destination,
-    }
-  }
+  if (!vehicle) return diagnostic(t('oi.vehicleStatusLoading', { vehicle: order.processingVehicle }))
   if (vehicle.state === 'EXECUTING') {
     return { category: 'active', ageSeconds, stalled: false, reason: t('oi.executing', { vehicle: vehicle.name }), destination }
   }
   if (vehicle.procState === 'PROCESSING_ORDER' && vehicle.state === 'IDLE') {
-    const stalled = active && ageSeconds >= STALL_WARN_SECONDS
-    return {
-      category: stalled ? 'abnormal' : 'active',
-      ageSeconds,
-      stalled,
-      reason: t('oi.waiting', { vehicle: vehicle.name }),
-      destination,
-    }
+    return diagnostic(t('oi.waiting', { vehicle: vehicle.name }))
   }
-  return {
-    category: active && ageSeconds >= STALL_WARN_SECONDS ? 'abnormal' : 'active',
-    ageSeconds,
-    stalled: active && ageSeconds >= STALL_WARN_SECONDS,
-    reason: `${vehicle.name} · ${vehicle.state}`,
-    destination,
-  }
+  return diagnostic(`${vehicle.name} · ${vehicle.state}`)
 }
 
 /** 调度内核自己生成的订单（空闲车自动停车 / 自动充电），不是人派的 */

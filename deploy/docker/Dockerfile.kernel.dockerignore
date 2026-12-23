@@ -1,0 +1,16 @@
+# The build context is the checkout. Only ship the extension and kernel inputs.
+**
+!deploy/docker/Dockerfile.kernel
+!deploy/docker/entrypoints/kernel.sh
+!deploy/docker/build/kernel-dist/lib/**
+deploy/docker/build/kernel-dist/lib/**/rcs-dispatch.jar
+!deploy/docker/build/kernel-dist/config/opentcs-kernel-defaults-baseline.properties
+!deploy/docker/build/kernel-dist/LICENSE*
+!deploy/docker/build/kernel-dist/NOTICE*
+!deploy/kernel/config/opentcs-kernel.properties
+!deploy/kernel/config/logging.config
+!deploy/kernel/seed/Demo-01.xml
+!deploy/kernel/seed/Empty.xml
+!deploy/kernel/seed/site-model.sed
+!kernel-extension/build.sh
+!kernel-extension/src/**

@@ -137,6 +137,8 @@ export interface OrderRow {
   kernel_state: string | null
   vehicle: string | null
   intended_vehicle: string | null
+  /** 订单在内核中缺失，但已有执行记录，需核实现场后人工确认。 */
+  execution_unconfirmed?: boolean
   destinations: OrderStop[]
   kind: 'manual' | 'auto'
   /** 内核自动停车/充电单被新任务抢占后置为已撤销 */

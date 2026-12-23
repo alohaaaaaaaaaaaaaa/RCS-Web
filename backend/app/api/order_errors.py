@@ -16,6 +16,9 @@ _STATE_CODES = {
 
 
 def order_fields(code: str, order: str | None, state: str | None = None) -> dict[str, Any]:
+    if code == "DISPATCH_GUARD_UNAVAILABLE":
+        # Existing ERP clients recognize this as a definite pre-submission rejection.
+        return {**order_fields("KERNEL_UNAVAILABLE", order), "reason": code}
     return {"code": code, "order": order, "state": state, "retryable": code in _RETRYABLE}
 
 

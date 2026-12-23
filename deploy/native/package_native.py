@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -15,6 +17,7 @@ FILES = (
     "THIRD_PARTY_NOTICES.md",
     "README.md",
     "README.en.md",
+    "kernel-extension/build.sh",
     "backend/pyproject.toml",
     "backend/uv.lock",
     "backend/.python-version",
@@ -42,6 +45,7 @@ FILES = (
     "deploy/kernel/seed/site-model.sed",
 )
 SOURCE_TREES = {
+    "kernel-extension/src": {".java", ".KernelInjectionModule"},
     "backend/app": {".py"},
     "backend/scripts": {".py"},
     "backend/alembic": {".py"},
@@ -56,6 +60,30 @@ def copy_file(src: Path, dest: Path, base: Path) -> None:
         raise ValueError(f"Expected a regular file inside {base}: {src}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest)
+    # Windows checkouts may have CRLF, but both native launchers run sh on Linux.
+    if src.suffix == ".sh":
+        dest.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
+
+
+def build_extension(stage: Path) -> None:
+    """Compile and test with the same JDK recipe used by the kernel container."""
+    command = [
+        "sh",
+        "kernel-extension/build.sh",
+        "kernel/lib",
+        "kernel-extension/packaged/rcs-dispatch.jar",
+    ]
+    if os.name == "nt":
+        # Match start.ps1. Use Linux Java and classpaths inside the staged package.
+        command = ["wsl.exe", "-d", "Ubuntu-24.04", "--cd", str(stage), "--", *command]
+    try:
+        subprocess.run(command, cwd=stage, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        host = " in WSL Ubuntu-24.04" if os.name == "nt" else ""
+        raise SystemExit(
+            f"Cannot build the dispatch extension. Check the logs and install "
+            f"JDK 21+ (java, javac and jar){host}."
+        ) from exc
 
 
 def assemble(stage: Path, kernel: Path | None) -> None:
@@ -73,7 +101,10 @@ def assemble(stage: Path, kernel: Path | None) -> None:
     if not (kernel / "lib").is_dir():
         raise ValueError("KernelDist must contain lib/")
     for src in (kernel / "lib").rglob("*.jar"):
+        if src.name.casefold() == "rcs-dispatch.jar":
+            continue
         copy_file(src, stage / "kernel" / src.relative_to(kernel), kernel)
+    build_extension(stage)
     # Do not ship a running kernel's data, certificate stores or credentials.
     for src in [
         kernel / "config/opentcs-kernel-defaults-baseline.properties",
@@ -95,7 +126,9 @@ def main() -> None:
     if version is None:
         metadata = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
         version = metadata.get("version")
-    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version):
+    if not isinstance(version, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._+-]*", version
+    ):
         parser.error("Invalid version")
     name = "rcs-web-" + version
     args.output.mkdir(parents=True, exist_ok=True)

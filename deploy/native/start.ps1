@@ -39,7 +39,14 @@ if ((-not $SkipKernel) -and ($env:MODE -ne "center")) {
         $kernelFlags += "$key=$value"
       }
     }
-    & wsl -d Ubuntu-24.04 -- env KERNEL_PORT=$KernelPort @kernelFlags sh $wslPath
+    $priorWSL = $env:WSLENV
+    try {
+      $env:WSLENV = (@($priorWSL, 'KERNEL_API_KEY/u', 'RCS_ADMISSION_PORT/u') |
+        Where-Object { $_ }) -join ':'
+      & wsl -d Ubuntu-24.04 -- env KERNEL_PORT=$KernelPort @kernelFlags sh $wslPath
+    } finally {
+      $env:WSLENV = $priorWSL
+    }
     if ($LASTEXITCODE -ne 0) { throw "kernel start failed" }
   }
 }

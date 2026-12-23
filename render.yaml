@@ -13,8 +13,9 @@ services:
     name: rcs-web-frontend
     runtime: image
     image:
-      url: ghcr.io/YOUR_USERNAME/rcs-web-web:latest
+      url: ghcr.io/YOUR_USERNAME/rcs-web/web:latest
     envVars:
+      # The nginx template expects the internal host:port from Render.
       - key: BACKEND_URL
         fromService:
           name: rcs-web-backend
@@ -25,13 +26,18 @@ services:
     name: rcs-web-backend
     runtime: image
     image:
-      url: ghcr.io/YOUR_USERNAME/rcs-web-backend:latest
+      url: ghcr.io/YOUR_USERNAME/rcs-web/backend:latest
     envVars:
       - key: DATABASE_URL
         fromDatabase:
           name: opentcs-db
           property: connectionString
-      - key: KERNEL_BASE_URL
+      - key: KERNEL_API_KEY
+        fromService:
+          name: rcs-web-kernel
+          type: pserv
+          envVarKey: KERNEL_API_KEY
+      - key: KERNEL_HOSTPORT
         fromService:
           name: rcs-web-kernel
           type: pserv
@@ -39,6 +45,8 @@ services:
       - key: MODE
         value: site
       - key: SECRET_KEY
+        generateValue: true
+      - key: BOOTSTRAP_TOKEN
         generateValue: true
       - key: AGENT_TOKEN
         generateValue: true
@@ -52,12 +60,16 @@ services:
     name: rcs-web-kernel
     runtime: image
     image:
-      url: ghcr.io/YOUR_USERNAME/rcs-web-kernel:latest
+      url: ghcr.io/YOUR_USERNAME/rcs-web/kernel:latest
     disk:
       name: kernel-data
       mountPath: /opt/opentcs-kernel/data
       sizeGB: 5
     envVars:
+      - key: KERNEL_API_KEY
+        generateValue: true
+      - key: RCS_ADMISSION_BIND
+        value: "0.0.0.0"
       - key: OPENTCS_KERNEL_BIND_PORT
         value: "55200"
 

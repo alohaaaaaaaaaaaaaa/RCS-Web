@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
+from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.kernel_client.http import KernelApiError
-from app.adapters.persistence.models import OrderLedger, Site
+from app.adapters.persistence.models import OrderLedger, Site, ensure_sqlite_order_columns
 from app.application.orders.service import OrderLedgerService
 from tests.fakes import FakeKernel as SimKernel
 
@@ -48,6 +50,41 @@ async def setup(session: AsyncSession) -> Site:
     session.add(site)
     await session.commit()
     return site
+
+
+def test_sqlite_order_upgrade_preserves_old_rows_and_is_repeatable():
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE order_ledger (kernel_name TEXT, requested_vehicle TEXT)"))
+        conn.execute(text("INSERT INTO order_ledger VALUES ('original', 'V1')"))
+        ensure_sqlite_order_columns(conn)
+        ensure_sqlite_order_columns(conn)
+        assert conn.execute(text(
+            "SELECT kernel_name, requested_vehicle, processing_vehicle, execution_seen_at "
+            "FROM order_ledger"
+        )).one() == ("original", "V1", None, None)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("requested", [None, "", "V1", "V2"])
+async def test_manual_replay_preserves_explicit_and_legacy_choices(session, requested):
+    site = await setup(session)
+    kernel = FakeKernel()
+    kernel.vehicles.append({**kernel.vehicles[0], "name": "V2"})
+    svc = OrderLedgerService(session, kernel)
+    original = {"destinations": [{"locationName": "L"}], "properties": {"ref": "A7"}}
+    row, _ = await svc.record_order(
+        site.id, "queued", {**original, "intendedVehicle": "V1"},
+        requested_vehicle=requested,
+    )
+    result = await svc.apply_reconcile(site.id, only_orders={"queued"})
+    assert result["replayed_count"] == 1
+    payload = kernel.created[0][1]
+    assert row.requested_vehicle == requested and row.processing_vehicle is None
+    expected = dict(original)
+    if requested != "":
+        expected["intendedVehicle"] = requested or "V1"
+    assert payload == row.payload == expected
 
 
 async def test_record_and_sync(session):

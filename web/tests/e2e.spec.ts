@@ -20,8 +20,18 @@ test('全流程：登录→监控→下单→编辑器→用户→运维', async
   const response = await createdOrder
   expect(response.ok()).toBeTruthy()
   expect(response.request().postDataJSON().idempotency_key).toBeTruthy()
-  expect((await response.json()).name).toBeTruthy()
-  await expect(page.getByText(/已下发/).first()).toBeVisible({ timeout: 20_000 })
+  const order = await response.json()
+  expect(order.name).toBeTruthy()
+  expect(order.intendedVehicle).toBeNull()
+  await expect(page.getByText(/已提交「/).first()).toBeVisible({ timeout: 20_000 })
+
+  // 等待实际派车，避免只验证了提交成功，漏掉车辆一直无法接单的情况。
+  await expect.poll(async () => {
+    const detail = await page.request.get(`/api/orders/${encodeURIComponent(order.name)}/detail`)
+    expect(detail.ok()).toBeTruthy()
+    const row = await detail.json()
+    return ['BEING_PROCESSED', 'FINISHED'].includes(row.kernel_state) ? row.vehicle : null
+  }, { timeout: 30_000 }).toMatch(/^AGV-/)
 
   // 3) 地图编辑：新建地图（载入内核模型）
   await page.locator('.n-menu-item-content', { hasText: '地图编辑' }).first().click()

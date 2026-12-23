@@ -69,6 +69,7 @@ compose config --quiet
 compose pull --policy missing db minio mqtt
 compose build backend web kernel vda-sim
 policy=never
+RCS_DISPATCH_TEST_IMAGE="$project/kernel:local" bash scripts/test_dispatch_kernel.sh
 
 # Create fresh Compose-owned volumes. MinIO must initialize its own metadata before the assets are added.
 compose create --no-build --pull never db minio kernel mqtt

@@ -13,6 +13,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    Connection,
     DateTime,
     ForeignKey,
     Identity,
@@ -22,6 +23,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    inspect,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -33,6 +35,18 @@ _IDENTITY_TYPE = BigInteger().with_variant(Integer(), "sqlite")
 
 class Base(DeclarativeBase):
     pass
+
+
+def ensure_sqlite_order_columns(conn: Connection) -> None:
+    """SQLite uses create_all instead of Alembic, which leaves old columns unchanged."""
+    if conn.dialect.name != "sqlite":
+        return
+    existing = {column["name"] for column in inspect(conn).get_columns("order_ledger")}
+    for column in ("requested_vehicle", "processing_vehicle"):
+        if column not in existing:
+            conn.exec_driver_sql(f"ALTER TABLE order_ledger ADD COLUMN {column} VARCHAR")
+    if "execution_seen_at" not in existing:
+        conn.exec_driver_sql("ALTER TABLE order_ledger ADD COLUMN execution_seen_at DATETIME")
 
 
 def uuid_pk() -> Mapped[uuid.UUID]:
@@ -241,6 +255,10 @@ class OrderLedger(Base):
     kernel_name: Mapped[str] = mapped_column(Text, unique=True)
     # 空串代表自动选车，NULL 代表迁移前的老记录。
     requested_vehicle: Mapped[str | None] = mapped_column(String, nullable=True)
+    # 内核确认的实际执行车辆，不能用请求或预选车辆推断。
+    processing_vehicle: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Even a status-only execution snapshot rules out replay after a restart.
+    execution_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 幂等键（ADR-015）：site 内唯一，可空；重复请求返回同一订单
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     kind: Mapped[str] = mapped_column(Text, default="transport")  # transport|sequence

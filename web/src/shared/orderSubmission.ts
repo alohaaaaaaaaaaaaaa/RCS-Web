@@ -8,7 +8,9 @@ import { HttpError, request } from './http'
 export interface CreatedOrder {
   id: string
   name: string
-  intendedVehicle?: string
+  state: string
+  intendedVehicle?: string | null
+  processingVehicle?: string | null
   reused?: boolean
   dispatch_pending?: boolean
 }
@@ -57,7 +59,11 @@ export async function submitOrder(
 }
 
 function isRejected(error: unknown): boolean {
-  return error instanceof HttpError && ['FAILED', 'WITHDRAWN'].includes(error.headers.get('X-Order-State') ?? '')
+  return error instanceof HttpError && ['FAILED', 'WITHDRAWN'].includes(orderState(error))
+}
+
+function orderState(error: HttpError): string {
+  return error.headers.get('X-Order-State') || error.state || ''
 }
 
 function forgetAttempt(signature: string) {
@@ -65,20 +71,30 @@ function forgetAttempt(signature: string) {
   try { sessionStorage.removeItem(signature) } catch { /* 使用内存 */ }
 }
 
-export function orderNotice(order: CreatedOrder): string {
+/** 指定的车辆可能还在执行上一单。只有内核确认接单后才能显示实际执行车辆。 */
+export function orderNotice(order: CreatedOrder, subject: string): { type: 'success' | 'warning'; text: string } {
   const { t } = useI18n()
-  if (order.dispatch_pending) return t('orders.dispatchPending', { name: order.name })
-  if (order.reused) return t('orders.alreadyCreated', { name: order.name })
-  return ''
+  if (order.reused) return { type: 'warning', text: t('orders.alreadyCreated', { name: order.name }) }
+  let status: string
+  if (order.state === 'FINISHED') status = t('order.state.FINISHED')
+  else if (order.processingVehicle) status = t('orders.assigned', { vehicle: order.processingVehicle })
+  else if (order.state === 'DISPATCHED' || order.state === 'BEING_PROCESSED') status = t('order.state.BEING_PROCESSED')
+  else if (order.dispatch_pending) return { type: 'warning', text: t('orders.dispatchPending', { name: order.name }) }
+  else if (order.intendedVehicle) status = t('orders.waitingFor', { vehicle: order.intendedVehicle })
+  else status = t('orders.waitingVehicle')
+  return { type: 'success', text: `${subject} · ${status}` }
 }
 
 export function orderFailure(e: unknown): string {
   const { t } = useI18n()
   const err = friendlyError(e)
   // 没收到明确的拒绝时，不能断言车辆没有执行。
-  if (e instanceof HttpError && e.headers.get('X-Order-State') === 'WITHDRAWING') return t('orders.withdrawHint')
+  if (e instanceof HttpError && orderState(e) === 'WITHDRAWING') return t('orders.withdrawHint')
+  if (e instanceof HttpError && e.status === 503 && e.code === 'KERNEL_UNAVAILABLE' && !orderState(e)) {
+    return t('orders.guardUnavailable')
+  }
   if (isRejected(e)) return t('orders.taskSendFailed', { err })
-  if (e instanceof HttpError && e.status < 500 && e.headers.get('X-Order-State') !== 'RECONCILING') {
+  if (e instanceof HttpError && e.status < 500 && orderState(e) !== 'RECONCILING') {
     return t('orders.taskSendFailed', { err })
   }
   return t('orders.uncertain', { err })

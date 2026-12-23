@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,6 +30,7 @@ class Settings(BaseSettings):
     # kernel（site 模式必配）
     kernel_base_url: str = "http://localhost:55200/v1"
     kernel_api_key: str = ""
+    rcs_admission_port: int = Field(default=55201, ge=1, le=65535)
 
     # VDA5050：后端以只读 MQTT 客户端旁听车辆上报，用于发现待接入的车
     vda_mqtt_host: str = "mqtt"

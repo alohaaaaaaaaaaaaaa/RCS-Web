@@ -99,17 +99,138 @@ async def test_lost_create_response_recovered_by_name(orders):
     client, kernel, _ = orders
 
     async def post(name, payload):
-        kernel.orders[name] = {"name": name, "state": "BEING_PROCESSED"}
+        kernel.orders[name] = {
+            "name": name, "state": "BEING_PROCESSED", "processingVehicle": "V1",
+        }
         raise TimeoutError()
 
     kernel.create_transport_order = AsyncMock(side_effect=post)
     r = await client.post("/orders", json=BODY)
     assert r.status_code == 200, r.text
     assert r.json()["state"] == "DISPATCHED"
+    assert r.json()["intendedVehicle"] is None and r.json()["processingVehicle"] == "V1"
     kernel.vehicles.clear()
     retry = await client.post("/orders", json={**BODY, "name": "other-name"})
     assert retry.json()["reused"] and retry.json()["name"] == "T-1"
     kernel.create_transport_order.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "source", ["create", "retry", "snapshot", "detail", "history", "reconcile"]
+)
+async def test_processing_vehicle_survives_kernel_cleanup(orders, source):
+    client, kernel, sessions = orders
+    receipt = {"name": "T-1", "state": "BEING_PROCESSED", "processingVehicle": "Truck-42"}
+    if source == "create":
+        kernel.create_transport_order = AsyncMock(return_value=receipt)
+    created = (await client.post("/orders", json=BODY)).json()
+    assert created["intendedVehicle"] is None
+    assert created["processingVehicle"] == ("Truck-42" if source == "create" else None)
+    kernel.orders["T-1"] = receipt
+    if source == "retry":
+        reused = (await client.post("/orders", json=BODY)).json()
+        assert reused["reused"] and reused["processingVehicle"] == "Truck-42"
+        assert reused["intendedVehicle"] is None
+    elif source == "reconcile":
+        assert (await client.post("/orders/reconcile")).status_code == 200
+    elif source != "create":
+        path = {"snapshot": "", "detail": "/T-1/detail", "history": "/list"}[source]
+        assert (await client.get("/orders" + path)).status_code == 200
+
+    async with sessions() as session:
+        row = await session.scalar(select(OrderLedger))
+        assert row.processing_vehicle == "Truck-42" and row.requested_vehicle == ""
+        assert "intendedVehicle" not in row.payload
+        await handle_order_event(session, {"name": "T-1", "state": "FINISHED"})
+    kernel.orders.clear()
+    detail = (await client.get("/orders/T-1/detail")).json()
+    assert detail["vehicle"] == "Truck-42" and detail["intended_vehicle"] is None
+    matches = (await client.get("/orders/list?q=truck-42")).json()["items"]
+    assert [item["name"] for item in matches] == ["T-1"]
+
+
+@pytest.mark.parametrize("assigned,via_sse", [(None, False), (None, True), ("V1", True)])
+async def test_lost_executing_order_needs_manual_evidence_not_replay(orders, assigned, via_sse):
+    client, kernel, sessions = orders
+    await client.post("/orders", json=BODY)
+    receipt = {"name": "T-1", "state": "BEING_PROCESSED", "processingVehicle": assigned}
+    if via_sse:
+        async with sessions() as session:
+            await handle_order_event(session, receipt)
+    else:
+        kernel.orders["T-1"] = receipt
+        assert (await client.get("/orders")).status_code == 200
+    kernel.orders.clear()
+    vehicle = kernel.vehicles[0]
+    kernel.vehicles.append({**vehicle, "name": "V2"})
+    vehicle.update(state="EXECUTING", transportOrder="T-1", paused=True, driving=True)
+    diff = (await client.post("/orders/reconcile")).json()["diffs"][0]
+    assert diff["action"] == "verify" and diff["issue"] == "execution_unconfirmed"
+    detail = (await client.get("/orders/T-1/detail")).json()
+    assert detail["execution_unconfirmed"] and detail["state"] == "LOST"
+    assert detail["vehicle"] == assigned
+    targets = {"orders": ["T-1"]}
+    confirm = "/orders/T-1/confirm-result"
+    evidence = {"state": "FINISHED", "reason": "已核实货物完成交接"}
+    for attached in ("T-1", None):
+        vehicle["transportOrder"] = attached
+        assert (await client.post(confirm, json=evidence)).status_code == 409
+        assert not (await client.post("/orders/reconcile/discard", json=targets)).json()["closed"]
+        assert not (await client.post("/orders/reconcile/apply", json=targets)).json()[
+            "replayed_count"
+        ]
+        assert not kernel.orders
+    vehicle.update(state="IDLE", driving=False)
+    assert (await client.post(confirm, json=evidence)).json()["state"] == "FINISHED"
+    async with sessions() as session:
+        audit = await session.scalar(select(AuditLog).where(
+            AuditLog.action == "order.result_confirmed"
+        ))
+        assert audit.before["state"] == ("DISPATCHED" if via_sse else "CREATED")
+        assert audit.reason == evidence["reason"]
+
+
+async def test_unknown_vehicle_does_not_bypass_recovery_checks(orders):
+    client, kernel, _ = orders
+    await client.post("/orders", json=BODY)
+    kernel.orders.clear()
+    vehicle = kernel.vehicles[0]
+    target = {"orders": ["T-1"]}
+    for fleet in (
+        [], [{**vehicle, "driving": True}], [{**vehicle, "state": "UNKNOWN"}],
+        [{**vehicle, "state": "EXECUTING"}, {**vehicle, "name": "V2"}],
+    ):
+        kernel.vehicles = fleet
+        reply = (await client.post("/orders/reconcile/apply", json=target)).json()
+        assert reply["failed_count"] == 1 and not kernel.orders
+        assert (await client.post("/orders/reconcile/discard", json=target)).status_code == 409
+    kernel.vehicles = [vehicle]
+    assert (await client.post("/orders/reconcile/apply", json=target)).json()["replayed_count"] == 1
+    assert "intendedVehicle" not in kernel.orders["T-1"]["payload"]
+
+
+async def test_pending_withdrawal_uses_actual_vehicle_and_vda_standstill(orders, monkeypatch):
+    client, kernel, _ = orders
+    await client.post("/orders", json=BODY)
+    kernel.orders["T-1"].update(state="BEING_PROCESSED", processingVehicle="V1")
+    kernel.withdraw_order = AsyncMock()
+    assert (await client.post("/orders/T-1/withdraw")).json()["pending"]
+    kernel.orders.clear()
+    path = "/orders/T-1/confirm-result"
+    body = {"state": "WITHDRAWN", "reason": "已核实任务中止"}
+    kernel.vehicles[0].update(state="EXECUTING", driving=True)
+    assert (await client.post(path, json=body)).status_code == 409
+    kernel.vehicles[0].update(state="IDLE", driving=False)
+    kernel.model = minimal_payload()
+    kernel.model["vehicles"][0]["properties"] = {
+        "vda5050:manufacturer": "Maker", "vda5050:serialNumber": "SN",
+    }
+    discovery = Mock()
+    monkeypatch.setattr("app.application.orders.service.get_discovery", lambda: discovery)
+    discovery.confirmed_standstill.return_value = "B"
+    assert (await client.post(path, json=body)).status_code == 409
+    discovery.confirmed_standstill.return_value = "A"
+    assert (await client.post(path, json=body)).json()["state"] == "WITHDRAWN"
 
 
 async def test_unknown_submission_not_replayed_or_discarded(orders):
@@ -264,9 +385,11 @@ async def test_completed_during_submit_survives_late_rejection(orders):
 async def test_idempotency_includes_operation_and_original_vehicle_choice(orders):
     client, kernel, _ = orders
     original = (await client.post("/orders", json=BODY)).json()
+    assert original["intendedVehicle"] is None
+    kernel.orders["T-1"].update(state="BEING_PROCESSED", processingVehicle="V1")
     assert (await client.post("/orders", json=BODY)).json()["reused"]
     for override in (
-        {"intendedVehicle": original["intendedVehicle"]},
+        {"intendedVehicle": "V1"},
         {"destinations": [{"locationName": "L1", "operation": "Unload cargo"}]},
         {"destinations": DESTS + [{"locationName": "L2", "operation": "NOP"}]},
     ):
@@ -622,7 +745,9 @@ async def test_automatic_dispatch_skips_unconfirmed_and_faulted_vehicles(orders)
     ]
     kernel.orders["finished"] = {"name": "finished", "state": "FINISHED"}
     r = await client.post("/orders", json=BODY)
-    assert r.json()["intendedVehicle"] == "e"
+    assert r.status_code == 200 and r.json()["intendedVehicle"] is None
+    assert "intendedVehicle" not in kernel.orders[BODY["name"]]["payload"]
+    assert {name for name, *_ in kernel.route_queries} == {"e"}
     for name in "abcd":
         batch = await client.post("/orders/batch", json={
             "orders": [{"destinations": DESTS, "intendedVehicle": name}],
@@ -638,7 +763,13 @@ async def test_discard_cannot_close_an_order_still_on_a_vehicle(orders):
     kernel.vehicles[0]["transportOrder"] = BODY["name"]
     response = await client.post("/orders/reconcile/discard", json={"orders": [BODY["name"]]})
     assert response.status_code == 409
-    assert (await client.get("/orders/list")).json()["items"][0]["state"] == "LOST"
+    item = (await client.get("/orders/list")).json()["items"][0]
+    assert item["state"] == "LOST" and item["vehicle"] == "V1"
+    assert item["execution_unconfirmed"]
+    # The vehicle clearing this order later cannot turn it back into a queued order.
+    kernel.vehicles[0]["transportOrder"] = None
+    replay = await client.post("/orders/reconcile/apply", json={"orders": ["T-1"]})
+    assert not replay.json()["replayed_count"] and not kernel.orders
 
 
 async def test_kernel_outage_before_reservation_can_retry_the_same_request(orders):

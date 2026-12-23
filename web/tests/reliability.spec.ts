@@ -337,6 +337,84 @@ test('窄屏派车：改变搜索、无匹配与取消使旧目标失效，键�
   await expect.poll(() => sent).toEqual(['Goods out 02'])
 })
 
+for (const explicit of [false, true]) {
+  test(`${explicit ? '指定忙车' : '自动选车'}排队时不误报已接单或执行滞留，接单后显示实际车辆`, async ({ page }) => {
+    await page.clock.install()
+    const order = {
+      name: 'Order-queued', state: 'DISPATCHABLE', processingVehicle: null as string | null,
+      intendedVehicle: explicit ? vehicle.name : null, creationTime: new Date(Date.now() - 120_000).toISOString(),
+      driveOrders: [{ destination: { destination: 'Goods out 01', operation: 'NOP' } }],
+      history: { entries: [] as { eventCode: string; timestamp: string }[] },
+    }
+    let submitted = false
+    await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({ json: [
+      { ...vehicle, state: 'EXECUTING', procState: 'PROCESSING_ORDER', transportOrder: 'Previous' },
+    ] }))
+    await page.route('**/api/kernel/v1/transportOrders', (route) => route.fulfill({ json: submitted ? [order] : [] }))
+    await page.route('**/api/orders', (route) => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      expect(route.request().postDataJSON().intendedVehicle).toBe(explicit ? vehicle.name : undefined)
+      submitted = true
+      return route.fulfill({ json: { ...order, id: '1', state: 'CREATED' } })
+    })
+    await page.goto('/monitor')
+    await expect(page.locator('.conn')).toHaveText('实时')
+    await selectDestination(page, 'Goods out 01')
+    if (explicit) {
+      await page.locator('.dispatch .veh').click()
+      await page.locator('.veh-menu .m-item', { hasText: vehicle.name }).click()
+    }
+    await page.locator('.go').click()
+    await expect(page.locator('.n-message')).toContainText(explicit ? '等待 AGV-01 接单' : '等待派车')
+    const card = page.locator('.ocard')
+    await expect(card.locator('.tag')).toHaveText('排队中')
+    await expect(card.locator('.o-veh')).toHaveText(explicit ? '指定 AGV-01' : '等待派车')
+    await expect(card.locator('.o-age')).toBeVisible()
+    await expect(card.locator('.o-age.warn')).toHaveCount(0)
+    // 暂停 REST 校正，确保车辆名称来自 SSE 对象引用。
+    await page.clock.pauseAt(new Date(Date.now() + 1000))
+    order.processingVehicle = vehicle.name
+    order.state = 'BEING_PROCESSED'
+    order.history.entries.push({ eventCode: 'tcs:history:orderAssignedToVehicle', timestamp: new Date().toISOString() })
+    await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('vehicle-test', { detail })),
+      JSON.stringify({ currentObjectState: { ...vehicle, procState: 'PROCESSING_ORDER', transportOrder: order.name } }))
+    await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('order-test', { detail })),
+      JSON.stringify({ currentObjectState: {
+        ...order, processingVehicle: { name: vehicle.name }, intendedVehicle: explicit ? { name: vehicle.name } : null,
+      } }))
+    await expect(card.locator('.tag')).toHaveText('执行中')
+    await expect(card.locator('.o-veh')).toHaveText(vehicle.name)
+    await expect(card.locator('.o-age.warn')).toHaveCount(0)
+    // 执行阶段一直停在原地，超过阈值时仍应显示滞留。
+    await page.clock.fastForward(65_000)
+    await page.clock.resume()
+    await page.locator('.filters .alert').click()
+    await expect(card.locator('.o-age.warn')).toBeVisible()
+  })
+}
+
+test('调度检查明确拒绝下单时保留目标，成功后以实际执行车辆为准', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('rcs_locale', 'en'))
+  let attempts = 0
+  await page.route('**/api/orders', (route) => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    if (++attempts === 1) return route.fulfill({
+      status: 503, json: { code: 'KERNEL_UNAVAILABLE', state: null, detail: '暂不可用', retryable: true },
+    })
+    return route.fulfill({ json: {
+      id: '1', name: 'Order-1', state: 'DISPATCHED', processingVehicle: vehicle.name, intendedVehicle: null,
+    } })
+  })
+  await page.goto('/monitor')
+  await expect(page.locator('.conn')).toHaveText('Live')
+  await selectDestination(page, 'Goods out 01')
+  await page.locator('.go').click()
+  await expect(page.getByText(/The order was not submitted/)).toBeVisible()
+  await expect(page.locator('.dispatch .chosen')).toHaveText('Goods out 01')
+  await page.locator('.go').click()
+  await expect(page.getByText(/Assigned to AGV-01/)).toBeVisible()
+})
+
 test('首次快照失败后重试，断线重连先补快照再派车，保留同步期间的车辆增量', async ({ page }) => {
   let attempts = 0
   let finish!: () => void
@@ -868,6 +946,54 @@ const orderRow = {
   name: 'Order-1', state: 'DISPATCHED', vehicle: vehicle.name, kind: 'manual',
   destinations: [{ location: 'Goods out 01', operation: 'NOP' }], created_at: '2026-12-20T20:00:00+08:00',
 }
+
+test('常用任务进入排队后，打开的详情随订单列表更新执行车辆', async ({ page }) => {
+  await page.clock.install()
+  const row = { ...orderRow, vehicle: null as string | null, state: 'DISPATCHABLE', intended_vehicle: null }
+  let submitted = false
+  await page.route('**/api/order-templates', (route) => route.fulfill({ json: [{
+    id: 'temp-1', name: '补货', payload: { destinations: [{ locationName: 'Goods out 01', operation: 'NOP' }] },
+  }] }))
+  await page.route('**/api/orders', (route) => {
+    submitted = true
+    return route.fulfill({ json: { name: row.name, id: '1', state: 'CREATED', intendedVehicle: null } })
+  })
+  await page.route('**/api/orders/list?**', (route) =>
+    route.fulfill({ json: { items: submitted ? [row] : [], counts: {}, more: false } }))
+  await page.route('**/api/orders/Order-1/detail', (route) =>
+    route.fulfill({ json: { ...row, in_kernel: true, events: [] } }))
+  await page.goto('/orders')
+  await page.getByRole('button', { name: '下发', exact: true }).click()
+  await expect(page.getByText('已提交「补货」 · 等待派车')).toBeVisible()
+  await page.locator('.trow').click()
+  await expect(page.locator('.dd-veh')).toHaveText('等待派车')
+  row.vehicle = 'AGV-02'
+  row.state = 'DISPATCHED'
+  await page.clock.fastForward(5500)
+  await expect(page.locator('.c-veh')).toHaveText('AGV-02')
+  await expect(page.locator('.dd-veh')).toHaveText('AGV-02')
+  await expect(page.locator('.d-state')).toHaveText('执行中')
+})
+
+test('执行后内核丢单须核实，保留执行车号，未执行的丢单不能直接核销', async ({ page }) => {
+  const row = { ...orderRow, state: 'LOST', execution_unconfirmed: true, intended_vehicle: null }
+  await page.route('**/api/orders/list?**', (route) =>
+    route.fulfill({ json: { items: [row], counts: {}, more: false } }))
+  await page.route('**/api/orders/reconcile', (route) => route.fulfill({ json: {
+    diffs: [{ order: row.name, issue: 'execution_unconfirmed', action: 'verify' }],
+  } }))
+  await page.route('**/api/orders/Order-1/detail', (route) =>
+    route.fulfill({ json: { ...row, in_kernel: false, events: [] } }))
+  await page.goto('/orders')
+  await page.locator('.verify-list button').click()
+  await expect(page.locator('.dd-veh')).toHaveText(vehicle.name)
+  await expect(page.locator('.confirm-result')).toBeVisible()
+  await expect(page.getByRole('button', { name: '重新下发' })).toHaveCount(0)
+  row.execution_unconfirmed = false
+  await page.locator('.trow').click()
+  await expect(page.locator('.detail .recover')).toBeVisible()
+  await expect(page.locator('.confirm-result')).toHaveCount(0)
+})
 
 test('撤单待确认须核对实物并填写依据才能核销，内核仍有订单时无核销入口', async ({ page }) => {
   let state = orderRow.state

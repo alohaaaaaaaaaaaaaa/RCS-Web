@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import uuid
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select
@@ -464,14 +465,21 @@ async def test_publish_rejects_incomplete_map(session):
         await svc.create_job(v.id, requested_by=user.id)
 
 
-async def test_publish_keeps_kernel_vehicles_ignoring_map(session) -> None:
+async def test_publish_keeps_kernel_vehicles_ignoring_map(session, monkeypatch) -> None:
     """车辆不归地图管：地图里没有车 / 车不一样，发布后内核里的车辆定义保持不变。"""
     fake = FakeKernel()
+    discovery = Mock()
+    discovery.confirmed_pause.return_value = "A"
+    discovery.confirmed_standstill.return_value = "A"
+    monkeypatch.setattr("app.application.fleet.model_state.get_discovery", lambda: discovery)
     vda_vehicle = {
         "name": "V1",
         "maxVelocity": 1500,
         "maxReverseVelocity": 0,
-        "properties": [{"name": "vda5050:serialNumber", "value": "SN-1"}],
+        "properties": [
+            {"name": "vda5050:manufacturer", "value": "acme"},
+            {"name": "vda5050:serialNumber", "value": "SN-1"},
+        ],
     }
     fake.model = {**payload(), "vehicles": [vda_vehicle]}
     m = await setup_map(session)
@@ -485,6 +493,7 @@ async def test_publish_keeps_kernel_vehicles_ignoring_map(session) -> None:
     assert [x["name"] for x in fake.model["vehicles"]] == ["V1"]
     assert fake.model["vehicles"][0]["properties"] == vda_vehicle["properties"]
     assert fake.model["vehicles"][0]["maxVelocity"] == 1500
+    assert discovery.confirmed_pause.call_args.args[0].key == "uagv/v2/acme/SN-1"
 
 
 async def test_first_publish_uses_map_vehicles_when_kernel_has_none(session) -> None:

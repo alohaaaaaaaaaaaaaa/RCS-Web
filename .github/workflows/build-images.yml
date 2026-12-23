@@ -67,7 +67,7 @@ jobs:
       - name: 构建并推送 kernel
         uses: docker/build-push-action@v6
         with:
-          context: deploy/docker
+          context: .
           file: deploy/docker/Dockerfile.kernel
           push: true
           labels: |

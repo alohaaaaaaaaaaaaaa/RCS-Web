@@ -11,7 +11,7 @@ import { friendlyError } from '../shared/errors'
 import { orderFailure, orderNotice } from '../shared/orderSubmission'
 import { dispatchableLocations, type LocationTypeLike } from '../shared/plantModel'
 import { operationLabel } from '../shared/vehicleStatus'
-import { autoOrderLabel, withdrawalNotice } from '../shared/orderInsights'
+import { autoOrderLabel, isQueuedOrder, orderVehicleLabel, withdrawalNotice } from '../shared/orderInsights'
 import TaskEditor, { type TaskStop } from './TaskEditor.vue'
 import { useI18n } from '../i18n'
 
@@ -144,7 +144,8 @@ const confirmedState = ref<'' | 'WITHDRAWN' | 'FINISHED'>('')
 const reason = ref('')
 const confirming = ref(false)
 const canConfirm = computed(() => detail.value?.in_kernel === false &&
-  ['RECONCILING', 'WITHDRAWING'].includes(detail.value.state) && !detailLoading.value)
+  (['RECONCILING', 'WITHDRAWING'].includes(detail.value.state) ||
+    (detail.value.state === 'LOST' && detail.value.execution_unconfirmed)) && !detailLoading.value)
 
 function closeDetail() {
   detailRequest?.abort()
@@ -152,23 +153,27 @@ function closeDetail() {
   confirmedState.value = ''
   reason.value = ''
 }
-async function openDetail(row: OrderRow | string) {
+async function openDetail(row: OrderRow | string, background = false) {
+  if (background && detailRequest) return
   const name = typeof row === 'string' ? row : row.name
   if (detail.value?.name !== name) closeDetail()
   detailRequest?.abort()
   detailRequest = new AbortController()
   const { signal } = detailRequest
-  detailLoading.value = true
+  detailLoading.value = !background
   try {
     const data = await bff.orderDetail(name, signal)
     if (!signal.aborted) detail.value = data
   } catch (e) {
-    if (!signal.aborted) {
+    if (!signal.aborted && !background) {
       detail.value = null
       message.error(tr('orders.detailFail', { err: friendlyError(e) }))
     }
   } finally {
-    if (!signal.aborted) detailLoading.value = false
+    if (detailRequest?.signal === signal) {
+      detailRequest = undefined
+      detailLoading.value = false
+    }
   }
 }
 
@@ -273,9 +278,8 @@ async function runTask(t: SavedTask) {
   busy.value = true
   try {
     const o = await bff.createTask(t.stops, t.vehicle)
-    const notice = orderNotice(o)
-    if (notice) message.warning(notice)
-    else message.success(tr('orders.taskSent', { name: t.name }))
+    const notice = orderNotice(o, tr('orders.taskSubmitted', { name: t.name }))
+    message[notice.type](notice.text)
     filter.value = 'all'
     await loadOrders()
     highlight(o.name)
@@ -331,9 +335,8 @@ async function onDispatch(stops: TaskStop[], vehicle: string, saveAs: string | n
     }
     const o = await bff.createTask(stops, vehicle || undefined)
     storedTemplate = ''
-    const notice = orderNotice(o)
-    if (notice) message.warning(notice)
-    else message.success(saveAs ? tr('orders.taskSavedAndSent', { name: saveAs }) : tr('orders.taskSentShort'))
+    const notice = orderNotice(o, saveAs ? tr('orders.taskSavedAndSubmitted', { name: saveAs }) : tr('orders.taskSubmittedShort'))
+    message[notice.type](notice.text)
     editorOpen.value = false
     filter.value = 'all'
     await Promise.all([loadOrders(), saveAs ? loadTasks() : Promise.resolve()])
@@ -364,7 +367,7 @@ async function checkLost() {
     if (signal.aborted) return
     checkFailed.value = false
     const verify = new Set(r.diffs
-      .filter((d) => d.action === 'verify' || ['submission_unconfirmed', 'withdrawal_unconfirmed', 'terminal_conflict'].includes(d.issue))
+      .filter((d) => d.action === 'verify' || ['submission_unconfirmed', 'withdrawal_unconfirmed', 'execution_unconfirmed', 'terminal_conflict'].includes(d.issue))
       .map((d) => d.order))
     unconfirmed.value = [...verify]
     lost.value = r.diffs.filter((d) => d.issue === 'ledger_open_kernel_missing' && !verify.has(d.order)).map((d) => d.order)
@@ -437,9 +440,10 @@ onMounted(async () => {
     now.value = Date.now()
     if (!loading.value && !loadingMore.value && !query.value && (rows.value.some(isActive) || lost.value.length || unconfirmed.value.length)) {
       void refreshAll()
-      if (detail.value?.state === 'WITHDRAWING' && !detailLoading.value && !confirming.value && !reason.value && !confirmedState.value) {
-        void openDetail(detail.value)
-      }
+    }
+    if (detail.value && (isQueuedOrder(detail.value.state) || detail.value.state === 'WITHDRAWING') &&
+        !detailLoading.value && !confirming.value && !reason.value && !confirmedState.value) {
+      void openDetail(detail.value, true)
     }
   }, 5000)
 })
@@ -542,7 +546,7 @@ onBeforeUnmount(() => {
                     <span class="mono">{{ r.name }}</span>
                   </span>
                 </span>
-                <span class="c-veh">{{ r.vehicle ?? (isActive(r) ? tr('orders.waitingVehicle') : '—') }}</span>
+                <span class="c-veh" :title="r.vehicle || r.intended_vehicle || undefined">{{ orderVehicleLabel(r.state, r.vehicle, r.intended_vehicle) }}</span>
                 <span class="c-state"><span class="dot" :class="stateMeta(r.state).tone" />{{ stateMeta(r.state).label }}</span>
                 <span class="c-time" :title="fullTime(r.created_at)">{{ timeText(r.created_at) }}</span>
                 <ChevronRight class="c-go" :size="16" :stroke-width="1.75" />
@@ -580,7 +584,7 @@ onBeforeUnmount(() => {
             </ol>
 
             <dl class="kv-list">
-              <div><dt>{{ tr('orders.col.vehicle') }}</dt><dd class="dd-veh"><Truck :size="14" :stroke-width="1.75" />{{ detail.vehicle ?? tr('orders.unassigned') }}</dd></div>
+              <div><dt>{{ tr('orders.col.vehicle') }}</dt><dd class="dd-veh"><Truck :size="14" :stroke-width="1.75" />{{ orderVehicleLabel(detail.state, detail.vehicle, detail.intended_vehicle) }}</dd></div>
               <div><dt>{{ tr('orders.orderedBy') }}</dt><dd>{{ detail.kind === 'auto' ? tr('orders.autoCreated') : detail.created_by ?? '—' }}</dd></div>
               <div><dt>{{ tr('orders.col.created') }}</dt><dd>{{ fullTime(detail.created_at) }}</dd></div>
               <div v-if="detail.finished_at">

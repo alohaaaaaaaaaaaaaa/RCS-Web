@@ -31,10 +31,14 @@ class FakeKernel:
 
 
 def stale_order(name: str, state="BEING_PROCESSED", minutes_old=10) -> dict:
+    started = (datetime.now(UTC) - timedelta(minutes=minutes_old)).isoformat()
     return {
         "name": name,
         "state": state,
-        "creationTime": (datetime.now(UTC) - timedelta(minutes=minutes_old)).isoformat(),
+        "creationTime": started,
+        "history": {"entries": [
+            {"eventCode": "tcs:history:orderAssignedToVehicle", "timestamp": started}
+        ]},
     }
 
 
@@ -70,6 +74,49 @@ async def test_scan_flags_stalled(session: AsyncSession) -> None:
         await session.execute(select(AuditLog).where(AuditLog.action == "order.stalled"))
     ).scalars().all()
     assert len(rows) == 1 and rows[0].target_id == "O-STALL"
+
+
+@pytest.mark.parametrize("code", ["orderAssignedToVehicle", "orderFinishedDriveOrder"])
+async def test_recent_kernel_progress_prevents_auto_withdraw_after_a_long_queue(
+    session: AsyncSession, code: str,
+) -> None:
+    site = await setup(session)
+    await OrderLedgerService(session).record_order(site.id, "queued", {})
+    order = stale_order("queued", minutes_old=30)
+    entries = order["history"]["entries"]
+    now = datetime.now(UTC)
+    recent = {
+        "eventCode": f"tcs:history:{code}",
+        "timestamp": (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z"),
+    }
+    # Neither the order of entries nor unrelated or malformed events should matter.
+    entries[:0] = [
+        recent, None, {**recent, "timestamp": "invalid"},
+        {**recent, "eventCode": "tcs:history:orderDispatchingDeferred"},
+    ]
+    kernel = FakeKernel([order])
+    assert await scan_stalled_orders(session, kernel, 300, True) == []
+    assert not kernel.withdrawn
+    await assert_stalls(session, 0, [])
+    recent["timestamp"] = (now - timedelta(minutes=6)).isoformat()
+    assert await scan_stalled_orders(session, kernel, 300, True)
+    assert kernel.withdrawn == ["queued"]
+
+
+async def test_missing_assignment_history_starts_timer_only_once(session: AsyncSession) -> None:
+    site = await setup(session)
+    row, _ = await OrderLedgerService(session).record_order(site.id, "queued", {})
+    order = stale_order("queued", minutes_old=60)
+    order.pop("history")
+    order["processingVehicle"] = "V1"
+    kernel = FakeKernel([order])
+    assert await scan_stalled_orders(session, kernel, 300, True) == []
+    assert row.processing_vehicle == "V1" and row.execution_seen_at is not None
+    assert not kernel.withdrawn
+    row.execution_seen_at = datetime.now(UTC) - timedelta(minutes=6)
+    await session.commit()
+    assert await scan_stalled_orders(session, kernel, 300, True)
+    assert kernel.withdrawn == ["queued"]
 
 
 async def test_repeat_scans_preserve_ack_across_sessions(

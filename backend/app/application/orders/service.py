@@ -1,15 +1,7 @@
-"""订单账本服务（蓝图 §6.2）：kernel 不持久化订单，真相在此。
+"""订单账本记录下单意图和内核执行状态，处理幂等提交、事件同步和重启对账。
 
-M3 骨架：
-  - record_order：下单时写账本 + 事件
-  - sync_state：把 kernel 侧状态映射为账本状态，追加事件
-  - reconcile：kernel 重启后按对账矩阵处理（S4 结论）
-    * 已确认建单，账本未完成 & kernel 无 → 允许重放
-    * 建单结果待核实 & kernel 无 → 只提示核实，禁止重放
-    * 账本 FINISHED & kernel 在跑 → 撤回 kernel
-    * 账本未完成 & kernel 已终态 → 以 kernel 为准 + 告警事件
-    * 无账本 & kernel 有 → 异常记录
-"""
+内核丢单后，只有仍在等待分配且已核实现场的订单允许手动重放。
+已有执行迹象或建单结果不明的订单需要人工核实。"""
 
 from __future__ import annotations
 
@@ -17,7 +9,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -26,13 +18,16 @@ from sqlalchemy import JSON, ColumnElement, String, any_, false, func, literal, 
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.adapters.kernel_client.base import KernelGateway
 from app.adapters.kernel_client.http import KernelApiError
 from app.adapters.persistence.models import OrderEvent, OrderLedger
 from app.application.audit.service import AuditService
+from app.application.fleet.discovery import get_discovery
+from app.application.fleet.model_state import VdaRegistry, VehicleStateError
 from app.application.orders.notify import dispatch as dispatch_webhook
-from app.application.orders.selection import SelectionError, choose_vehicle
+from app.application.orders.preflight import PreflightError, validate_dispatch
 from app.core.model_lock import order_submission_lock
 
 logger = logging.getLogger("rcsweb.orders")
@@ -57,8 +52,7 @@ def _now_ms() -> int:
 def _same_intent(
     row: OrderLedger, destinations: list[dict[str, Any]], requested: str,
 ) -> None:
-    # Never compare a newly auto-selected vehicle with an old one. Before
-    # migration only the resolved vehicle was recorded, not the user's choice.
+    # 旧单只保存了下发车辆，无法区分用户指定和系统预选。
     if row.requested_vehicle is None:
         vehicle_matches = not requested or requested == row.payload.get("intendedVehicle")
     else:
@@ -68,7 +62,7 @@ def _same_intent(
 
 
 # kernel 状态 → 账本状态
-_KERNEL_TO_LEDGER = {
+KERNEL_TO_LEDGER = {
     "RAW": "CREATED",
     "ACTIVE": "CREATED",
     "DISPATCHABLE": "DISPATCHABLE",
@@ -80,6 +74,7 @@ _KERNEL_TO_LEDGER = {
 }
 
 _FINAL = ("FINISHED", "WITHDRAWN", "FAILED")
+_EXECUTED = ("BEING_PROCESSED", "TRAVELLING", "FINISHED")
 OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING", "WITHDRAWING")
 
 
@@ -91,7 +86,7 @@ def _withdrawal_unconfirmed(kernel_state: str | None) -> bool:
 
 def terminal_conflict(ledger_state: str, kernel_state: str | None) -> bool:
     """内核撤单后可能转 FAILED；其他不一致的终态都需要核实。"""
-    observed = _KERNEL_TO_LEDGER.get(kernel_state or "")
+    observed = KERNEL_TO_LEDGER.get(kernel_state or "")
     return (
         ledger_state in _FINAL and observed in _FINAL and observed != ledger_state
         and not (ledger_state == "WITHDRAWN" and observed == "FAILED")
@@ -101,6 +96,49 @@ def terminal_conflict(ledger_state: str, kernel_state: str | None) -> bool:
 class LedgerStatus(NamedTuple):
     id: uuid.UUID
     state: str
+    processing_vehicle: str | None
+    execution_seen_at: datetime | None
+
+
+def execution_observed(row: OrderLedger | LedgerStatus) -> bool:
+    return (
+        row.state == "DISPATCHED" or bool(row.processing_vehicle)
+        or row.execution_seen_at is not None
+    )
+
+
+def can_confirm_missing(row: OrderLedger) -> bool:
+    return row.state in ("RECONCILING", "WITHDRAWING") or (
+        row.state in OPEN_STATES and execution_observed(row)
+    )
+
+
+def processing_vehicle(order: dict[str, Any]) -> str | None:
+    """Only an actual kernel assignment is evidence of execution."""
+    vehicle = order.get("processingVehicle")
+    if isinstance(vehicle, dict):
+        vehicle = vehicle.get("name")
+    return vehicle if isinstance(vehicle, str) and vehicle.strip() else None
+
+
+def _remember_execution(
+    row: OrderLedger, vehicle: str | None, kernel_state: str | None = None,
+) -> bool:
+    if not vehicle and kernel_state not in _EXECUTED:
+        return False
+    learned = row.execution_seen_at is None
+    if learned:
+        row.execution_seen_at = datetime.now(UTC)
+    if not vehicle or row.processing_vehicle == vehicle:
+        return learned
+    if row.processing_vehicle:
+        logger.warning(
+            "conflicting processing vehicle for %s: recorded %s, received %s",
+            row.kernel_name, row.processing_vehicle, vehicle,
+        )
+        return learned
+    row.processing_vehicle = vehicle
+    return True
 
 
 def kernel_name_filter(session: AsyncSession, names: Collection[str]) -> ColumnElement[bool]:
@@ -135,10 +173,87 @@ class OrderLedgerService:
             raise RuntimeError("操作内核需要提供 KernelGateway")
         return self._client
 
+    async def remember_assignments(
+        self, site_id: uuid.UUID, orders: Iterable[dict[str, Any]],
+    ) -> None:
+        """Fill gaps from snapshots without changing order state or emitting extra events."""
+        assigned: dict[str, str] = {}
+        started: dict[str, str] = {}
+        for order in orders:
+            name = order.get("name")
+            if not name:
+                continue
+            if vehicle := processing_vehicle(order):
+                assigned[name] = vehicle
+            elif order.get("state") in _EXECUTED:
+                started[name] = order["state"]
+        if not (assigned or started):
+            return
+        # Serialize with SSE and replay. Only the first observation writes a row.
+        rows = (await self._session.scalars(
+            select(OrderLedger)
+            .options(load_only(
+                OrderLedger.kernel_name, OrderLedger.processing_vehicle,
+                OrderLedger.execution_seen_at,
+            ))
+            .where(
+                OrderLedger.site_id == site_id, OrderLedger.processing_vehicle.is_(None),
+                or_(
+                    kernel_name_filter(self._session, assigned.keys()),
+                    OrderLedger.execution_seen_at.is_(None)
+                    & kernel_name_filter(self._session, started.keys()),
+                ),
+            ).order_by(OrderLedger.id).with_for_update()
+        )).all()
+        if rows:
+            for row in rows:
+                _remember_execution(
+                    row, assigned.get(row.kernel_name), started.get(row.kernel_name)
+                )
+            await self._session.commit()
+
+    async def verify_order_detached(self, row: OrderLedger) -> None:
+        """A missing order alone does not prove that a vehicle has stopped."""
+        vehicles = await self._gateway.list_vehicles()
+        for attached in vehicles:
+            if attached.get("transportOrder") != row.kernel_name:
+                continue
+            # A vehicle may still report a missing order after a kernel restart.
+            # Preserve that evidence even when this recovery attempt is refused.
+            actual = attached.get("name")
+            name = actual if isinstance(actual, str) and actual.strip() else None
+            if _remember_execution(row, name, "BEING_PROCESSED"):
+                await self._session.commit()
+            raise VehicleStateError("车辆仍挂有该订单，请先核实现场")
+        fleet = {v["name"]: v for v in vehicles if v.get("name")}
+        if not fleet or len(fleet) != len(vehicles):
+            raise VehicleStateError("无法确认现场车辆清单")
+        model = await self._gateway.get_plant_model()
+        registry = VdaRegistry(model)
+        definitions = {v["name"]: v for v in model.get("vehicles") or [] if v.get("name")}
+        # If no assignment was captured, a disconnected event stream may have
+        # missed a dispatch. Check every possible vehicle, not an empty set.
+        known = row.processing_vehicle or row.payload.get("intendedVehicle")
+        if not known and "vehicles" in model and definitions.keys() != fleet.keys():
+            raise VehicleStateError("现场车辆清单与地图不一致")
+        for name in ([known] if known else fleet):
+            truck = fleet.get(name)
+            if (
+                not truck or truck.get("state") != "IDLE" or truck.get("transportOrder")
+                or truck.get("driving") or truck.get("procState") not in ("IDLE", None)
+            ):
+                raise VehicleStateError(f"尚未确认车辆 {name} 已空闲，请先核实现场")
+            binding = registry.binding(truck)
+            if binding:
+                discovery = get_discovery()
+                node = discovery.confirmed_standstill(binding, 0.0) if discovery else None
+                if not node or node != truck.get("currentPosition"):
+                    raise VehicleStateError(f"车辆 {name} 车端停稳或位置未确认")
+
     async def find_by_idempotency(
         self, site_id: uuid.UUID, idempotency_key: str
     ) -> OrderLedger | None:
-        """按幂等键查已有账本（用于在选车之前短路重复下单）。"""
+        """按幂等键查找已有订单，让重复请求复用结果并跳过预检。"""
         return (
             await self._session.execute(
                 select(OrderLedger).where(
@@ -161,12 +276,12 @@ class OrderLedgerService:
         # Only failures before reserving an order can certify that nothing
         # reached the kernel. A later timeout must retain the order identity.
         try:
-            selected = await choose_vehicle(self._gateway, destinations, intended)
+            await validate_dispatch(self._gateway, destinations, intended)
         except (KernelApiError, httpx.HTTPError, OSError) as exc:
-            raise SelectionError("无法核实内核状态", "KERNEL_UNAVAILABLE") from exc
-        payload = {
-            "incompleteName": False, "destinations": destinations, "intendedVehicle": selected,
-        }
+            raise PreflightError("无法核实内核状态", "KERNEL_UNAVAILABLE") from exc
+        payload: dict[str, Any] = {"incompleteName": False, "destinations": destinations}
+        if intended:
+            payload["intendedVehicle"] = intended
         return await self.submit(
             site_id, name, payload, actor, key, requested_vehicle=intended or ""
         )
@@ -268,17 +383,23 @@ class OrderLedgerService:
         await self._session.commit()
         return ledger, False, error
 
-    async def _read_kernel_state(self, name: str) -> str | None:
+    async def _read_confirmation(self, name: str) -> tuple[str | None, str | None]:
         try:
             order = await self._gateway.get_transport_order(name)
         except Exception as exc:
             logger.warning("cannot confirm order %s: %s", name, exc)
-            return None
+            return None, None
         if not order or order.get("name") != name:
-            return None
-        return order.get("state")
+            return None, None
+        return order.get("state"), processing_vehicle(order)
 
     async def create_and_confirm(self, name: str, payload: dict[str, Any]) -> str | None:
+        state, _ = await self._create_receipt(name, payload)
+        return state
+
+    async def _create_receipt(
+        self, name: str, payload: dict[str, Any],
+    ) -> tuple[str | None, str | None]:
         """同一订单名只发一次 POST。超时、断连和 5xx 无法证明建单失败。"""
         try:
             response = await self._gateway.create_transport_order(name, payload)
@@ -286,20 +407,23 @@ class OrderLedgerService:
             status = getattr(exc, "status", None)
             logger.warning("create order %s failed: %s", name, exc)
             if status is not None and 400 <= status < 500 and status not in (408, 409):
-                return "FAILED"
-            return await self._read_kernel_state(name)
-        return (response or {}).get("state") or "ACTIVE"
+                return "FAILED", None
+            return await self._read_confirmation(name)
+        if response and response.get("name") not in (None, name):
+            return await self._read_confirmation(name)
+        return (response or {}).get("state") or "ACTIVE", processing_vehicle(response or {})
 
     async def _submit_reserved(self, ledger: OrderLedger) -> str | None:
-        state = await self.create_and_confirm(ledger.kernel_name, ledger.payload)
+        state, vehicle = await self._create_receipt(ledger.kernel_name, ledger.payload)
         # SSE 可能先于 POST 返回，不能用迟到的结果覆盖已推进的账本状态。
         await self._session.refresh(ledger, with_for_update=True)
-        if ledger.state == "RECONCILING" and state and state in _KERNEL_TO_LEDGER:
-            if _KERNEL_TO_LEDGER[state] == "CREATED":
+        _remember_execution(ledger, vehicle, state)
+        if ledger.state == "RECONCILING" and state and state in KERNEL_TO_LEDGER:
+            if KERNEL_TO_LEDGER[state] == "CREATED":
                 # 保持既有事件流约定，普通建单只有 created，无多余状态通知。
                 ledger.state = "CREATED"
             else:
-                await self._transition(ledger, _KERNEL_TO_LEDGER[state], state)
+                await self._transition(ledger, KERNEL_TO_LEDGER[state], state)
         await self._session.commit()
         return self._submission_error(ledger)
 
@@ -316,10 +440,10 @@ class OrderLedgerService:
     async def check_reuse(self, ledger: OrderLedger) -> str | None:
         """重试仅核实已有订单，不能把失败、丢失或待确认的任务返回成成功。"""
         if ledger.state not in _FINAL:
-            state = await self._read_kernel_state(ledger.kernel_name)
-            if not state or state not in _KERNEL_TO_LEDGER:
+            state, vehicle = await self._read_confirmation(ledger.kernel_name)
+            if not state or state not in KERNEL_TO_LEDGER:
                 return f"订单 {ledger.kernel_name} 建单结果待核实，请勿重复下单"
-            await self.sync_state(ledger.id, state)
+            await self.sync_state(ledger.id, state, vehicle=vehicle)
         return self._submission_error(ledger)
 
     async def trigger_dispatcher(self) -> bool:
@@ -369,7 +493,7 @@ class OrderLedgerService:
 
     async def confirm_result(self, ledger: OrderLedger, state: str) -> None:
         """The caller holds the row and site locks and has recorded the evidence."""
-        if ledger.state not in ("RECONCILING", "WITHDRAWING") or state not in (
+        if not can_confirm_missing(ledger) or state not in (
             "WITHDRAWN", "FINISHED"
         ):
             raise ValueError("invalid manual order transition")
@@ -377,7 +501,7 @@ class OrderLedgerService:
 
     async def sync_state(
         self, order_id: uuid.UUID, kernel_state: str, *, operator: bool = False,
-        previous_kernel_state: str | None = None,
+        previous_kernel_state: str | None = None, vehicle: str | None = None,
     ) -> OrderLedger:
         # 行锁 + 强制刷新：撤单与内核事件同步可能并发，必须基于最新已提交状态判断，
         # 否则旧状态对象会绕过终态保护，把账本覆盖成别的状态。
@@ -391,7 +515,18 @@ class OrderLedgerService:
         ).scalars().first()
         if ledger is None:
             raise ValueError(f"order {order_id} 不存在")
-        new_state = _KERNEL_TO_LEDGER.get(kernel_state, ledger.state)
+        learned = _remember_execution(ledger, vehicle, kernel_state)
+        await self._sync_locked(ledger, kernel_state, operator, previous_kernel_state)
+        # An assignment can arrive after the state change or even after completion.
+        if learned and self._session.in_transaction():
+            await self._session.commit()
+        return ledger
+
+    async def _sync_locked(
+        self, ledger: OrderLedger, kernel_state: str, operator: bool,
+        previous_kernel_state: str | None,
+    ) -> None:
+        new_state = KERNEL_TO_LEDGER.get(kernel_state, ledger.state)
         # 终态不可回退：内核事件只能把进行中的订单推进到终态，已在终态的订单不再改动。
         # 唯一例外是操作员撤单（operator=True）：内核先报了 FAILED 也要定为 WITHDRAWN；
         # 已完成（FINISHED）的订单不允许再改成撤销。
@@ -406,7 +541,7 @@ class OrderLedgerService:
                         OrderEvent.event_type == "kernel_failed_after_withdraw",
                     ).limit(1)
                 ):
-                    return ledger
+                    return
                 await self._append_event(
                     ledger,
                     "kernel_failed_after_withdraw",
@@ -419,24 +554,23 @@ class OrderLedgerService:
                     {"kernel_state": kernel_state, "ledger_state": ledger.state},
                 )
                 await self._session.commit()
-            return ledger
+            return
         if ledger.state == "WITHDRAWING" and _withdrawal_unconfirmed(kernel_state):
             if kernel_state != "FAILED":
-                return ledger
+                return
             # SSE 事件携带同一订单的前态。即使漏掉撤单那一帧，也能区分
             # WITHDRAWN → FAILED 和执行中直接失败。无前态时继续等待证据。
             if previous_kernel_state == "WITHDRAWN":
                 await self._transition(ledger, "WITHDRAWN", "WITHDRAWN")
-                return ledger
+                return
             if previous_kernel_state not in ("RAW", "ACTIVE", "DISPATCHABLE", "BEING_PROCESSED"):
-                return ledger
+                return
         # Late SSE snapshots must not undo an assignment already observed.
         progress = {"CREATED": 0, "DISPATCHABLE": 1, "DISPATCHED": 2}
         if new_state in progress and progress[new_state] < progress.get(ledger.state, -1):
-            return ledger
+            return
         if new_state != ledger.state:
             await self._transition(ledger, new_state, kernel_state)
-        return ledger
 
     async def _transition(
         self, ledger: OrderLedger, new_state: str, kernel_state: str
@@ -468,7 +602,10 @@ class OrderLedgerService:
     ) -> dict[str, LedgerStatus]:
         """监控和对账只关心未结订单，以及内核仍保留的终态订单。"""
         rows = await self._session.execute(
-            select(OrderLedger.id, OrderLedger.kernel_name, OrderLedger.state).where(
+            select(
+                OrderLedger.id, OrderLedger.kernel_name, OrderLedger.state,
+                OrderLedger.processing_vehicle, OrderLedger.execution_seen_at,
+            ).where(
                 OrderLedger.site_id == site_id,
                 or_(
                     OrderLedger.state.in_(OPEN_STATES),
@@ -476,13 +613,18 @@ class OrderLedgerService:
                 ),
             )
         )
-        return {name: LedgerStatus(order_id, state) for order_id, name, state in rows}
+        return {
+            name: LedgerStatus(order_id, state, vehicle, seen)
+            for order_id, name, state, vehicle, seen in rows
+        }
 
     async def reconcile(self, site_id: uuid.UUID) -> dict[str, Any]:
         """对账（S4）：返回差异清单与建议动作。不自动重放（需人工/上层确认）。"""
+        snapshot = await self._gateway.list_transport_orders()
+        await self.remember_assignments(site_id, snapshot)
         kernel_orders = {
-            str(o["name"]): o.get("state")
-            for o in await self._gateway.list_transport_orders()
+            str(o["name"]): o
+            for o in snapshot
             # 内核自己生成的停车 / 充电单不属于账本，不算差异
             if o.get("name") and str(o.get("type", "")).lower() not in ("park", "charge")
             and not str(o.get("name", "")).startswith(("Park-", "Recharge-"))
@@ -494,12 +636,12 @@ class OrderLedgerService:
 
         diffs: list[dict[str, Any]] = []
         for name, ledger in ledger_orders.items():
-            kernel_state = kernel_orders.get(name)
+            kernel_state = kernel_orders.get(name, {}).get("state")
             if ledger.state in _FINAL:
                 if terminal_conflict(ledger.state, kernel_state):
                     diffs.append({"order": name, "issue": "terminal_conflict",
                                   "kernel_state": kernel_state, "action": "verify"})
-                elif kernel_state is not None and _KERNEL_TO_LEDGER.get(kernel_state) not in _FINAL:
+                elif kernel_state is not None and KERNEL_TO_LEDGER.get(kernel_state) not in _FINAL:
                     diffs.append(
                         {
                             "order": name,
@@ -514,20 +656,24 @@ class OrderLedgerService:
             elif ledger.state == "RECONCILING" and kernel_state is None:
                 diffs.append({"order": name, "issue": "submission_unconfirmed",
                               "action": "verify", "kernel_state": None})
+            elif kernel_state is None and execution_observed(ledger):
+                diffs.append({"order": name, "issue": "execution_unconfirmed",
+                              "action": "verify", "kernel_state": None})
             elif kernel_state is None:
                 diffs.append({"order": name, "issue": "ledger_open_kernel_missing",
                               "action": "replay", "kernel_state": None})
-            elif _KERNEL_TO_LEDGER.get(kernel_state) in _FINAL:
+            elif KERNEL_TO_LEDGER.get(kernel_state) in _FINAL:
                 diffs.append({"order": name, "issue": "ledger_open_kernel_final",
                               "action": "adopt_kernel_state", "kernel_state": kernel_state})
-            elif _KERNEL_TO_LEDGER.get(kernel_state) != ledger.state:
+            elif KERNEL_TO_LEDGER.get(kernel_state) != ledger.state:
                 # 账本状态滞后（如 SSE 断线期间）：以内核为准同步
                 diffs.append({"order": name, "issue": "ledger_state_behind",
                               "action": "sync_state", "kernel_state": kernel_state})
-        for name, kernel_state in kernel_orders.items():
+        for name, order in kernel_orders.items():
             if name not in ledger_orders:
                 diffs.append({"order": name, "issue": "kernel_only",
-                              "action": "adopt_with_alert", "kernel_state": kernel_state})
+                              "action": "adopt_with_alert", "kernel_state": order.get("state"),
+                              "processing_vehicle": processing_vehicle(order)})
         return {
             "diffs": diffs,
             "ledger_count": ledger_count,
@@ -573,7 +719,10 @@ class OrderLedgerService:
                             ).with_for_update().execution_options(populate_existing=True)
                         )
                     ).scalars().first()
-                    if ledger is None or ledger.state in (*_FINAL, "RECONCILING", "WITHDRAWING"):
+                    if (
+                        ledger is None or ledger.state not in ("CREATED", "DISPATCHABLE")
+                        or execution_observed(ledger)
+                    ):
                         continue
                     # 对账快照可能已过时，例如另一名操作员已经重放了同一订单。
                     try:
@@ -583,13 +732,21 @@ class OrderLedgerService:
                             raise
                     else:
                         continue
-                    # Never replay stale instructions to a paused/broken truck.
-                    # Keep the original assignment if one was already resolved.
-                    selected = await choose_vehicle(
+                    await self.verify_order_detached(ledger)
+                    # 空串表示自动派车。只有未记录用户选择的旧单才沿用原下发车辆。
+                    intended = ledger.requested_vehicle
+                    if intended is None:
+                        intended = ledger.payload.get("intendedVehicle")
+                    await validate_dispatch(
                         self._gateway, ledger.payload.get("destinations", []),
-                        ledger.payload.get("intendedVehicle"),
+                        intended or None,
                     )
-                    ledger.payload = {**ledger.payload, "intendedVehicle": selected}
+                    payload = dict(ledger.payload)
+                    if intended:
+                        payload["intendedVehicle"] = intended
+                    else:
+                        payload.pop("intendedVehicle", None)
+                    ledger.payload = payload
                     ledger.state = "RECONCILING"
                     await self._session.commit()
                     error = await self._submit_reserved(ledger)
@@ -598,11 +755,11 @@ class OrderLedgerService:
                     replayed += 1
                     applied.append({**diff, "result": "replayed"})
                 elif action == "withdraw_kernel_order":
-                    current = await self._read_kernel_state(name)
-                    if not current or _KERNEL_TO_LEDGER.get(current) in _FINAL:
+                    current, _ = await self._read_confirmation(name)
+                    if not current or KERNEL_TO_LEDGER.get(current) in _FINAL:
                         continue
                     await self._gateway.withdraw_order(name)
-                    confirmed = await self._read_kernel_state(name)
+                    confirmed, _ = await self._read_confirmation(name)
                     applied.append({
                         **diff,
                         "result": "withdrawn" if confirmed == "WITHDRAWN" else "pending",
@@ -632,7 +789,10 @@ class OrderLedgerService:
                         await self.sync_state(ledger.id, diff.get("kernel_state") or ledger.state)
                     applied.append({**diff, "result": "synced"})
                 elif action == "adopt_with_alert":
-                    await self._append_adopted(site_id, name, diff.get("kernel_state") or "CREATED")
+                    await self._append_adopted(
+                        site_id, name, diff.get("kernel_state") or "CREATED",
+                        diff.get("processing_vehicle"),
+                    )
                     applied.append({**diff, "result": "adopted_with_alert"})
             except Exception as e:
                 await self._session.rollback()
@@ -646,14 +806,17 @@ class OrderLedgerService:
             "dispatch_pending": replayed > 0 and not await self.trigger_dispatcher(),
         }
 
-    async def _append_adopted(self, site_id: uuid.UUID, name: str, kernel_state: str) -> None:
+    async def _append_adopted(
+        self, site_id: uuid.UUID, name: str, kernel_state: str, vehicle: str | None,
+    ) -> None:
         ledger = OrderLedger(
             site_id=site_id,
             kernel_name=name,
             kind="transport",
             payload={},
-            state=_KERNEL_TO_LEDGER.get(kernel_state, "CREATED"),
+            state=KERNEL_TO_LEDGER.get(kernel_state, "CREATED"),
         )
+        _remember_execution(ledger, vehicle, kernel_state)
         self._session.add(ledger)
         await self._session.flush()
         event = await self._append_event(

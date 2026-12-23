@@ -8,6 +8,6 @@ RUN pnpm build
 
 FROM nginx:alpine
 COPY --from=build /app/dist /usr/share/nginx/html
-ENV RCS_CADDY_IP=192.0.2.254 NGINX_ENVSUBST_FILTER=^RCS_CADDY_IP$
+ENV RCS_CADDY_IP=192.0.2.254 BACKEND_URL=backend:8000 NGINX_ENVSUBST_FILTER="^(RCS_CADDY_IP|BACKEND_URL)$"
 COPY deploy/docker/nginx.conf /etc/nginx/templates/default.conf.template
 EXPOSE 80

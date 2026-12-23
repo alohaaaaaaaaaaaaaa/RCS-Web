@@ -29,7 +29,33 @@ if [ ! -d "$DIST/lib" ]; then
   echo "ERROR: OPENTCS_DIST 无效: $DIST（需先构建 kernel 发行版）" >&2
   exit 1
 fi
-command -v java >/dev/null 2>&1 || { echo "ERROR: 需要 Java 21（java 不在 PATH）" >&2; exit 1; }
+require_java_tool() {
+  major=$("$1" --version 2>/dev/null | awk '/^(openjdk|java|javac|jar) [0-9]/ {print int($2); exit}')
+  if [ "${major:-0}" -lt 21 ]; then
+    echo "ERROR: $1 不可用或版本过低。$2" >&2
+    exit 1
+  fi
+}
+require_java_tool java "运行内核需要 Java 21 或更高版本。"
+
+# Check the libraries that will actually be loaded before stopping an existing service.
+lib="$DIST/lib"
+if [ -d "$HOME_DIR/lib" ]; then lib="$HOME_DIR/lib"; fi
+[ -f "$lib/opentcs-strategies-default-7.5.0.jar" ] || {
+  echo "ERROR: 调度扩展需要 openTCS 7.5.0 默认调度策略，检查 $lib" >&2
+  exit 1
+}
+# Only use the package builder's artifact. An imported kernel may carry an old extension.
+dispatch="$REPO_ROOT/kernel-extension/packaged/rcs-dispatch.jar"
+if [ ! -s "$dispatch" ]; then
+  for tool in javac jar; do
+    require_java_tool "$tool" "从源码启动需要完整的 JDK 21 或更高版本，也可使用含内核的原生安装包。"
+  done
+  extension=$(mktemp -d)
+  trap 'rm -rf "$extension"' EXIT
+  dispatch="$extension/rcs-dispatch.jar"
+  sh "$REPO_ROOT/kernel-extension/build.sh" "$lib" "$dispatch"
+fi
 
 # 已有实例：先停（仅停本目录 pid，避免误杀其它 kernel）
 if [ -f "$HOME_DIR/kernel.pid" ]; then
@@ -46,12 +72,15 @@ fi
 if [ ! -d "$HOME_DIR/lib" ]; then
   echo "[kernel] initializing $HOME_DIR from $DIST"
   mkdir -p "$HOME_DIR/config"
-  cp -a "$DIST/lib" "$HOME_DIR/"
+  mkdir -p "$HOME_DIR/lib"
+  for entry in "$DIST/lib/"*; do
+    [ "${entry##*/}" = rcs-dispatch.jar ] || cp -a "$entry" "$HOME_DIR/lib/"
+  done
   if [ -f "$DIST/config/opentcs-kernel-defaults-baseline.properties" ]; then
     cp "$DIST/config/opentcs-kernel-defaults-baseline.properties" "$HOME_DIR/config/"
   fi
 fi
-mkdir -p "$HOME_DIR/data" "$HOME_DIR/lib/openTCS-extensions"
+mkdir -p "$HOME_DIR/data" "$HOME_DIR/log" "$HOME_DIR/lib/openTCS-extensions"
 
 # 配置模板（每次同步，保证配置随版本更新）
 cp "$REPO_ROOT/deploy/kernel/config/opentcs-kernel.properties" "$HOME_DIR/config/"
@@ -75,6 +104,9 @@ mv "$HOME_DIR/config/opentcs-kernel.properties.tmp" "$HOME_DIR/config/opentcs-ke
 
 # 桥接适配器（可选）
 if [ -f "$JAR" ]; then cp "$JAR" "$HOME_DIR/lib/openTCS-extensions/"; fi
+target="$HOME_DIR/lib/openTCS-extensions/rcs-dispatch.jar"
+cp "$dispatch" "$target.tmp"
+mv -f "$target.tmp" "$target"
 
 # 首次种子模型（不覆盖已有）
 if [ ! -e "$HOME_DIR/data/model.xml" ]; then
@@ -95,7 +127,7 @@ nohup java -enableassertions \
   -Dopentcs.configuration.reload.interval=10000 \
   -Djava.util.logging.config.file=./config/logging.config \
   -XX:-OmitStackTraceInFastThrow \
-  -classpath "./lib/*:./lib/openTCS-extensions/*" \
+  -classpath "./lib/openTCS-extensions/rcs-dispatch.jar:./lib/*:./lib/openTCS-extensions/*" \
   org.opentcs.kernel.RunKernel > "$HOME_DIR/kernel.log" 2>&1 &
 echo $! > "$HOME_DIR/kernel.pid"
 
@@ -104,7 +136,9 @@ i=0
 while [ $i -lt 120 ]; do
   if command -v curl >/dev/null 2>&1; then
     curl -fsS -m 2 -H "X-Api-Access-Key: ${KERNEL_API_KEY:-}" \
-      "http://127.0.0.1:$PORT/v1/kernel/version" >/dev/null 2>&1 && break
+      "http://127.0.0.1:$PORT/v1/kernel/version" >/dev/null 2>&1 &&
+      curl -fsS -m 2 -H "X-Api-Access-Key: ${KERNEL_API_KEY:-}" \
+        "http://127.0.0.1:${RCS_ADMISSION_PORT:-55201}/v1/admission" >/dev/null 2>&1 && break
   elif (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
     exec 3>&- 3<&-
     break
