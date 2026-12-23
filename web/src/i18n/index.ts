@@ -577,6 +577,8 @@ const dict: Record<string, { zh: string; en: string }> = {
   'editor.deleteDirection': { zh: '删除此方向', en: 'Delete this direction' },
   'editor.switchPath': { zh: '切换路径', en: 'Switch path' },
   'editor.envelopePickPath': { zh: '先点一条路径，再画它的包络', en: 'Click a path first, then draw its envelope' },
+  'editor.envelopeHidden': { zh: '显示「{name}」后继续绘制', en: 'Show “{name}” to resume drawing' },
+  'editor.envelopeLocked': { zh: '解锁「{name}」后继续绘制', en: 'Unlock “{name}” to resume drawing' },
   'editor.envelopePlacing': { zh: '在路径周围点击，依次放下包络顶点', en: 'Click around the path to place envelope vertices' },
   'editor.envelopeKeepGoing': { zh: '继续放顶点，或按回车完成', en: 'Keep placing vertices, or press Enter to finish' },
   'editor.selectedPoints': { zh: '已框选 {n} 个点，可以整体拖动', en: '{n} points selected; drag to move them together' },

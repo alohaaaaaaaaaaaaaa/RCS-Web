@@ -73,7 +73,6 @@ export interface EditorScene {
   cursor: { x: number; y: number } | null
   /** 加点 / 加库位工具：在光标处画幽灵标记 */
   ghost: 'point' | 'location' | null
-  envelopePath: string | null
   envelopeVertices: { x: number; y: number }[]
   marquee: { x1: number; y1: number; x2: number; y2: number } | null
   basemap: Basemap | null
@@ -104,38 +103,28 @@ export function paintEditor(ctx: CanvasRenderingContext2D, vp: Viewport, scene: 
   paintDots(p, w, h, 2000 * vp.pxPerUnit(), vp.sx(0), vp.sy(0))
   paintBasemap(ctx, vp, scene)
 
-  // 互斥区始终显示：编辑器里需要看到它们
-  const pathsByName = m.blocks?.length ? new Map(m.paths.map((path) => [path.name, path])) : null
-  paintBlocks(
-    p,
-    (m.blocks ?? []).map((b) => ({
-      name: b.name,
-      color: b.layout?.color,
-      segs: b.memberNames
-        .map((name) => pathsByName?.get(name))
-        .map((path) => (path ? segOf(path.srcPointName, path.destPointName) : null))
-        .filter((g): g is Seg => g !== null),
-    })),
-  )
-
-  if (scene.showEnvelopes) {
-    paintEnvelopes(
-      p,
-      m.paths.flatMap((path) => (path.vehicleEnvelopes ?? []).map((env) => env.vertices.map((v) => ({ x: vp.sx(v.x), y: vp.sy(v.y) })))),
-    )
-  }
-
   // 吸附到已有线段时，把已有箭头和新增箭头一起排版，落笔前后位置保持一致。
   const targetName = scene.hover?.kind === 'point' ? scene.hover.name : null
   const plan = scene.linkFrom && targetName ? planLink(m.paths, scene.linkFrom, targetName, scene.linkBoth) : null
   const upgrade = plan?.action === 'upgrade' && scene.pathAlpha(plan.match) === 1 ? plan.match : null
   const otherSide = plan?.action === 'create' ? new Set(plan.existing.filter((path) => scene.pathAlpha(path) !== null)) : null
   const previewArrows: LaneSeg['arrows'] = scene.linkBoth ? 'both' : otherSide?.size ? 'out' : undefined
+
+  // 互斥区和包络随路径显隐，在双向车道合并或拆分前保留可见成员的完整线段。
+  const visibleSegments = m.blocks?.length ? new Map<string, Seg>() : null
+  const envelopes: { x: number; y: number }[][] = []
   const lanes = projectLanes(m.paths, (path) => {
     const alpha = scene.pathAlpha(path)
     if (alpha === null) return null
     const g = segOf(path.srcPointName, path.destPointName)
-    return g && {
+    if (!g) return null
+    visibleSegments?.set(path.name, g)
+    if (scene.showEnvelopes && path.vehicleEnvelopes) {
+      for (const env of path.vehicleEnvelopes) {
+        envelopes.push(env.vertices.map((v) => ({ x: vp.sx(v.x), y: vp.sy(v.y) })))
+      }
+    }
+    return {
       ...g,
       alpha,
       arrows: path === upgrade ? 'none' : otherSide?.has(path) ? 'out' : undefined,
@@ -144,6 +133,14 @@ export function paintEditor(ctx: CanvasRenderingContext2D, vp: Viewport, scene: 
       candidate: scene.blockSel.has(path.name),
     }
   })
+  if (visibleSegments && m.blocks) {
+    paintBlocks(p, m.blocks.map((b) => ({
+      name: b.name,
+      color: b.layout?.color,
+      segs: b.memberNames.flatMap((name) => visibleSegments.get(name) ?? []),
+    })))
+  }
+  if (envelopes.length) paintEnvelopes(p, envelopes)
   paintLanes(p, lanes, scene.showDirections)
 
   // 包络绘制中

@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
+import { paintEditor, type EditorScene } from '../src/editor/editorRender'
 import { MAP_COLORS, paintLaneArrows, paintLanes, pickLane, projectLanes, type LaneSeg } from '../src/shared/mapPaint'
+import type { Viewport } from '../src/shared/mapViewport'
 
 const ab = { name: 'out', srcPointName: 'A', destPointName: 'B', maxVelocity: 1000, maxReverseVelocity: 0 }
 const ba = { ...ab, name: 'back', srcPointName: 'B', destPointName: 'A' }
@@ -26,6 +28,59 @@ function traceArrows(lanes: LaneSeg[], directions = true, k = 1) {
 function arrows(lanes: LaneSeg[], directions = true) {
   return traceArrows(lanes, directions).map(({ x, direction }) => [x, direction])
 }
+
+test('互斥区色带、名称和包络跟随路径图层，跨层时只保留可见成员', () => {
+  const point = (name: string, x: number, y: number) => ({ name, position: { x, y }, type: 'HALT_POSITION' })
+  const envelope = (y: number) => [{ vertices: [{ x: 0, y }, { x: 120, y }, { x: 0, y: y + 10 }] }]
+  const model = {
+    points: [point('A', 0, 100), point('B', 120, 100), point('C', 0, 300), point('D', 120, 300)],
+    paths: [
+      { ...ab, vehicleEnvelopes: envelope(100) },
+      { ...ba, srcPointName: 'C', destPointName: 'D', vehicleEnvelopes: envelope(300) },
+    ],
+    locations: [],
+    blocks: [{ name: 'Zone', memberNames: [ab.name, ba.name] }],
+  }
+  const vp = {
+    ready: true, k: 1, sx: (x) => x, sy: (y) => y, size: () => ({ w: 500, h: 400 }), pxPerUnit: () => 1,
+  } as Viewport
+  function render(pathAlpha: EditorScene['pathAlpha'], showEnvelopes = true) {
+    const bands: number[] = []
+    const envelopes: number[] = []
+    const labels: { text: string; y: number }[] = []
+    let y = 0
+    const noop = () => {}
+    const ctx = {
+      save: noop, restore: noop, clearRect: noop, fillRect: noop, setLineDash: noop, beginPath: noop,
+      closePath: noop, lineTo: noop, arcTo: noop, fill: noop, measureText: () => ({ width: 28 }),
+      moveTo(_x: number, row: number) { y = row },
+      stroke() {
+        if (ctx.strokeStyle === MAP_COLORS.block + '33') bands.push(y)
+        if (ctx.strokeStyle === MAP_COLORS.envelope + '99') envelopes.push(y)
+      },
+      fillText(text: string, _x: number, y: number) { labels.push({ text, y }) },
+    } as unknown as CanvasRenderingContext2D
+    paintEditor(ctx, vp, {
+      model, pathAlpha, pointAlpha: () => null, locAlpha: () => null, showEnvelopes,
+      selectedPoint: null, selectedPath: null, selectedLoc: null, selectedPoints: new Set(), blockSel: new Set(),
+      hover: null, linkFrom: null, linkBoth: false, cursor: null, ghost: null, marquee: null,
+      envelopeVertices: [], basemap: null, basemapImg: null, calMarks: [],
+      showLocationNames: false, showPointNames: false, showDirections: false,
+    })
+    return { bands, envelopes, labels }
+  }
+  const both = render(() => 1)
+  expect(both.bands).toEqual([100, 300])
+  expect(both.envelopes).toEqual([100, 300])
+  expect(both.labels.map((l) => l.text)).toEqual(['Zone'])
+  const lockedOnly = render((path) => path.name === ab.name ? null : 0.4)
+  expect(lockedOnly.bands).toEqual([300])
+  expect(lockedOnly.envelopes).toEqual([300])
+  expect(lockedOnly.labels).toEqual([{ text: 'Zone', y: both.labels[0].y + 100 }])
+  expect(render(() => null)).toEqual({ bands: [], envelopes: [], labels: [] })
+  expect(render(() => 1, false)).toEqual({ ...both, envelopes: [] })
+  expect(render(() => 1)).toEqual(both)
+})
 
 test('普通箭头沿用白色细线，封锁和连线预览用各自的颜色，均不绘制圆形底板', () => {
   const noop = () => {}

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ArrowLeft, ArrowLeftRight, ArrowRight, ChevronDown } from '@lucide/vue'
+import { ArrowLeft, ArrowRight, ChevronDown, MoveHorizontal } from '@lucide/vue'
 import { NDropdown } from 'naive-ui'
 import { useI18n } from '../i18n'
 import { pathArrow, pathLabel, type PathLink } from './pathDirections'
@@ -14,7 +14,7 @@ const emit = defineEmits<{ pick: [name: string]; point: [name: string] }>()
 const { t } = useI18n()
 const from = computed(() => props.pair?.left.destPointName ?? props.selected.srcPointName)
 const to = computed(() => props.pair?.right.destPointName ?? props.selected.destPointName)
-const arrow = computed(() => ({ '←': ArrowLeft, '→': ArrowRight, '↔': ArrowLeftRight })[pathArrow(props.selected)])
+const arrow = computed(() => ({ '←': ArrowLeft, '→': ArrowRight, '↔': MoveHorizontal })[pathArrow(props.selected)])
 function label(path: PathLink) {
   return pathLabel(path) + (path.locked ? ' · ' + t('editor.locked') : '')
 }

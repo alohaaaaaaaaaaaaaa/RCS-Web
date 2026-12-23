@@ -174,6 +174,37 @@ test('侧栏收起时可用键盘打开交流反馈，剪贴板不可用时选�
   await expect(trigger).toBeFocused()
 })
 
+test('监控订单长路线不挤占状态，卸货标签与车辆和耗时同排', async ({ page }) => {
+  const stops = ['Goods in north 02', 'Transfer station 03', 'Goods out 02']
+  await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({ json: [{
+    ...vehicle, state: 'EXECUTING', procState: 'PROCESSING_ORDER', transportOrder: 'Task-01',
+  }] }))
+  await page.route('**/api/kernel/v1/transportOrders', (route) => route.fulfill({ json: [{
+    name: 'Task-01', state: 'BEING_PROCESSED', processingVehicle: vehicle.name,
+    creationTime: new Date(Date.now() - 40_000).toISOString(),
+    driveOrders: stops.map((destination, i) => ({
+      destination: { destination, operation: ['Load cargo', 'NOP', 'Unload cargo'][i] },
+    })),
+  }] }))
+  await page.goto('/monitor')
+  await page.getByRole('tab', { name: /订单/ }).click()
+  const card = page.locator('.ocard')
+  await expect(card.locator('.o-dest')).toHaveText(stops.join(' → '))
+  await expect(card.locator('.ocard-top .tag')).toHaveText('执行中')
+  await expect(card.locator('.ocard-top .o-op')).toHaveCount(0)
+  await expect(card.locator('.ocard-meta .o-op')).toHaveText('卸货')
+  await expect(card.locator('.ocard-meta .o-age')).toBeVisible()
+  await expect(card.locator('.ocard-meta .o-veh')).toContainText(vehicle.name)
+  expect(await card.evaluate(async (el) => {
+    await document.fonts.ready
+    const rect = (selector: string) => el.querySelector(selector)!.getBoundingClientRect()
+    const op = rect('.o-op')
+    const age = rect('.o-age')
+    return rect('.o-dest').right <= rect('.tag').left && rect('.tag').right <= el.getBoundingClientRect().right
+      && op.right <= age.left && op.top < age.bottom && age.top < op.bottom
+  })).toBe(true)
+})
+
 for (const length_mm of [6500, undefined]) {
   test(`派车距离${length_mm ? '采用内核所选路径总长' : '兼容旧接口且不会被逆向或封锁路径覆盖'}`, async ({ page }) => {
     const lane = { ...model.paths[0], length: 5000, maxReverseVelocity: 0 }

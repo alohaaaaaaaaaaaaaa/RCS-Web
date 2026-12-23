@@ -4,7 +4,6 @@ import { NDropdown, NPopover, NSwitch, NTooltip, useDialog, useMessage, type Dro
 import { h } from 'vue'
 import {
   ArrowLeft,
-  ArrowLeftRight,
   ArrowRight,
   BatteryLow,
   Clock,
@@ -16,6 +15,7 @@ import {
   Maximize,
   Minus,
   MousePointerClick,
+  MoveHorizontal,
   Plus,
   Power,
   Trash2,
@@ -481,7 +481,7 @@ const pathPair = computed(() => directionPair(pathChoices.value, plantModel.valu
 const pathIcon = computed(() => {
   const path = pickedPath.value
   if (path?.maxVelocity === 0) return ArrowLeft
-  if (pathPair.value || path?.returnPathName || (path?.maxReverseVelocity ?? 0) > 0) return ArrowLeftRight
+  if (pathPair.value || path?.returnPathName || (path?.maxReverseVelocity ?? 0) > 0) return MoveHorizontal
   return ArrowRight
 })
 const pointConnections = computed(() => {
@@ -1895,14 +1895,20 @@ onBeforeUnmount(() => {
             >
               <div class="ocard-top">
                 <span class="o-dest">
-                  <MapPin :size="14" :stroke-width="1.75" />{{ orderRoute(o) || '—' }}
-                  <span v-if="orderOp(o)" class="o-op">{{ orderOp(o) }}</span>
-                  <span v-if="autoLabel(o)" class="o-op auto">{{ autoLabel(o) }}</span>
+                  <MapPin :size="14" :stroke-width="1.75" />
+                  <span class="o-text" :title="orderRoute(o)">{{ orderRoute(o) || '—' }}</span>
                 </span>
                 <span class="tag" :class="orderTone(o.state, o)">{{ orderStateLabel(o.state, o) }}</span>
               </div>
               <div class="ocard-meta">
-                <span class="o-veh"><Truck :size="13" :stroke-width="1.75" />{{ o.processingVehicle ?? t('orders.waitingVehicle') }}</span>
+                <span class="o-veh">
+                  <Truck :size="13" :stroke-width="1.75" />
+                  <span class="o-text" :title="o.processingVehicle ?? t('orders.waitingVehicle')">{{ o.processingVehicle ?? t('orders.waitingVehicle') }}</span>
+                </span>
+                <span v-if="orderOp(o)" class="o-op" :title="`${t('dispatch.afterArrival')} · ${orderOp(o)}`">
+                  <span class="o-text">{{ orderOp(o) }}</span>
+                </span>
+                <span v-else-if="autoLabel(o)" class="o-op auto">{{ autoLabel(o) }}</span>
                 <span v-if="insightOf(o).ageSeconds >= 30 && isActiveOrder(o)" class="o-age" :class="{ warn: insightOf(o).stalled }">
                   <Clock :size="12" :stroke-width="1.75" />{{ formatDuration(insightOf(o).ageSeconds) }}
                 </span>
@@ -2527,6 +2533,8 @@ onBeforeUnmount(() => {
   min-width: 0;
   font-size: 13.5px;
   font-weight: 500;
+}
+.o-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2619,10 +2627,16 @@ onBeforeUnmount(() => {
 .ocard-meta {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 8px;
   margin-top: 6px;
   font-size: 12px;
   color: var(--text-2);
+}
+.ocard-meta .o-op {
+  max-width: 50%;
+}
+.o-veh {
+  min-width: 0;
 }
 .o-veh,
 .o-age {
@@ -2632,9 +2646,13 @@ onBeforeUnmount(() => {
 }
 .o-veh svg,
 .o-age svg {
+  flex: none;
   color: var(--muted);
 }
 .o-age {
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--muted);

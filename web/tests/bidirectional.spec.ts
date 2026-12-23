@@ -7,6 +7,7 @@ type Lane = ReturnType<typeof lane> & {
   locked?: boolean
   layout?: { layerId: number }
   returnPathName?: string
+  vehicleEnvelopes?: { vertices: { x: number; y: number }[] }[]
   properties?: { name: string; value: string }[]
 }
 const twoWay = { ...lane('A', 'B'), returnPathName: 'B --- A' }
@@ -336,6 +337,36 @@ test('隐藏或锁定的路径无法用连线工具绕过保护', async ({ page 
   await expect.poll(saved).toMatchObject([...paths, { ...lane('C', 'D'), returnPathName: 'D --- C' }])
   expect(saved()[0]).toEqual(paths[0])
   expect(saved()[1]).toEqual(paths[1])
+})
+
+test('绘制包络时隐藏路径图层会暂停，重新显示后保留顶点且可以继续绘制', async ({ page }) => {
+  const saved = await mockMap(page, [lane('A', 'B')])
+  await page.goto('/editor/shop')
+  await expect(page.locator('.map-context-rev')).toHaveText('rev 1')
+  await page.getByRole('button', { name: '高级', exact: true }).click()
+  await page.keyboard.press('e')
+  const click = await laneClicker(page)
+  await click(0.5)
+  const canvas = page.locator('.editor canvas')
+  for (const [x, y] of [[130, 180], [160, 180], [160, 220]]) {
+    await canvas.click({ position: { x, y } })
+  }
+  const hint = page.locator('.hint-bar')
+  await expect(hint).toContainText('已放 3 个顶点')
+  await page.getByRole('tab', { name: '地图设置' }).click()
+  await page.getByRole('button', { name: '隐藏图层' }).click()
+  await expect(hint).toContainText('显示「图层 0」后继续绘制')
+  await click(1.5)
+  // 暂停时，回车应操作聚焦的图层按钮，不能提交包络。
+  await page.getByRole('button', { name: '显示图层' }).press('Enter')
+  await expect(hint).toContainText('已放 3 个顶点')
+  await page.getByRole('button', { name: '锁定图层' }).click()
+  await expect(hint).toContainText('解锁「图层 0」后继续绘制')
+  await page.getByRole('button', { name: '解锁图层' }).click()
+  await expect(hint).toContainText('已放 3 个顶点')
+  await canvas.click({ position: { x: 130, y: 220 } })
+  await page.keyboard.press('Enter')
+  await expect.poll(() => saved()[0].vehicleEnvelopes?.[0].vertices).toHaveLength(5)
 })
 
 test('双向路径按整条加入互斥区，删除和撤销同步还原成员', async ({ page }) => {

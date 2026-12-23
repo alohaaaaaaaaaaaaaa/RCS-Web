@@ -28,6 +28,7 @@ import {
   Minus,
   MousePointer2,
   MousePointerClick,
+  MoveHorizontal,
   PackagePlus,
   Plus,
   ScanSearch,
@@ -353,7 +354,15 @@ const pointsByName = computed(() => new Map((model.value?.points ?? []).map((poi
 type Tool = 'select' | 'link' | 'add' | 'addloc' | 'envelope'
 const tool = ref<Tool>('select')
 const linkBoth = ref(false)
-let envelopePath: string | null = null
+const envelopePathName = ref<string | null>(null)
+const envelopePath = computed(() => envelopePathName.value
+  ? model.value?.paths.find((p) => p.name === envelopePathName.value) ?? null
+  : null)
+// 暂时隐藏或锁定图层时保留未完成的顶点，恢复后可以接着画。
+const pausedEnvelopeLayer = computed(() => {
+  const path = envelopePath.value
+  return path && !editable(path) ? ensureLayer(layerOf(path)) : null
+})
 const envelopeVertices = ref<{ x: number; y: number }[]>([])
 
 const history = reactive<string[]>([])
@@ -880,8 +889,7 @@ function paint() {
     linkBoth: linkBoth.value,
     cursor: cursor.value,
     ghost: tool.value === 'add' ? 'point' : tool.value === 'addloc' ? 'location' : null,
-    envelopePath,
-    envelopeVertices: envelopeVertices.value,
+    envelopeVertices: envelopePath.value && !pausedEnvelopeLayer.value ? envelopeVertices.value : [],
     marquee: marquee.value,
     basemap: basemap.value,
     basemapImg: basemapImg.value,
@@ -1103,11 +1111,11 @@ function onDown(e: MouseEvent) {
   const hit = hitTest(px, py)
 
   if (tool.value === 'envelope') {
-    if (!model.value) return
-    if (!envelopePath) {
+    if (!model.value || pausedEnvelopeLayer.value) return
+    if (!envelopePath.value) {
       const pathHit = hitPath(px, py)
       if (pathHit) {
-        envelopePath = pathHit
+        envelopePathName.value = pathHit
         envelopeVertices.value = []
         selected.value = selectedLoc.value = null
         selectedPoints.value = new Set()
@@ -1353,13 +1361,12 @@ function deleteSelectedPath() {
 }
 
 function finishEnvelope() {
-  if (!model.value || !envelopePath) return
+  const path = envelopePath.value
+  if (!path || pausedEnvelopeLayer.value) return
   if (envelopeVertices.value.length < 3) {
     message.warning(t('editor.envelopeMin'))
     return
   }
-  const path = model.value.paths.find((p) => p.name === envelopePath)
-  if (!path) return
   path.vehicleEnvelopes ??= []
   const idx = path.vehicleEnvelopes.length + 1
   const vertices = envelopeVertices.value.map((v) => ({ ...v }))
@@ -1368,19 +1375,19 @@ function finishEnvelope() {
   }
   pushHistory()
   path.vehicleEnvelopes.push({
-    envelopeKey: `env-${envelopePath.replace(/[^A-Za-z0-9]/g, '_')}-${idx}`,
+    envelopeKey: `env-${path.name.replace(/[^A-Za-z0-9]/g, '_')}-${idx}`,
     vertices,
   })
   msg.value = ''
   done(t('editor.envelopeAdded'))
-  envelopePath = null
+  envelopePathName.value = null
   envelopeVertices.value = []
   tool.value = 'select'
   draw()
 }
 
 function cancelEnvelope() {
-  envelopePath = null
+  envelopePathName.value = null
   envelopeVertices.value = []
   msg.value = ''
   draw()
@@ -2339,7 +2346,7 @@ function onKey(e: KeyboardEvent) {
       e.preventDefault()
       deleteLocation()
     }
-  } else if (e.key === 'Enter' && tool.value === 'envelope' && envelopeVertices.value.length >= 3) {
+  } else if (e.key === 'Enter' && tool.value === 'envelope' && !pausedEnvelopeLayer.value && envelopeVertices.value.length >= 3) {
     e.preventDefault()
     finishEnvelope()
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -2365,7 +2372,7 @@ function setTool(next: Tool) {
   if (next !== 'link') linkBoth.value = false
   tool.value = next
   linkFromName.value = null
-  envelopePath = null
+  envelopePathName.value = null
   envelopeVertices.value = []
   draw()
 }
@@ -2666,7 +2673,11 @@ watch(
             <button class="ghost small" @click="selectedPoints = new Set(); draw()">{{ t('editor.clearSelection') }}</button>
             <button class="danger small" @click="deleteMultiPoints">{{ t('common.delete') }}</button>
           </template>
-          <template v-else-if="tool === 'envelope' && envelopeVertices.length">
+          <template v-else-if="tool === 'envelope' && pausedEnvelopeLayer">
+            <span>{{ t(pausedEnvelopeLayer.visible ? 'editor.envelopeLocked' : 'editor.envelopeHidden', { name: layerLabel(pausedEnvelopeLayer) }) }}</span>
+            <button class="ghost small" @click="cancelEnvelope">{{ t('common.cancel') }}</button>
+          </template>
+          <template v-else-if="tool === 'envelope' && envelopePath && envelopeVertices.length">
             <span>{{ t('editor.verticesPlaced', { n: envelopeVertices.length }) }}{{ envelopeVertices.length >= 3 ? t('editor.pressEnter') : '' }}</span>
             <button class="ghost small" @click="cancelEnvelope">{{ t('common.cancel') }}</button>
             <button class="primary small" :disabled="envelopeVertices.length < 3" @click="finishEnvelope">{{ t('editor.finish') }}</button>
@@ -2677,7 +2688,7 @@ watch(
                 <ArrowRight :size="14" aria-hidden="true" />{{ t('editor.oneway') }}
               </button>
               <button :class="{ active: linkBoth }" :aria-pressed="linkBoth" :title="t('editor.linkBothHint')" @click="linkBoth = true">
-                <ArrowLeftRight :size="14" aria-hidden="true" />{{ t('editor.bidirectional') }}
+                <MoveHorizontal :size="14" aria-hidden="true" />{{ t('editor.bidirectional') }}
               </button>
             </div>
             <span>{{ toolHint }}</span>
@@ -2763,7 +2774,7 @@ watch(
 
           <template v-else-if="selectedPathObj">
             <div class="obj-head">
-              <span class="obj-icon path"><component :is="selectedPathObj.maxVelocity === 0 ? ArrowLeft : pathPair || selectedPathObj.returnPathName || reversible ? ArrowLeftRight : ArrowRight" :size="18" :stroke-width="1.75" /></span>
+              <span class="obj-icon path"><component :is="selectedPathObj.maxVelocity === 0 ? ArrowLeft : pathPair || selectedPathObj.returnPathName || reversible ? MoveHorizontal : ArrowRight" :size="18" :stroke-width="1.75" /></span>
               <div class="obj-title">
                 <h3>{{ t('editor.path') }}</h3>
                 <span class="obj-kind">{{ t(pathKind(selectedPathObj, !!pathPair)) }}{{ selectedPathObj.locked ? ' · ' + t('editor.locked') : '' }}</span>
