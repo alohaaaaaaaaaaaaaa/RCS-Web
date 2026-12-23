@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
 
+import httpx
+import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
 
-from app.adapters.kernel_client.http import KernelApiError
-from app.adapters.persistence.models import AuditLog, OrderLedger
+from app.adapters.kernel_client.http import HttpKernelGateway, KernelApiError
+from app.adapters.persistence.models import AuditLog, OrderEvent, OrderLedger
 from app.application.orders.service import OrderLedgerService
+from app.application.orders.sync import handle_order_event
 from app.core.model_lock import plant_model_write_lock
 from tests.fakes import minimal_payload
 from tests.test_api_smoke import api, seed_user_and_site  # noqa: F401
@@ -270,6 +274,122 @@ async def test_idempotency_includes_operation_and_original_vehicle_choice(orders
         assert changed.status_code == 409 and "幂等键" in changed.json()["detail"]
         assert changed.json()["code"] == "IDEMPOTENCY_CONFLICT"
     assert list(kernel.orders) == [original["name"]]
+
+
+@pytest.mark.parametrize("first", ["readback", "event", "previous_state"])
+async def test_running_withdrawal_never_publishes_a_spurious_failure(orders, monkeypatch, first):
+    client, kernel, sessions = orders
+    await client.post("/orders", json=BODY)
+    kernel.orders["T-1"].update(state="BEING_PROCESSED", processingVehicle="V1")
+    notify = Mock()
+    monkeypatch.setattr("app.application.orders.service.dispatch_webhook", notify)
+
+    async def event(previous, current):
+        async with sessions() as session:
+            await handle_order_event(session, {
+                "previousObjectState": {"name": "T-1", "state": previous},
+                "currentObjectState": {"name": "T-1", "state": current},
+            })
+
+    async def withdraw(name, immediate):
+        # openTCS 7.5 已经结束撤单，HTTP 只能看到最后的 FAILED。
+        kernel.orders[name]["state"] = "FAILED"
+        if first == "event":
+            await event("BEING_PROCESSED", "WITHDRAWN")
+
+    kernel.withdraw_order = AsyncMock(side_effect=withdraw)
+    reply = await client.post("/orders/T-1/withdraw")
+    assert reply.status_code == 200
+    if first == "event":
+        assert reply.json()["state"] == "WITHDRAWN" and not reply.json()["pending"]
+    else:
+        assert reply.json()["state"] == "WITHDRAWING" and reply.json()["pending"]
+        assert (await client.post("/orders/T-1/withdraw")).json()["pending"]
+        assert (await client.post("/orders", json=BODY)).json()["state"] == "WITHDRAWING"
+        assert (await client.post("/orders/reconcile")).json()["diffs"][0]["action"] == "verify"
+        assert (await client.post("/orders/reconcile/apply")).json()["count"] == 0
+        if first == "readback":
+            await event("BEING_PROCESSED", "WITHDRAWN")
+
+    await event("WITHDRAWN", "FAILED")
+    await event("WITHDRAWN", "FAILED")
+    kernel.withdraw_order.assert_awaited_once()
+    assert (await client.get("/orders")).json()["ledger_states"]["T-1"] == "WITHDRAWN"
+    assert (await client.get("/orders/T-1/detail")).json()["state"] == "WITHDRAWN"
+    assert (await client.post("/orders/reconcile")).json()["diffs"] == []
+    changes = (await client.get("/orders/changes?after=0")).json()["changes"]
+    assert [item["state"] for item in changes] == ["WITHDRAWING", "WITHDRAWN"]
+    assert [c.args[1]["state"] for c in notify.call_args_list] == ["WITHDRAWING", "WITHDRAWN"]
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).where(
+            OrderEvent.event_type == "kernel_failed_after_withdraw"
+        )) == 1
+        assert not await session.scalar(
+            select(OrderEvent.id).where(OrderEvent.event_type == "terminal_conflict")
+        )
+
+
+@pytest.mark.parametrize("history", ["confirmed", "unrelated", "offline"])
+async def test_withdrawal_recovers_missed_event_only_with_fresh_evidence(orders, history):
+    client, kernel, _ = orders
+    await client.post("/orders", json=BODY)
+    kernel.orders["T-1"].update(state="BEING_PROCESSED", processingVehicle="V1")
+
+    async def withdraw(name, immediate):
+        kernel.orders[name]["state"] = "FAILED"
+
+    def events(request):
+        assert request.url.path == "/v1/events" and int(request.url.params["timeout"]) > 0
+        if history == "offline":
+            raise httpx.ReadTimeout("events unavailable")
+        event = {
+            "type": "TransportOrder", "orderName": "T-1", "orderState": "WITHDRAWN",
+            "creationTimeStamp": datetime.now(UTC).isoformat(),
+        }
+        messages = [
+            {**event, "orderName": "T-2"},
+            {**event, "creationTimeStamp": "2020-01-01T00:00:00Z"},
+            {**event, "orderState": "FAILED"},
+        ]
+        if history == "confirmed":
+            messages.insert(0, event)
+        return httpx.Response(200, json={"statusMessages": messages})
+
+    kernel.withdraw_order = AsyncMock(side_effect=withdraw)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(events)) as http:
+        gateway = HttpKernelGateway(base_url="http://kernel/v1", client=http)
+        kernel.has_withdrawal_event = gateway.has_withdrawal_event
+        reply = await client.post("/orders/T-1/withdraw")
+    assert reply.status_code == 200
+    expected = "WITHDRAWN" if history == "confirmed" else "WITHDRAWING"
+    assert reply.json()["state"] == expected
+    assert (await client.get("/orders/T-1/detail")).json()["state"] == expected
+
+
+async def test_failed_snapshot_cannot_prove_withdrawal_or_hide_a_real_failure(orders):
+    client, kernel, sessions = orders
+    await client.post("/orders", json=BODY)
+    kernel.orders["T-1"].update(state="BEING_PROCESSED", processingVehicle="V1")
+
+    async def timeout(name, immediate):
+        kernel.orders[name]["state"] = "FAILED"
+        raise TimeoutError()
+
+    kernel.withdraw_order = AsyncMock(side_effect=timeout)
+    reply = await client.post("/orders/T-1/withdraw")
+    assert reply.json()["state"] == "WITHDRAWING"
+    async with sessions() as session:
+        current = {"name": "T-1", "state": "FAILED"}
+        await handle_order_event(session, {
+            "previousObjectState": {"name": "other", "state": "WITHDRAWN"},
+            "currentObjectState": current,
+        })
+        assert await session.scalar(select(OrderLedger.state)) == "WITHDRAWING"
+        await handle_order_event(session, {
+            "previousObjectState": {"name": "T-1", "state": "BEING_PROCESSED"},
+            "currentObjectState": current,
+        })
+        assert await session.scalar(select(OrderLedger.state)) == "FAILED"
 
 
 async def test_unconfirmed_cancel_survives_late_snapshots_and_then_completion(orders):

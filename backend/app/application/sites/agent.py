@@ -23,9 +23,10 @@ logger = logging.getLogger("rcsweb.agent")
 
 
 async def enqueue_outbox(
-    session: AsyncSession, site_id: uuid.UUID, type_: str, payload: dict[str, Any]
+    session: AsyncSession, site_id: uuid.UUID, type_: str, payload: dict[str, Any],
+    *, commit: bool = True,
 ) -> SyncOutbox:
-    """把一条待发事件写入 outbox（心跳/告警共用；断网不丢）。"""
+    """把待发事件写入 outbox。commit=False 时由调用方与业务数据一起提交。"""
     checkpoint = (
         await session.execute(
             select(SyncCheckpoint).where(SyncCheckpoint.site_id == site_id)
@@ -38,7 +39,10 @@ async def enqueue_outbox(
     entry = SyncOutbox(site_id=site_id, seq=seq, type=type_, payload=payload)
     session.add(entry)
     checkpoint.last_seq = seq
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return entry
 
 

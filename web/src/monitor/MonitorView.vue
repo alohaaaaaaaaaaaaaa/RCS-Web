@@ -920,6 +920,16 @@ let vehicleRefresh: { controller: AbortController; changes: Map<string, VehicleS
 let orderRefresh: AbortController | null = null
 const orderChanges = new Map<string, OrderState>()
 let orderRefreshTimer: number | null = null
+const withdrawalRequests = new Set<string>()
+
+function orderForView(order: OrderState) {
+  const normalized = applyLedgerState(order, ledgerStates)
+  // 内核撤单时的 FAILED 帧可能先于撤单接口返回，先等账本确认。
+  if (normalized.state === 'FAILED' && withdrawalRequests.has(order.name)) {
+    return { ...normalized, state: 'WITHDRAWING' }
+  }
+  return normalized
+}
 
 function mergeChanges<T extends { name: string }>(snapshot: T[], changes: Map<string, T>): T[] {
   if (!changes.size) return snapshot
@@ -931,7 +941,7 @@ function mergeChanges<T extends { name: string }>(snapshot: T[], changes: Map<st
 function setOrders(os: OrderState[], states: Record<string, string>) {
   Object.keys(ledgerStates).forEach((key) => delete ledgerStates[key])
   Object.assign(ledgerStates, states)
-  const normalized = os.map((o) => applyLedgerState(o, ledgerStates))
+  const normalized = os.map(orderForView)
   orders.splice(0, orders.length, ...normalized)
   renderer?.setOrders(normalized)
 }
@@ -954,6 +964,18 @@ async function refreshOrders() {
     if (!signal.aborted) orderRefresh = null
   }
 }
+
+// 内核最后一帧发出后，账本仍可能从待确认变为已撤单。只在待确认期间补读。
+watch(
+  () => connState.value === 'live' && orders.some((o) => o.state === 'WITHDRAWING'),
+  (pending, _, onCleanup) => {
+    if (!pending) return
+    const timer = window.setInterval(() => {
+      if (!orderRefresh && orderRefreshTimer === null) void refreshOrders()
+    }, 5000)
+    onCleanup(() => window.clearInterval(timer))
+  },
+)
 
 // openTCS 7.5 的 SSE 与 REST 序列化不一致：
 // REST /vehicles 的 state/procState 是字符串，SSE 里是 {state,timestamp}/{procState,timestamp}。
@@ -1007,7 +1029,7 @@ function applyEvent(cur: SseVehicleState | SseOrderState) {
   } else if ('driveOrders' in cur || 'state' in cur) {
     const order = normalizeOrder(cur)
     orderChanges.set(order.name, order)
-    const normalized = applyLedgerState(order, ledgerStates)
+    const normalized = orderForView(order)
     const i = orders.findIndex((o) => o.name === order.name)
     if (i >= 0) orders[i] = normalized
     else orders.push(normalized)
@@ -1288,6 +1310,25 @@ function releaseStuck(v: VehicleState) {
   })
 }
 
+async function requestWithdrawal(name: string) {
+  withdrawalRequests.add(name)
+  try {
+    const result = await bff.withdrawOrder(name)
+    if (result.pending || withdrawalConfirmed(result)) {
+      // 即使紧随其后的快照读取失败，也要保留已收到的回执。
+      const current = orders.find((o) => o.name === name)
+      if (current && !TERMINAL_ORDER_STATES.includes(current.state)) {
+        current.state = result.pending ? 'WITHDRAWING' : 'WITHDRAWN'
+        ledgerStates[name] = current.state
+        renderer?.upsertOrder(current)
+      }
+    }
+    return result
+  } finally {
+    withdrawalRequests.delete(name)
+  }
+}
+
 function withdraw(name: string) {
   dialog.warning({
     title: t('monitor.withdrawTitle'),
@@ -1296,11 +1337,12 @@ function withdraw(name: string) {
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
       try {
-        const result = await bff.withdrawOrder(name)
+        const result = await requestWithdrawal(name)
         message.warning(withdrawalNotice(name, result))
-        await refreshOrders()
       } catch (e) {
         message.error(t('orders.withdrawFailed', { err: friendlyError(e) }))
+      } finally {
+        await refreshOrders()
       }
     },
   })
@@ -1348,7 +1390,7 @@ function clearActiveOrders() {
     positiveText: t('monitor.withdrawAllAction'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
-      const results = await Promise.allSettled(active.map((o) => bff.withdrawOrder(o.name)))
+      const results = await Promise.allSettled(active.map((o) => requestWithdrawal(o.name)))
       await refreshOrders()
       const ok = results.filter((r) => r.status === 'fulfilled' && withdrawalConfirmed(r.value)).length
       if (ok === active.length) message.warning(t('monitor.withdrawAllDone', { n: ok }))

@@ -67,6 +67,9 @@ class FakeKernel:
     async def trigger_dispatcher(self):
         self.triggered += 1
 
+    async def has_withdrawal_event(self, name, since):
+        return False
+
     async def withdraw_order(self, name, immediate=False):
         self.withdrawn.append(name)
         if immediate:

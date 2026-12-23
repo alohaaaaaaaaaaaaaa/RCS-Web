@@ -13,6 +13,7 @@ M3 骨架：
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -80,6 +81,12 @@ _KERNEL_TO_LEDGER = {
 
 _FINAL = ("FINISHED", "WITHDRAWN", "FAILED")
 OPEN_STATES = ("CREATED", "DISPATCHABLE", "DISPATCHED", "RECONCILING", "WITHDRAWING")
+
+
+def _withdrawal_unconfirmed(kernel_state: str | None) -> bool:
+    # openTCS 7.5 撤回执行中的订单会从 WITHDRAWN 转为 FAILED。
+    # 单张 FAILED 快照看不到前态，不能据此向业务系统报告执行失败。
+    return kernel_state not in ("WITHDRAWN", "FINISHED", "UNROUTABLE")
 
 
 def terminal_conflict(ledger_state: str, kernel_state: str | None) -> bool:
@@ -324,10 +331,41 @@ class OrderLedgerService:
             return False
         return True
 
-    async def begin_withdrawal(self, ledger: OrderLedger, state: str) -> None:
+    async def begin_withdrawal(self, ledger: OrderLedger, state: str) -> bool:
         await self._session.refresh(ledger, with_for_update=True)
-        if ledger.state not in (*_FINAL, "WITHDRAWING"):
-            await self._transition(ledger, "WITHDRAWING", state)
+        if ledger.state in (*_FINAL, "WITHDRAWING"):
+            return False
+        await self._transition(ledger, "WITHDRAWING", state)
+        return True
+
+    async def withdrawal_result(self, ledger: OrderLedger, state: str) -> OrderLedger:
+        if state == "FAILED" and await self._withdrawal_in_history(ledger):
+            state = "WITHDRAWN"
+        return await self.sync_state(ledger.id, state)
+
+    async def _withdrawal_in_history(self, ledger: OrderLedger) -> bool:
+        # 先让 SSE 落账，避免每次撤单都传输整个内核事件缓冲区。
+        # 不持有订单行锁，超时本身不决定撤单结果。
+        await asyncio.sleep(0.05)
+        since = await self._session.scalar(
+            select(OrderEvent.occurred_at)
+            .join(OrderLedger, OrderLedger.id == OrderEvent.order_id)
+            .where(
+                OrderLedger.id == ledger.id, OrderLedger.state == "WITHDRAWING",
+                OrderEvent.event_type == "state_changed",
+                OrderEvent.payload["to"].as_string() == "WITHDRAWING",
+            ).order_by(OrderEvent.seq.desc()).limit(1)
+        )
+        if since is None:
+            return False
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=UTC)
+        try:
+            async with asyncio.timeout(1):
+                return await self._gateway.has_withdrawal_event(ledger.kernel_name, since)
+        except (KernelApiError, httpx.HTTPError, OSError, ValueError):
+            logger.warning("cannot verify withdrawal history for %s", ledger.kernel_name)
+            return False
 
     async def confirm_result(self, ledger: OrderLedger, state: str) -> None:
         """The caller holds the row and site locks and has recorded the evidence."""
@@ -338,7 +376,8 @@ class OrderLedgerService:
         await self._transition(ledger, state, "MANUAL")
 
     async def sync_state(
-        self, order_id: uuid.UUID, kernel_state: str, *, operator: bool = False
+        self, order_id: uuid.UUID, kernel_state: str, *, operator: bool = False,
+        previous_kernel_state: str | None = None,
     ) -> OrderLedger:
         # 行锁 + 强制刷新：撤单与内核事件同步可能并发，必须基于最新已提交状态判断，
         # 否则旧状态对象会绕过终态保护，把账本覆盖成别的状态。
@@ -360,8 +399,14 @@ class OrderLedgerService:
             if operator and new_state == "WITHDRAWN" and ledger.state == "FAILED":
                 await self._transition(ledger, new_state, kernel_state)
             elif ledger.state == "WITHDRAWN" and new_state == "FAILED":
-                # openTCS 对已派车/执行中的订单撤单会走 WITHDRAWN -> FAILED；
-                # 保留该事件供前端显示“内核撤单后失败”，但账本保持已撤销。
+                # HTTP 回读和 SSE 都可能报告同一次收尾，时间线只记一次。
+                if await self._session.scalar(
+                    select(OrderEvent.id).where(
+                        OrderEvent.order_id == ledger.id,
+                        OrderEvent.event_type == "kernel_failed_after_withdraw",
+                    ).limit(1)
+                ):
+                    return ledger
                 await self._append_event(
                     ledger,
                     "kernel_failed_after_withdraw",
@@ -375,9 +420,16 @@ class OrderLedgerService:
                 )
                 await self._session.commit()
             return ledger
-        if ledger.state == "WITHDRAWING" and new_state not in _FINAL:
-            # An active snapshot does not prove a pending cancellation failed.
-            return ledger
+        if ledger.state == "WITHDRAWING" and _withdrawal_unconfirmed(kernel_state):
+            if kernel_state != "FAILED":
+                return ledger
+            # SSE 事件携带同一订单的前态。即使漏掉撤单那一帧，也能区分
+            # WITHDRAWN → FAILED 和执行中直接失败。无前态时继续等待证据。
+            if previous_kernel_state == "WITHDRAWN":
+                await self._transition(ledger, "WITHDRAWN", "WITHDRAWN")
+                return ledger
+            if previous_kernel_state not in ("RAW", "ACTIVE", "DISPATCHABLE", "BEING_PROCESSED"):
+                return ledger
         # Late SSE snapshots must not undo an assignment already observed.
         progress = {"CREATED": 0, "DISPATCHABLE": 1, "DISPATCHED": 2}
         if new_state in progress and progress[new_state] < progress.get(ledger.state, -1):
@@ -456,8 +508,7 @@ class OrderLedgerService:
                         }
                     )
                 continue
-            if (ledger.state == "WITHDRAWING"
-                    and _KERNEL_TO_LEDGER.get(kernel_state or "") not in _FINAL):
+            if ledger.state == "WITHDRAWING" and _withdrawal_unconfirmed(kernel_state):
                 diffs.append({"order": name, "issue": "withdrawal_unconfirmed",
                               "action": "verify", "kernel_state": kernel_state})
             elif ledger.state == "RECONCILING" and kernel_state is None:

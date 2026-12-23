@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -19,8 +20,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.kernel_client.base import KernelGateway
-from app.adapters.persistence.models import OrderEvent, OrderLedger
+from app.adapters.persistence.models import Alarm, OrderEvent, OrderLedger
+from app.application.alarms.service import AlarmService
+from app.application.audit.service import AuditService
 from app.application.orders.service import OrderLedgerService
+from app.application.sites.agent import enqueue_outbox
 from app.core.site_context import SiteResolutionError, resolve_site
 
 logger = logging.getLogger("rcsweb.order_sync")
@@ -31,12 +35,21 @@ ORDER_EVENT_MARK = "transportOrders"
 STALL_STATES = ("BEING_PROCESSED", "TRAVELLING")
 
 
+async def _resolve_stall(session: AsyncSession, site_id: uuid.UUID, name: str) -> None:
+    if await AlarmService(session).resolve(
+        site_id, source="bff", code="order.stalled", dedup_key=name
+    ):
+        await enqueue_outbox(
+            session, site_id, "alarm",
+            {"op": "resolve", "code": "order.stalled", "detail": {"dedup_key": name}},
+            commit=False,
+        )
+
+
 async def scan_stalled_orders(
     session: AsyncSession, gateway: KernelGateway, threshold_s: int, auto_withdraw: bool
 ) -> list[dict[str, Any]]:
     """扫描 kernel 侧滞留订单：记录告警 + 账本事件 + 审计；可选自动撤单。"""
-    from app.application.audit.service import AuditService
-
     # 站点解析（无账本记录时审计也要能落库）
     try:
         site = await resolve_site(session)
@@ -46,6 +59,15 @@ async def scan_stalled_orders(
     settings_now = datetime.now(UTC)
     found: list[dict[str, Any]] = []
     orders = await gateway.list_transport_orders()
+    ledger_svc = OrderLedgerService(session)
+    severity = "critical" if auto_withdraw else "warning"
+    active_stalls = select(Alarm).where(
+        Alarm.site_id == site.id,
+        Alarm.source == "bff",
+        Alarm.code == "order.stalled",
+        Alarm.status.in_(("open", "acked")),
+        Alarm.dedup_key != "",
+    )
     for order in orders:
         if order.get("state") not in STALL_STATES:
             continue
@@ -88,85 +110,63 @@ async def scan_stalled_orders(
             continue
         found.append({"order": name, "state": order.get("state")})
 
-        if ledger is not None and ledger.state not in ("WITHDRAWN", "FAILED", "FINISHED"):
-            # 账本标记滞留（append 事件）
-            ledger_svc = OrderLedgerService(session)
-            await ledger_svc._append_event(ledger, "stalled", {"kernel_state": order.get("state")})
-        if auto_withdraw and ledger is not None and ledger.state in (
-            "CREATED", "DISPATCHABLE", "DISPATCHED"
+        # 未解除的告警标记同一次滞留。确认告警、重启或重复扫描都不重复记账。
+        alarm = await session.scalar(active_stalls.where(Alarm.dedup_key == name))
+        if alarm is not None:
+            opened = alarm.created_at
+            if opened.tzinfo is None:
+                opened = opened.replace(tzinfo=UTC)
+            if last_progress > opened:
+                # 两次扫描之间订单曾恢复进展，随后又超时。持有行锁一起提交解除和重报。
+                await _resolve_stall(session, site.id, name)
+                alarm = None
+
+        if alarm is None:
+            if ledger is not None and ledger.state not in ("WITHDRAWN", "FAILED", "FINISHED"):
+                await ledger_svc._append_event(ledger, "stalled", {"kernel_state": order["state"]})
+            await AuditService(session).record(
+                site.id, "order.stalled", "order", name,
+                after={"state": order["state"], "auto_withdraw": auto_withdraw},
+            )
+
+        if alarm is None or alarm.severity != severity:
+            title = f"订单滞留: {name}"
+            detail = {"order": name, "dedup_key": name}
+            await AlarmService(session).upsert(
+                site.id, source="bff", code="order.stalled", title=title,
+                severity=severity, dedup_key=name,
+                detail={**detail, "kernel_state": order["state"]},
+            )
+            # outbox 连同告警、账本事件及审计一起提交。
+            await enqueue_outbox(
+                session, site.id, "alarm",
+                {"op": "upsert", "code": "order.stalled", "title": title,
+                 "severity": severity, "detail": detail},
+            )
+            if alarm is None:
+                logger.warning("stalled order: %s (%s)", name, order["state"])
+        elif alarm.detail.get("kernel_state") != order["state"]:
+            # 同一次滞留中更新现场状态，不重复发布告警。
+            alarm.detail = {**alarm.detail, "kernel_state": order["state"]}
+
+        # 运行中开启自动撤单时，已报告的滞留订单仍应处理。
+        if (
+            auto_withdraw and ledger is not None
+            and ledger.state in ("CREATED", "DISPATCHABLE", "DISPATCHED")
+            and await ledger_svc.begin_withdrawal(ledger, order["state"])
         ):
-            await ledger_svc.begin_withdrawal(ledger, order["state"])
             try:
                 await gateway.withdraw_order(name)
             except Exception as e:
                 logger.warning("auto-withdraw %s failed: %s", name, e)
-        # 站点归属：优先账本的站点；无账本时用配置站点
-        audit_site = ledger.site_id if ledger is not None else (site.id if site else None)
-        # 告警中心：滞留订单 → 告警（去重键=订单名）
-        from app.application.alarms.service import AlarmService
-
-        if audit_site is not None:
-            await AlarmService(session).upsert(
-                audit_site,
-                source="bff",
-                code="order.stalled",
-                title=f"订单滞留: {name}",
-                severity="critical" if auto_withdraw else "warning",
-                detail={"order": name, "kernel_state": order.get("state"), "dedup_key": name},
-                dedup_key=name,
-            )
-            # 告警聚合：同步到中心（outbox 断网不丢）
-            from app.application.sites.agent import enqueue_outbox
-
-            await enqueue_outbox(
-                session,
-                audit_site,
-                "alarm",
-                {
-                    "op": "upsert",
-                    "code": "order.stalled",
-                    "title": f"订单滞留: {name}",
-                    "severity": "critical" if auto_withdraw else "warning",
-                    "detail": {"order": name, "dedup_key": name},
-                },
-            )
-        # 审计留痕（ADR-005 同事务）
-        if audit_site is not None:
-            await AuditService(session).record(
-                audit_site,
-                "order.stalled",
-                "order",
-                name,
-                after={"state": order.get("state"), "auto_withdraw": auto_withdraw},
-            )
-    # 解除不再滞留的告警（订单离开滞留状态）
-    from app.application.alarms.service import AlarmService as _AlarmService
-
-    if site is not None:
-        stalled_names = {d["order"] for d in found}
-        active_alarms = await _AlarmService(session).list(
-            site.id, status=None, limit=500
-        )
-        for alarm in active_alarms:
-            if alarm.code != "order.stalled" or alarm.status not in ("open", "acked"):
-                continue
-            order_name = (alarm.detail or {}).get("dedup_key")
-            if order_name and order_name not in stalled_names:
-                await _AlarmService(session).resolve(
-                    site.id, source="bff", code="order.stalled", dedup_key=order_name
-                )
-                from app.application.sites.agent import enqueue_outbox
-
-                await enqueue_outbox(
-                    session,
-                    site.id,
-                    "alarm",
-                    {"op": "resolve", "code": "order.stalled",
-                     "detail": {"dedup_key": order_name}},
-                )
-    if found:
+    # 只处理本站的滞留告警，不受告警列表分页、其他来源或历史记录数量影响。
+    stalled_names = {d["order"] for d in found}
+    active_names = await session.scalars(active_stalls.with_only_columns(Alarm.dedup_key))
+    recovered = [name for name in active_names if name not in stalled_names]
+    for name in recovered:
+        await _resolve_stall(session, site.id, name)
+    if found or recovered:
         await session.commit()
-        logger.warning("stalled orders: %s", found)
     return found
 
 
@@ -223,8 +223,16 @@ async def handle_order_event(session: AsyncSession, data: dict[str, Any]) -> boo
     ).scalars().first()
     if ledger is None:
         return False
+    previous = data.get("previousObjectState")
+    prior = None
+    if isinstance(previous, dict) and previous.get("name") == name:
+        prior = previous.get("state")
+        if isinstance(prior, dict):
+            prior = prior.get("state")
     svc = OrderLedgerService(session)
-    await svc.sync_state(ledger.id, state)
+    await svc.sync_state(
+        ledger.id, state, previous_kernel_state=prior if isinstance(prior, str) else None
+    )
     return True
 
 

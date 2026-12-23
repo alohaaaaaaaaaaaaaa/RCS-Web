@@ -580,6 +580,10 @@ async def withdraw_order(
             audit.ok = True
             await session.commit()
             return {"ok": True, "order": name, "state": state, "released": vehicle}
+        svc = OrderLedgerService(session, gateway)
+        if ledger is not None and ledger.state == "WITHDRAWING":
+            # 重试只查询已有撤单的结果，不向内核重复发指令。
+            return await _withdrawal_result(svc, name, ledger, state)
         if terminal:
             if ledger is not None:
                 if terminal_conflict(ledger.state, state):
@@ -589,17 +593,16 @@ async def withdraw_order(
                 if ledger.state == "WITHDRAWN":
                     state = "WITHDRAWN"
             raise OrderError(409, f"订单已处于终态 {state}，不能撤单", state_fields(name, state))
-        svc = OrderLedgerService(session, gateway)
         await AuditService(session).record(
             site_id, "order.withdraw_requested", "order", name, actor=user.id,
             before={"kernel_state": state},
         )
-        if ledger is not None:
-            await svc.begin_withdrawal(ledger, state)
-            if ledger.state != "WITHDRAWING":
-                raise OrderError(
-                    409, "账本已处于终态，请先对账", state_fields(name, "RECONCILING")
-                )
+        if ledger is not None and not await svc.begin_withdrawal(ledger, state):
+            if ledger.state == "WITHDRAWING":
+                return {"ok": True, "pending": True, **state_fields(name, "WITHDRAWING")}
+            raise OrderError(
+                409, "账本已处于终态，请先对账", state_fields(name, "RECONCILING")
+            )
         await session.commit()
         try:
             await gateway.withdraw_order(name, immediate=False)
@@ -611,20 +614,26 @@ async def withdraw_order(
             observed = latest.get("state") if latest.get("name") == name else None
         except Exception:
             observed = None
-        if ledger is not None:
-            ledger = await svc.sync_state(ledger.id, str(observed or ""))
-            if terminal_conflict(ledger.state, observed):
-                raise OrderError(
-                    409, "订单终态不一致，请先对账", state_fields(name, "RECONCILING")
-                )
-            observed = ledger.state
-        if observed == "WITHDRAWN":
-            return {"ok": True, "order": name, "state": observed, "pending": False}
-        if observed in ("FINISHED", "FAILED", "UNROUTABLE"):
+        return await _withdrawal_result(svc, name, ledger, observed)
+
+
+async def _withdrawal_result(
+    svc: OrderLedgerService, name: str, ledger: OrderLedger | None, observed: str | None,
+) -> dict[str, Any]:
+    if ledger is not None:
+        ledger = await svc.withdrawal_result(ledger, str(observed or ""))
+        if terminal_conflict(ledger.state, observed):
             raise OrderError(
-                409, f"订单已结束（{observed}），撤单未生效", state_fields(name, observed)
+                409, "订单终态不一致，请先对账", state_fields(name, "RECONCILING")
             )
-        return {"ok": True, "pending": True, **state_fields(name, "WITHDRAWING")}
+        observed = ledger.state
+    if observed == "WITHDRAWN":
+        return {"ok": True, "order": name, "state": observed, "pending": False}
+    if observed in ("FINISHED", "FAILED", "UNROUTABLE"):
+        raise OrderError(
+            409, f"订单已结束（{observed}），撤单未生效", state_fields(name, observed)
+        )
+    return {"ok": True, "pending": True, **state_fields(name, "WITHDRAWING")}
 
 
 @router.post("/orders/reconcile")

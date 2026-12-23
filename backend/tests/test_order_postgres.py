@@ -11,8 +11,35 @@ from sqlalchemy import func, select
 from app.adapters.persistence.models import AuditLog, OrderEvent, OrderLedger, Site, User
 from app.api.orders import list_order_history
 from app.application.orders.service import OrderLedgerService
+from app.application.orders.sync import handle_order_event
 from app.core.model_lock import order_submission_lock
 from tests.fakes import FakeKernel
+
+
+async def test_withdrawal_does_not_block_sse_while_checking_history(pg_session_factory):
+    kernel = FakeKernel()
+    async with pg_session_factory() as session:
+        site = Site(code="site-001", name="Test")
+        session.add(site)
+        await session.commit()
+        service = OrderLedgerService(session, kernel)
+        order, _ = await service.record_order(site.id, "Race", {})
+        await service.begin_withdrawal(order, "BEING_PROCESSED")
+
+        async def history(name, since):
+            # HTTP 已读到 FAILED，查事件期间另一数据库连接收到撤单确认。
+            async with pg_session_factory() as stream:
+                await handle_order_event(stream, {"name": name, "state": "WITHDRAWN"})
+            return False
+
+        kernel.has_withdrawal_event = AsyncMock(side_effect=history)
+        result = await service.withdrawal_result(order, "FAILED")
+        kernel.has_withdrawal_event.assert_awaited_once()
+        assert result.state == "WITHDRAWN"
+        events = await session.scalars(select(OrderEvent).where(
+            OrderEvent.order_id == order.id, OrderEvent.event_type == "state_changed"
+        ).order_by(OrderEvent.seq))
+        assert [event.payload["to"] for event in events] == ["WITHDRAWING", "WITHDRAWN"]
 
 
 async def test_postgres_location_and_vehicle_search_before_limit(pg_session_factory):

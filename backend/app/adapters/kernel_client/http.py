@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -123,6 +124,23 @@ class HttpKernelGateway:
         # immediate=true：不等车辆确认，直接释放车辆与其占用的资源（用于车辆没回报结束的卡单）
         suffix = "?immediate=true" if immediate else ""
         await self._call("POST", f"/transportOrders/{quote(name, safe='')}/withdrawal{suffix}")
+
+    async def has_withdrawal_event(self, name: str, since: datetime) -> bool:
+        """仅正向取证。内核事件缓冲区有限，查不到不能推断撤单失败。"""
+        events = await self._object("GET", "/events?timeout=1")
+        for event in events.get("statusMessages") or []:
+            if not (
+                isinstance(event, dict) and event.get("type") == "TransportOrder"
+                and event.get("orderName") == name and event.get("orderState") == "WITHDRAWN"
+            ):
+                continue
+            try:
+                at = datetime.fromisoformat(str(event.get("creationTimeStamp")))
+            except ValueError:
+                continue
+            if at.tzinfo is not None and at >= since:
+                return True
+        return False
 
     async def set_intended_vehicle(self, name: str, vehicle: str) -> None:
         await self._call("PUT", f"/transportOrders/{quote(name, safe='')}/intendedVehicle", vehicle)

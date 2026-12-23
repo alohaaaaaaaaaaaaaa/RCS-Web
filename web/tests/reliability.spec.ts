@@ -740,6 +740,75 @@ test('快照超时后禁用派车并断开旧连接', async ({ page }) => {
   await expect(page.locator('.conn')).toHaveText('实时')
 })
 
+test('撤单时内核先报 FAILED，监控等待账本独立确认并停止补读', async ({ page }) => {
+  await page.clock.install()
+  const order = {
+    name: 'Order-1', state: 'BEING_PROCESSED', processingVehicle: vehicle.name, driveOrders: [],
+    creationTime: new Date(Date.now() - 90_000).toISOString(),
+  }
+  await page.route('**/api/kernel/v1/vehicles', (route) => route.fulfill({ json: [] }))
+  let ledger = 'DISPATCHED'
+  let reads = 0
+  await page.route('**/api/kernel/v1/transportOrders', (route) => route.fulfill({ json: [order] }))
+  await page.route('**/api/orders', (route) => {
+    reads++
+    return route.fulfill({ json: { ledger_states: { [order.name]: ledger } } })
+  })
+  let finish!: () => void
+  const slow = new Promise<void>((resolve) => { finish = resolve })
+  await page.route('**/api/orders/Order-1/withdraw', async (route) => {
+    await slow
+    ledger = 'WITHDRAWING'
+    return route.fulfill({ json: { ok: true, pending: true, state: ledger } })
+  })
+  await page.goto('/monitor')
+  await page.getByRole('tab', { name: /订单/ }).click()
+  await page.locator('.filters button', { hasText: '异常' }).click()
+  await page.getByRole('button', { name: '撤销任务' }).click()
+  const sent = page.waitForRequest('**/api/orders/Order-1/withdraw')
+  await page.locator('.n-dialog').getByRole('button', { name: '撤销订单' }).click()
+  await sent
+  order.state = 'FAILED'
+  await page.evaluate((detail) => window.dispatchEvent(new CustomEvent('order-test', { detail })),
+    JSON.stringify({ currentObjectState: order }))
+  await expect(page.locator('.ocard .tag')).toHaveText('撤单待确认')
+  const refresh = page.waitForResponse('**/api/orders')
+  finish()
+  await expect(page.locator('.n-dialog')).toBeHidden()
+  await refresh
+  await expect(page.locator('.ocard .tag')).toHaveText('撤单待确认')
+  ledger = 'WITHDRAWN'
+  await page.clock.fastForward(5500)
+  await page.locator('.filters button', { hasText: '已撤单' }).click()
+  await expect(page.locator('.ocard .tag')).toHaveText('已撤单')
+  const settled = reads
+  await page.clock.fastForward(10000)
+  expect(reads).toBe(settled)
+})
+
+test('撤单回读暂时失败仍跟踪待确认订单，真实故障保留失败', async ({ page }) => {
+  await page.clock.install()
+  const order = { name: 'Order-1', state: 'BEING_PROCESSED', processingVehicle: vehicle.name, driveOrders: [] }
+  let reads = 0
+  await page.route('**/api/kernel/v1/transportOrders', (route) => route.fulfill({ json: [order] }))
+  await page.route('**/api/orders', (route) => {
+    if (++reads === 2) return route.fulfill({ status: 503 })
+    return route.fulfill({ json: { ledger_states: { [order.name]: reads > 2 ? 'FAILED' : 'DISPATCHED' } } })
+  })
+  await page.route('**/api/orders/Order-1/withdraw', (route) =>
+    route.fulfill({ json: { ok: true, pending: true, state: 'WITHDRAWING' } }))
+  await page.goto('/monitor')
+  await page.getByRole('tab', { name: /订单/ }).click()
+  await page.getByRole('button', { name: '撤销任务' }).click()
+  await page.locator('.n-dialog').getByRole('button', { name: '撤销订单' }).click()
+  await page.locator('.filters button', { hasText: '异常' }).click()
+  await expect(page.locator('.ocard .tag')).toHaveText('撤单待确认')
+  order.state = 'FAILED'
+  await page.clock.fastForward(5500)
+  await expect(page.locator('.ocard .tag')).toHaveText('失败')
+  await expect(page.locator('.ocard-hint')).toHaveText('执行失败')
+})
+
 test('撤单完成触发的车辆补读不能覆盖更晚到达的实时位置', async ({ page }) => {
   let attempts = 0
   let finish!: () => void
