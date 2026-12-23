@@ -1,6 +1,6 @@
 [project]
 name = "rcs-web"
-version = "1.1.2"
+version = "2.0.0"
 description = "RCS-Web - BFF (site/center) for openTCS kernel"
 requires-python = ">=3.12,<3.14"
 dependencies = [
